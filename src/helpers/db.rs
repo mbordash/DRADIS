@@ -3430,6 +3430,13 @@ pub async fn record_pnl_snapshot(pool: &SqlitePool, session_pnl: Decimal, collat
     let window = std::time::Duration::from_secs(SNAPSHOT_REPEAT_SECS);
     let hold = std::time::Duration::from_secs(SNAPSHOT_HOLD_SECS);
     let now = std::time::Instant::now();
+    // [B131] The row is noted in the memo HERE, before the insert, not after
+    // it lands: the loops of six squadrons sync on one beat and all reached
+    // the insert before any had noted its row, so three identical rows landed
+    // in one second (2026-11-28 19:38:40, 8 us apart). Noting first makes the
+    // check and the note one step under the lock, and a failed insert puts
+    // the memo back so the figure is not silenced (see below).
+    let mut reserved: Option<LastSnapshot> = None;
     let write = with_snapshot_memo(pool, |m| {
         if snapshot_is_repeat(&m.written, &values, now, window) {
             // Back at the written figure: whatever was held has reverted.
@@ -3451,6 +3458,8 @@ pub async fn record_pnl_snapshot(pool: &SqlitePool, session_pnl: Decimal, collat
                         debug!("📈 P&L snapshot: the step to ${held_total:.2} held {secs}s ago stands; recording ${total_value:.2}");
                     }
                 }
+                reserved = Some(m.written.clone());
+                note_snapshot(&mut m.written, &values, now);
                 true
             }
             StepVerdict::Hold => {
@@ -3477,8 +3486,13 @@ pub async fn record_pnl_snapshot(pool: &SqlitePool, session_pnl: Decimal, collat
     .execute(pool)
     .await {
         error!("❌ DB pnl_snapshot write failed: {}", e);
-    } else {
-        with_snapshot_memo(pool, |m| note_snapshot(&mut m.written, &values, std::time::Instant::now()));
+        // The row did not land: give the memo back its previous row, unless a
+        // later reading has already been noted over ours.
+        with_snapshot_memo(pool, |m| {
+            if matches!(&m.written, Some((at, v)) if *at == now && *v == values) {
+                m.written = reserved.take().flatten();
+            }
+        });
     }
 }
 
@@ -3538,6 +3552,24 @@ mod snapshot_step_tests {
         let totals: Vec<String> = sqlx::query_scalar("SELECT total_value FROM pnl_snapshots WHERE session_pnl LIKE '12.5%' OR session_pnl LIKE '32.2%' ORDER BY id")
             .fetch_all(&pool).await.unwrap();
         assert_eq!(totals, vec!["172.96".to_string(), "172.93".to_string()], "the $192.66 reading is held and then dropped");
+    }
+
+    /// [B131] Six loops syncing on one beat reach the writer together; the
+    /// row is noted before the insert, so the second and third callers see a
+    /// repeat even though the first insert has not landed yet.
+    #[tokio::test]
+    async fn concurrent_identical_readings_land_once() {
+        let pool = super::memory_pool_for_tests().await;
+        let s = dec!(61.0701);
+        let v = dec!(731.5);
+        tokio::join!(
+            super::record_pnl_snapshot(&pool, s, v, v),
+            super::record_pnl_snapshot(&pool, s, v, v),
+            super::record_pnl_snapshot(&pool, s, v, v),
+        );
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pnl_snapshots WHERE session_pnl = '61.0701'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(n, 1);
     }
 
     /// A held reading followed by the written figure again, inside the repeat
