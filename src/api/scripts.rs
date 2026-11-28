@@ -172,12 +172,7 @@ async fn paper_trades(Query(q): Query<PaperQuery>) -> Response {
     // underlying is the squadron's own coin, or reads from the market's name
     // for a squadron that is not a coin's.
     let loops = store::running_loops();
-    let out: Vec<_> = rows.into_iter().map(|r| {
-        let underlying = paper_underlying(&r.squadron_id, &r.market);
-        let class = loops.iter().find(|l| l.squadron == r.squadron_id).map(|l| l.class.clone())
-            .or_else(|| underlying.map(|_| "crypto".to_string()));
-        PaperTradeOut { venue: crate::venues::ledger_venue(), market_class: class, underlying, row: r }
-    }).collect();
+    let out: Vec<_> = rows.into_iter().map(|r| PaperTradeOut::from_row(r, &loops)).collect();
     Json(out).into_response()
 }
 
@@ -189,7 +184,7 @@ async fn paper_trades(Query(q): Query<PaperQuery>) -> Response {
 /// department, so the title reader does not take it as the coin (E110), and
 /// the Trade Log filed the row under a generic crypto badge. The squadron id
 /// (`doge-open`) says which coin it was.
-fn paper_underlying(squadron_id: &str, market: &str) -> Option<&'static str> {
+pub(crate) fn paper_underlying(squadron_id: &str, market: &str) -> Option<&'static str> {
     squadron_id.split("-open").next()
         .and_then(crate::helpers::coins::by_slug)
         .map(|c| c.slug)
@@ -212,12 +207,23 @@ mod paper_underlying_tests {
 }
 
 #[derive(serde::Serialize)]
-struct PaperTradeOut {
-    venue: &'static str,
-    market_class: Option<String>,
-    underlying: Option<&'static str>,
+pub(crate) struct PaperTradeOut {
+    pub(crate) venue: &'static str,
+    pub(crate) market_class: Option<String>,
+    pub(crate) underlying: Option<&'static str>,
     #[serde(flatten)]
-    row: paper::PaperRow,
+    pub(crate) row: paper::PaperRow,
+}
+
+impl PaperTradeOut {
+    /// File a ledger row by venue, class and underlying, as the Trade Log
+    /// wants it; `loops` is `store::running_loops()`, read once per request.
+    pub(crate) fn from_row(row: paper::PaperRow, loops: &[store::RunningLoop]) -> Self {
+        let underlying = paper_underlying(&row.squadron_id, &row.market);
+        let class = loops.iter().find(|l| l.squadron == row.squadron_id).map(|l| l.class.clone())
+            .or_else(|| underlying.map(|_| "crypto".to_string()));
+        PaperTradeOut { venue: crate::venues::ledger_venue(), market_class: class, underlying, row }
+    }
 }
 
 #[derive(Deserialize)]

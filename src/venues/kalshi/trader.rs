@@ -1883,7 +1883,7 @@ async fn trade_one_market(
     // See `TradeScope::ghost`: the ledger records whether a trade was real.
     scope.ghost = crate::config::GHOST_MODE || dyn_cfg.ghost_mode;
     if let Some(p) = &pool {
-        let (coll, total) = sync_dashboard(&squadron_id, venue.as_ref(), p, &positions, Some(lifecycle.as_ref()), starting, None).await;
+        let (coll, total) = sync_dashboard(&squadron_id, venue.as_ref(), p, &positions, Some(lifecycle.as_ref()), starting, None, crate::venues::core::DashboardSync::Scheduled).await;
         available_collateral = coll;
         if let Some(total) = total {
             session_pnl = if dyn_cfg.ghost_mode { crate::helpers::metrics::realised_session_pnl() } else { total - starting };
@@ -1958,6 +1958,7 @@ async fn trade_one_market(
                 if let Some(p) = &pool {
                     let (coll, total) = sync_dashboard(
                         &squadron_id, venue.as_ref(), p, &positions, Some(lifecycle.as_ref()), starting, Some(available_collateral),
+                        crate::venues::core::DashboardSync::Scheduled,
                     ).await;
                     available_collateral = coll;
                     // A pass the venue could not be read leaves session P&L alone:
@@ -3047,7 +3048,7 @@ async fn dispatch_signal(
                     }
                     record_entry(squadron_id, pool, scope, strategy_name, params, if a_rests { &placed_a } else { &a }).await;
                     record_entry(squadron_id, pool, scope, strategy_name, pp, if b_rests { &placed_b } else { &b }).await;
-                    if let Some(p) = pool { sync_dashboard(squadron_id, venue, p, positions, Some(lifecycle), starting, None).await; }
+                    if let Some(p) = pool { sync_dashboard(squadron_id, venue, p, positions, Some(lifecycle), starting, None, crate::venues::core::DashboardSync::PostFill).await; }
                     true
                 }
                 Err(e) => {
@@ -3504,7 +3505,7 @@ async fn dispatch_single(
                 }
                 record_entry(squadron_id, pool, scope, strategy_name, params, &f).await;
             }
-            if let Some(p) = pool { sync_dashboard(squadron_id, venue, p, positions, Some(lifecycle), starting, None).await; }
+            if let Some(p) = pool { sync_dashboard(squadron_id, venue, p, positions, Some(lifecycle), starting, None, crate::venues::core::DashboardSync::PostFill).await; }
             Some(f)
         }
         Err(e) => {
@@ -3789,6 +3790,9 @@ async fn sync_dashboard(
     // post-fill syncs, whose result is not read. See
     // `core::collateral_after_failed_read`.
     last_collateral: Option<Decimal>,
+    // [B130] Whether this sync records a P&L snapshot; a post-fill sync does
+    // not, see `DashboardSync`.
+    purpose: crate::venues::core::DashboardSync,
     // Returns (available collateral, total account value). The total is `None`
     // when the venue could not be read this pass: the loop then leaves its
     // session P&L where it was, because a total it did not measure would read
@@ -4038,7 +4042,9 @@ async fn sync_dashboard(
     } else {
         total - starting
     };
-    db::record_pnl_snapshot(pool, session_pnl_recorded, collateral, total).await;
+    if purpose == crate::venues::core::DashboardSync::Scheduled {
+        db::record_pnl_snapshot(pool, session_pnl_recorded, collateral, total).await;
+    }
     (collateral, Some(total))
 }
 

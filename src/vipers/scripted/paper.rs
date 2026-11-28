@@ -173,6 +173,101 @@ pub async fn recent_where(pool: &SqlitePool, script: Option<&str>, asset: Option
         .fetch_all(pool).await.unwrap_or_default().iter().map(row).collect()
 }
 
+/// [E112] What the Trade Log's windowed read narrows the paper ledger to. A
+/// row's instant is when it closed, or when it opened while it is still open,
+/// the same instant the Trade Log files it under.
+#[derive(Debug, Default, Clone)]
+pub struct PaperWindowFilter<'a> {
+    pub since: Option<&'a str>,
+    /// The ledger's `asset` column, for a coin aliased into a shared database.
+    pub asset: Option<&'a str>,
+    /// Script names (without the `Script:` prefix); an empty list matches nothing.
+    pub scripts: Option<&'a [String]>,
+    pub side: Option<&'a str>,
+}
+
+const PAPER_SORT_TS: &str = "COALESCE(closed_at, opened_at)";
+
+impl PaperWindowFilter<'_> {
+    fn clause(&self) -> (String, Vec<crate::helpers::db::SqlBind>) {
+        use crate::helpers::db::SqlBind;
+        let mut sql = vec!["1=1".to_string()];
+        let mut binds = Vec::new();
+        if let Some(since) = self.since { sql.push(format!("{PAPER_SORT_TS} >= ?")); binds.push(SqlBind::S(since.into())); }
+        if let Some(a) = self.asset { sql.push("asset = ?".into()); binds.push(SqlBind::S(a.into())); }
+        if let Some(names) = self.scripts {
+            if names.is_empty() { sql.push("0".into()); }
+            else {
+                sql.push(format!("script IN ({})", vec!["?"; names.len()].join(",")));
+                binds.extend(names.iter().map(|n| SqlBind::S(n.clone())));
+            }
+        }
+        if let Some(side) = self.side { sql.push("UPPER(side) = ?".into()); binds.push(SqlBind::S(side.to_ascii_uppercase())); }
+        (sql.join(" AND "), binds)
+    }
+}
+
+/// [E112] One page of paper rows inside the window, newest first by the row's
+/// instant, each with that instant as the database spells it (the page
+/// cursor). Open rows are in the page too: they are the scripts' live book.
+pub async fn window_page(pool: &SqlitePool, f: &PaperWindowFilter<'_>, before: Option<&str>, limit: i64) -> Vec<(String, PaperRow)> {
+    use crate::helpers::db::{bind_all, SqlBind};
+    let (mut where_sql, mut binds) = f.clause();
+    if let Some(b) = before { where_sql.push_str(&format!(" AND {PAPER_SORT_TS} < ?")); binds.push(SqlBind::S(b.into())); }
+    binds.push(SqlBind::I(limit.max(1)));
+    let sql = format!("SELECT *, {PAPER_SORT_TS} AS sort_ts FROM script_paper WHERE {where_sql} ORDER BY sort_ts DESC, id DESC LIMIT ?");
+    bind_all(sqlx::query(&sql), &binds).fetch_all(pool).await.unwrap_or_default()
+        .iter().map(|r| (r.get::<String, _>("sort_ts"), row(r))).collect()
+}
+
+/// [E112] Totals over every paper row in the window.
+#[derive(Debug, Default, Clone, Copy, Serialize, PartialEq)]
+pub struct PaperWindowTotals {
+    /// Closed rows, scored or not (a deleted script's rows close unscored).
+    pub closed: i64,
+    pub wins: i64,
+    pub losses: i64,
+    pub realized: f64,
+    /// Rows still open.
+    pub open: i64,
+}
+
+impl PaperWindowTotals {
+    pub fn add(&mut self, o: &PaperWindowTotals) {
+        self.closed += o.closed; self.wins += o.wins; self.losses += o.losses;
+        self.realized += o.realized; self.open += o.open;
+    }
+}
+
+pub async fn window_totals(pool: &SqlitePool, f: &PaperWindowFilter<'_>) -> PaperWindowTotals {
+    use crate::helpers::db::bind_all;
+    let (where_sql, binds) = f.clause();
+    let sql = format!(
+        "SELECT COALESCE(SUM(closed_at IS NOT NULL), 0),
+                COALESCE(SUM(pnl > 0), 0), COALESCE(SUM(pnl < 0), 0),
+                COALESCE(SUM(pnl), 0.0), COALESCE(SUM(closed_at IS NULL), 0)
+           FROM script_paper WHERE {where_sql}");
+    match bind_all(sqlx::query(&sql), &binds).fetch_one(pool).await {
+        Ok(r) => PaperWindowTotals {
+            closed: r.try_get::<i64, _>(0).unwrap_or(0),
+            wins: r.try_get::<i64, _>(1).unwrap_or(0),
+            losses: r.try_get::<i64, _>(2).unwrap_or(0),
+            realized: r.try_get::<f64, _>(3).unwrap_or(0.0),
+            open: r.try_get::<i64, _>(4).unwrap_or(0),
+        },
+        Err(e) => { tracing::error!("❌ DB paper window_totals failed: {}", e); PaperWindowTotals::default() }
+    }
+}
+
+/// [E112] The distinct scripts with a paper row in the window.
+pub async fn window_scripts(pool: &SqlitePool, f: &PaperWindowFilter<'_>) -> Vec<String> {
+    use crate::helpers::db::bind_all;
+    let (where_sql, binds) = f.clause();
+    let sql = format!("SELECT DISTINCT script FROM script_paper WHERE {where_sql}");
+    bind_all(sqlx::query(&sql), &binds).fetch_all(pool).await.unwrap_or_default()
+        .iter().filter_map(|r| r.try_get::<String, _>(0).ok()).collect()
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Summary {
     pub open: i64,

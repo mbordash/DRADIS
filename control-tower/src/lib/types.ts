@@ -1538,6 +1538,51 @@ export interface PaperTradeRow {
   underlying?: string | null;
 }
 
+/** Totals over one posture's trades in a Trade Log window (`/api/tradelog`). [E112] */
+export interface TradeWindowTotals {
+  count: number;
+  wins: number;
+  losses: number;
+  realized: number;
+  fees: number;
+}
+
+/** Totals over the paper rows in a Trade Log window. [E112] */
+export interface PaperWindowTotals {
+  closed: number;
+  wins: number;
+  losses: number;
+  realized: number;
+  open: number;
+}
+
+/** What the Trade Log's window holds, computed on the server over every row
+ *  in it, not only the page on screen. [E112] */
+export interface TradelogWindow {
+  /** Null for "everything recorded". */
+  hours: number | null;
+  since: string | null;
+  real: TradeWindowTotals;
+  ghost: TradeWindowTotals;
+  paper: PaperWindowTotals;
+}
+
+/** One row of a Trade Log page: a real trade or a paper row, with the
+ *  database it came from and the instant that ordered it. [E112] */
+export type TradelogRow =
+  | ({ kind: 'trade'; asset: string; sort_ts: string } & TradeRow)
+  | ({ kind: 'paper'; asset: string; sort_ts: string } & PaperTradeRow);
+
+export interface TradelogPage {
+  rows: TradelogRow[];
+  /** Cursor for the next (older) page; null when this page reached the window's left edge. */
+  next_before: string | null;
+  limit: number;
+  window: TradelogWindow;
+  /** Every strategy with a row in the window, exact ledger names, sorted. */
+  strategies: string[];
+}
+
 /** One squadron a script runs on, with that squadron's latest status row for
  *  it (null until its first tick there). */
 export interface ScriptAttachment {
