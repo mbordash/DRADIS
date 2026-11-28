@@ -3348,7 +3348,58 @@ pub const SNAPSHOT_REPEAT_SECS: u64 = 20;
 /// asset and two flat squadrons would otherwise write identical figures into
 /// different tables, with the second shard's chart left empty.
 type LastSnapshot = Option<(std::time::Instant, [String; 3])>;
-static LAST_SNAPSHOT: std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, LastSnapshot>>> = std::sync::Mutex::new(None);
+/// What the writer remembers per database file: the last row written, and
+/// since when a stepped reading has been waiting for a second reading. [B130]
+#[derive(Default)]
+struct SnapshotMemo {
+    written: LastSnapshot,
+    /// When a stepped reading was first held, and what it read.
+    held: Option<(std::time::Instant, Decimal)>,
+}
+static LAST_SNAPSHOT: std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, SnapshotMemo>>> = std::sync::Mutex::new(None);
+
+/// [B130] A reading whose total is further than this from the last written
+/// snapshot is held until a reading [`SNAPSHOT_HOLD_SECS`] later still says
+/// so. A venue's balance and positions endpoints are not one consistent
+/// read: at a fill the holding shows before the debit, at a settlement the
+/// payout shows before the holding leaves, and a sweep that lands in that
+/// window reads cash plus holdings one stake too high. On production the
+/// closing sniper's $20 stake drew four such spikes on the Portfolio
+/// Overview chart in 48 hours (2026-11-27/28), each gone by the next
+/// reading. A fee is cents and a 15-minute settlement about 30c, so those
+/// land at once; an hourly settlement of a few dollars lands a reading late.
+pub const SNAPSHOT_STEP_HOLD_USD: Decimal = Decimal::ONE;
+/// How long a stepped reading waits for a confirming one. Longer than the
+/// venue's inconsistency (a second or so, seen up to 3 s) and shorter than a
+/// loop's sync beat, so a step is confirmed by the next beat, not the next
+/// loop that happens to read inside the same gap.
+pub const SNAPSHOT_HOLD_SECS: u64 = 15;
+
+/// What to do with a reading of `total` given the last written total and
+/// when a step was first seen. Pure. [B130]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepVerdict {
+    /// Write the row.
+    Write,
+    /// A step seen for the first time, or inside the hold: write nothing yet.
+    Hold,
+}
+pub(crate) fn step_verdict(
+    last_written_total: Option<Decimal>,
+    held_since: Option<std::time::Instant>,
+    total: Decimal,
+    now: std::time::Instant,
+    hold: std::time::Duration,
+) -> StepVerdict {
+    let Some(prev) = last_written_total else { return StepVerdict::Write };
+    if (total - prev).abs() <= SNAPSHOT_STEP_HOLD_USD {
+        return StepVerdict::Write;
+    }
+    match held_since {
+        Some(at) if now.duration_since(at) >= hold => StepVerdict::Write,
+        _ => StepVerdict::Hold,
+    }
+}
 
 /// True when `values` repeat the last written snapshot inside the window, in
 /// which case the row is not written. Pure: the caller notes a write with
@@ -3368,7 +3419,7 @@ pub(crate) fn note_snapshot(last: &mut LastSnapshot, values: &[String; 3], now: 
     *last = Some((now, values.clone()));
 }
 
-fn with_last_snapshot<R>(pool: &SqlitePool, f: impl FnOnce(&mut LastSnapshot) -> R) -> R {
+fn with_snapshot_memo<R>(pool: &SqlitePool, f: impl FnOnce(&mut SnapshotMemo) -> R) -> R {
     let key = pool.connect_options().get_filename().to_path_buf();
     let mut guard = LAST_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
     f(guard.get_or_insert_with(Default::default).entry(key).or_default())
@@ -3377,7 +3428,42 @@ fn with_last_snapshot<R>(pool: &SqlitePool, f: impl FnOnce(&mut LastSnapshot) ->
 pub async fn record_pnl_snapshot(pool: &SqlitePool, session_pnl: Decimal, collateral: Decimal, total_value: Decimal) {
     let values = [session_pnl.to_string(), collateral.to_string(), total_value.to_string()];
     let window = std::time::Duration::from_secs(SNAPSHOT_REPEAT_SECS);
-    if with_last_snapshot(pool, |last| snapshot_is_repeat(last, &values, std::time::Instant::now(), window)) {
+    let hold = std::time::Duration::from_secs(SNAPSHOT_HOLD_SECS);
+    let now = std::time::Instant::now();
+    let write = with_snapshot_memo(pool, |m| {
+        if snapshot_is_repeat(&m.written, &values, now, window) {
+            // Back at the written figure: whatever was held has reverted.
+            m.held = None;
+            return false;
+        }
+        let prev = m.written.as_ref().and_then(|(_, v)| v[2].parse::<Decimal>().ok());
+        // Debug, not info: on Polymarket International two writers (the
+        // status task, which values ghost rows, and the chain-sync task,
+        // which does not) disagree by the ghost book every five minutes, so
+        // the lines would say "held" and "not recorded" all day there.
+        match step_verdict(prev, m.held.map(|(at, _)| at), total_value, now, hold) {
+            StepVerdict::Write => {
+                if let Some((at, held_total)) = m.held.take() {
+                    let secs = now.duration_since(at).as_secs();
+                    if (total_value - prev.unwrap_or(total_value)).abs() <= SNAPSHOT_STEP_HOLD_USD {
+                        debug!("📈 P&L snapshot: a reading ${held_total:.2} held {secs}s ago is not recorded; this reading is back at ${total_value:.2}");
+                    } else {
+                        debug!("📈 P&L snapshot: the step to ${held_total:.2} held {secs}s ago stands; recording ${total_value:.2}");
+                    }
+                }
+                true
+            }
+            StepVerdict::Hold => {
+                if m.held.is_none() {
+                    m.held = Some((now, total_value));
+                    debug!("📈 P&L snapshot held: total ${total_value:.2} steps from the last written ${:.2}; recorded once a reading {}s later still shows it",
+                           prev.unwrap_or_default(), SNAPSHOT_HOLD_SECS);
+                }
+                false
+            }
+        }
+    });
+    if !write {
         return;
     }
     let ts = Utc::now().to_rfc3339();
@@ -3392,10 +3478,83 @@ pub async fn record_pnl_snapshot(pool: &SqlitePool, session_pnl: Decimal, collat
     .await {
         error!("❌ DB pnl_snapshot write failed: {}", e);
     } else {
-        with_last_snapshot(pool, |last| note_snapshot(last, &values, std::time::Instant::now()));
+        with_snapshot_memo(pool, |m| note_snapshot(&mut m.written, &values, std::time::Instant::now()));
     }
 }
 
+#[cfg(test)]
+mod snapshot_step_tests {
+    use super::{step_verdict, StepVerdict::*, SNAPSHOT_HOLD_SECS};
+    use rust_decimal_macros::dec;
+    use std::time::{Duration, Instant};
+
+    const HOLD: Duration = Duration::from_secs(SNAPSHOT_HOLD_SECS);
+
+    /// The production spike of 2026-11-28 05:55Z: $172.96 written, a post-fill
+    /// reading of $192.66, then $172.93 eighty seconds on.
+    #[test]
+    fn a_one_reading_step_is_held_and_the_revert_is_written() {
+        let t0 = Instant::now();
+        assert_eq!(step_verdict(None, None, dec!(172.96), t0, HOLD), Write, "first reading");
+        assert_eq!(step_verdict(Some(dec!(172.96)), None, dec!(192.66), t0 + Duration::from_secs(30), HOLD), Hold);
+        // Another loop reads inside the venue's gap: still held, not confirmed.
+        assert_eq!(step_verdict(Some(dec!(172.96)), Some(t0 + Duration::from_secs(30)), dec!(192.66), t0 + Duration::from_secs(33), HOLD), Hold);
+        // The revert, a fee away from the written figure, is written.
+        assert_eq!(step_verdict(Some(dec!(172.96)), Some(t0 + Duration::from_secs(30)), dec!(172.93), t0 + Duration::from_secs(110), HOLD), Write);
+    }
+
+    /// An Anchor settlement of +$3.30 is a real step: held once, written by the
+    /// next beat.
+    #[test]
+    fn a_step_that_lasts_is_written_after_the_hold() {
+        let t0 = Instant::now();
+        assert_eq!(step_verdict(Some(dec!(170.00)), None, dec!(173.30), t0, HOLD), Hold);
+        assert_eq!(step_verdict(Some(dec!(170.00)), Some(t0), dec!(173.30), t0 + HOLD - Duration::from_secs(1), HOLD), Hold);
+        assert_eq!(step_verdict(Some(dec!(170.00)), Some(t0), dec!(173.30), t0 + HOLD, HOLD), Write);
+        // A step that kept moving is written too: the hold tests "reverted", not "unchanged".
+        assert_eq!(step_verdict(Some(dec!(170.00)), Some(t0), dec!(175.10), t0 + HOLD, HOLD), Write);
+    }
+
+    /// Fees and a 15-minute settlement are under the tolerance and land at once.
+    #[test]
+    fn small_moves_are_written_at_once() {
+        let t0 = Instant::now();
+        assert_eq!(step_verdict(Some(dec!(170.00)), None, dec!(169.98), t0, HOLD), Write);
+        assert_eq!(step_verdict(Some(dec!(170.00)), None, dec!(170.30), t0, HOLD), Write);
+        assert_eq!(step_verdict(Some(dec!(170.00)), None, dec!(171.00), t0, HOLD), Write, "exactly the tolerance is not a step");
+        assert_eq!(step_verdict(Some(dec!(170.00)), None, dec!(171.01), t0, HOLD), Hold);
+    }
+
+    /// Through the writer: the production spike never reaches the table and
+    /// the revert does. Every in-memory pool has its own file name, so its
+    /// memo is its own. Figures no other test writes.
+    #[tokio::test]
+    async fn the_spike_is_not_written_and_the_revert_is() {
+        let pool = super::memory_pool_for_tests().await;
+        let s = dec!(12.5501);
+        super::record_pnl_snapshot(&pool, s, dec!(172.96), dec!(172.96)).await;
+        super::record_pnl_snapshot(&pool, s + dec!(19.70), dec!(172.96), dec!(192.66)).await;
+        super::record_pnl_snapshot(&pool, s - dec!(0.03), dec!(153.23), dec!(172.93)).await;
+        let totals: Vec<String> = sqlx::query_scalar("SELECT total_value FROM pnl_snapshots WHERE session_pnl LIKE '12.5%' OR session_pnl LIKE '32.2%' ORDER BY id")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(totals, vec!["172.96".to_string(), "172.93".to_string()], "the $192.66 reading is held and then dropped");
+    }
+
+    /// A held reading followed by the written figure again, inside the repeat
+    /// window: the repeat is dropped as before and the hold is cleared with it.
+    #[tokio::test]
+    async fn a_repeat_of_the_written_row_clears_the_hold() {
+        let pool = super::memory_pool_for_tests().await;
+        let s = dec!(44.3301);
+        super::record_pnl_snapshot(&pool, s, dec!(500.00), dec!(500.00)).await;
+        super::record_pnl_snapshot(&pool, s + dec!(20), dec!(500.00), dec!(520.00)).await;
+        super::record_pnl_snapshot(&pool, s, dec!(500.00), dec!(500.00)).await;
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pnl_snapshots WHERE session_pnl LIKE '44.33%' OR session_pnl LIKE '64.33%'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(n, 1);
+        super::with_snapshot_memo(&pool, |m| assert!(m.held.is_none(), "the repeat cleared the hold"));
+    }
+}
 #[cfg(test)]
 mod snapshot_repeat_tests {
     use super::{note_snapshot, snapshot_is_repeat, LastSnapshot};
@@ -7957,33 +8116,151 @@ pub async fn get_trade_stats_filtered(
     }
 }
 
+/// The columns every trade-list read selects, in the order [`trade_row_from`] expects.
+const TRADE_ROW_COLUMNS: &str = "ts, strategy, market, side, entry_price, exit_price, shares, pnl, reason, \
+                                venue, market_class, underlying, fees, ghost, intent_id";
+
+/// One `trades` row selected with [`TRADE_ROW_COLUMNS`]; `None` when a required
+/// column is missing or malformed, which the list readers skip rather than fail.
+fn trade_row_from(r: &sqlx::sqlite::SqliteRow) -> Option<TradeRow> {
+    Some(TradeRow {
+        ts:          r.try_get::<String, _>(0).ok()?,
+        strategy:    r.try_get::<String, _>(1).ok()?,
+        market:      r.try_get::<String, _>(2).ok()?,
+        side:        r.try_get::<String, _>(3).ok()?,
+        entry_price: r.try_get::<String, _>(4).ok()?,
+        exit_price:  r.try_get::<String, _>(5).ok()?,
+        shares:      r.try_get::<String, _>(6).ok()?,
+        pnl:         r.try_get::<String, _>(7).ok()?,
+        reason:      r.try_get::<String, _>(8).ok()?,
+        venue:        r.try_get::<Option<String>, _>(9).ok().flatten(),
+        market_class: r.try_get::<Option<String>, _>(10).ok().flatten(),
+        underlying:   r.try_get::<Option<String>, _>(11).ok().flatten(),
+        fees:         r.try_get::<Option<String>, _>(12).ok().flatten(),
+        ghost:        r.try_get::<i64, _>(13).map(|v| v != 0).unwrap_or(false),
+        intent_id:    r.try_get::<Option<i64>, _>(14).ok().flatten(),
+    })
+}
+
 pub async fn get_recent_trades(pool: &SqlitePool, limit: i64) -> Vec<TradeRow> {
-    match sqlx::query(
-        "SELECT ts, strategy, market, side, entry_price, exit_price, shares, pnl, reason,
-                venue, market_class, underlying, fees, ghost, intent_id
-         FROM trades ORDER BY ts DESC LIMIT ?"
-    )
+    match sqlx::query(&format!("SELECT {TRADE_ROW_COLUMNS} FROM trades ORDER BY ts DESC LIMIT ?"))
     .bind(limit)
     .fetch_all(pool)
     .await {
-        Ok(rows) => rows.into_iter().filter_map(|r| Some(TradeRow {
-            ts:          r.try_get::<String, _>(0).ok()?,
-            strategy:    r.try_get::<String, _>(1).ok()?,
-            market:      r.try_get::<String, _>(2).ok()?,
-            side:        r.try_get::<String, _>(3).ok()?,
-            entry_price: r.try_get::<String, _>(4).ok()?,
-            exit_price:  r.try_get::<String, _>(5).ok()?,
-            shares:      r.try_get::<String, _>(6).ok()?,
-            pnl:         r.try_get::<String, _>(7).ok()?,
-            reason:      r.try_get::<String, _>(8).ok()?,
-            venue:        r.try_get::<Option<String>, _>(9).ok().flatten(),
-            market_class: r.try_get::<Option<String>, _>(10).ok().flatten(),
-            underlying:   r.try_get::<Option<String>, _>(11).ok().flatten(),
-            fees:         r.try_get::<Option<String>, _>(12).ok().flatten(),
-            ghost:        r.try_get::<i64, _>(13).map(|v| v != 0).unwrap_or(false),
-            intent_id:    r.try_get::<Option<i64>, _>(14).ok().flatten(),
-        })).collect(),
+        Ok(rows) => rows.iter().filter_map(trade_row_from).collect(),
         Err(e) => { error!("❌ DB get_recent_trades failed: {}", e); vec![] }
+    }
+}
+
+/// [E112] What the Trade Log's windowed read narrows the `trades` table to.
+/// Every field optional; `None` means no narrowing on that axis.
+#[derive(Debug, Default, Clone)]
+pub struct TradeWindowFilter<'a> {
+    /// Rows at or after this RFC 3339 instant (the window's left edge).
+    pub since: Option<&'a str>,
+    /// One underlying, for a coin aliased into a shared database (Kalshi).
+    pub underlying: Option<&'a str>,
+    /// Exact ledger strategy names; an empty list matches nothing.
+    pub strategies: Option<&'a [String]>,
+    /// `yes` or `no`, any case.
+    pub side: Option<&'a str>,
+}
+
+/// A bound value for a dynamically built query.
+pub(crate) enum SqlBind { S(String), I(i64) }
+
+impl TradeWindowFilter<'_> {
+    /// The `WHERE` clause (always present, `1=1` when nothing narrows) and its
+    /// binds, in order.
+    pub(crate) fn clause(&self) -> (String, Vec<SqlBind>) {
+        let mut sql = vec!["1=1".to_string()];
+        let mut binds = Vec::new();
+        if let Some(since) = self.since { sql.push("ts >= ?".into()); binds.push(SqlBind::S(since.into())); }
+        if let Some(u) = self.underlying { sql.push("underlying = ?".into()); binds.push(SqlBind::S(u.into())); }
+        if let Some(names) = self.strategies {
+            if names.is_empty() { sql.push("0".into()); }
+            else {
+                sql.push(format!("strategy IN ({})", vec!["?"; names.len()].join(",")));
+                binds.extend(names.iter().map(|n| SqlBind::S(n.clone())));
+            }
+        }
+        if let Some(side) = self.side { sql.push("UPPER(side) = ?".into()); binds.push(SqlBind::S(side.to_ascii_uppercase())); }
+        (sql.join(" AND "), binds)
+    }
+}
+
+pub(crate) fn bind_all<'q>(mut q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>, binds: &'q [SqlBind])
+    -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
+    for b in binds {
+        q = match b { SqlBind::S(s) => q.bind(s.as_str()), SqlBind::I(i) => q.bind(*i) };
+    }
+    q
+}
+
+/// [E112] One page of completed trades inside the window, newest first:
+/// `limit` rows with `ts` strictly before `before` (the previous page's last
+/// `ts`), or the newest `limit` rows when there is no cursor. The page is cut
+/// on the stored `ts` string, the same key `ORDER BY ts DESC` sorts on.
+pub async fn trades_window_page(pool: &SqlitePool, f: &TradeWindowFilter<'_>, before: Option<&str>, limit: i64) -> Vec<TradeRow> {
+    let (mut where_sql, mut binds) = f.clause();
+    if let Some(b) = before { where_sql.push_str(" AND ts < ?"); binds.push(SqlBind::S(b.into())); }
+    binds.push(SqlBind::I(limit.max(1)));
+    let sql = format!("SELECT {TRADE_ROW_COLUMNS} FROM trades WHERE {where_sql} ORDER BY ts DESC, id DESC LIMIT ?");
+    match bind_all(sqlx::query(&sql), &binds).fetch_all(pool).await {
+        Ok(rows) => rows.iter().filter_map(trade_row_from).collect(),
+        Err(e) => { error!("❌ DB trades_window_page failed: {}", e); vec![] }
+    }
+}
+
+/// [E112] Totals over every trade in the window of one posture (real or
+/// ghost), so the Trade Log's footer describes the whole window and not the
+/// page on screen.
+#[derive(Debug, Default, Clone, Copy, Serialize, PartialEq)]
+pub struct TradeWindowTotals {
+    pub count: i64,
+    pub wins: i64,
+    pub losses: i64,
+    pub realized: f64,
+    pub fees: f64,
+}
+
+impl TradeWindowTotals {
+    pub fn add(&mut self, o: &TradeWindowTotals) {
+        self.count += o.count; self.wins += o.wins; self.losses += o.losses;
+        self.realized += o.realized; self.fees += o.fees;
+    }
+}
+
+pub async fn trades_window_totals(pool: &SqlitePool, f: &TradeWindowFilter<'_>, ghost: bool) -> TradeWindowTotals {
+    let (where_sql, mut binds) = f.clause();
+    binds.push(SqlBind::I(ghost as i64));
+    let sql = format!(
+        "SELECT COUNT(*),
+                COALESCE(SUM(CASE WHEN CAST(pnl AS REAL) > 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN CAST(pnl AS REAL) < 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CAST(pnl AS REAL)), 0.0),
+                COALESCE(SUM(CAST(COALESCE(fees, '0') AS REAL)), 0.0)
+           FROM trades WHERE {where_sql} AND COALESCE(ghost, 0) = ?");
+    match bind_all(sqlx::query(&sql), &binds).fetch_one(pool).await {
+        Ok(r) => TradeWindowTotals {
+            count: r.try_get::<i64, _>(0).unwrap_or(0),
+            wins: r.try_get::<i64, _>(1).unwrap_or(0),
+            losses: r.try_get::<i64, _>(2).unwrap_or(0),
+            realized: r.try_get::<f64, _>(3).unwrap_or(0.0),
+            fees: r.try_get::<f64, _>(4).unwrap_or(0.0),
+        },
+        Err(e) => { error!("❌ DB trades_window_totals failed: {}", e); TradeWindowTotals::default() }
+    }
+}
+
+/// [E112] The distinct strategy names with a trade in the window, for the
+/// Trade Log's strategy pills (which otherwise would list only the page).
+pub async fn trades_window_strategies(pool: &SqlitePool, f: &TradeWindowFilter<'_>) -> Vec<String> {
+    let (where_sql, binds) = f.clause();
+    let sql = format!("SELECT DISTINCT strategy FROM trades WHERE {where_sql}");
+    match bind_all(sqlx::query(&sql), &binds).fetch_all(pool).await {
+        Ok(rows) => rows.iter().filter_map(|r| r.try_get::<String, _>(0).ok()).collect(),
+        Err(e) => { error!("❌ DB trades_window_strategies failed: {}", e); vec![] }
     }
 }
 

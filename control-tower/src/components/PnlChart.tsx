@@ -23,9 +23,10 @@ import {
 } from 'recharts';
 import type { PnlSnapshotRow, PortfolioValue, TradeRow, OpenPositionRow } from '@/lib/types';
 import {
-  PNL_RANGES, type PnlRange, rangeEnabled, availableHours, formatPointTime, formatHistoryStart,
+  type PnlRange, rangeEnabled, availableHours, formatPointTime, formatHistoryStart,
   historyBeginsAfterWindow,
 } from '@/lib/pnlRange';
+import RangeControl from './RangeControl';
 
 interface Props {
   data: PnlSnapshotRow[];
@@ -401,31 +402,13 @@ export default function PnlChart({
   const positionEvents = positionsInRange;
 
   const rangeControl = (
-    <div className="flex items-center gap-0.5 rounded border border-[#1e1e32] bg-[#0d0d1a] p-0.5" role="group" aria-label="History window">
-      {PNL_RANGES.map(r => {
-        const enabled = rangeEnabled(r.id, avail);
-        const active = r.id === range;
-        return (
-          <button
-            key={r.id}
-            type="button"
-            disabled={!enabled}
-            aria-pressed={active}
-            onClick={() => { if (enabled && !active) onRangeChange(r.id); }}
-            title={enabled
-              ? (r.hours === null ? 'Show everything recorded' : `Show the last ${r.label}`)
-              : (historyStart ? `Not enough history yet: it begins ${formatHistoryStart(historyStart)}` : 'Not enough history yet')}
-            className={`px-2 py-0.5 rounded text-[10px] font-mono transition-colors ${
-              active ? 'bg-indigo-500/25 text-indigo-200'
-              : enabled ? 'text-gray-400 hover:text-gray-200 hover:bg-[#15152a]'
-              : 'text-gray-700 cursor-not-allowed'
-            }`}
-          >
-            {r.label}
-          </button>
-        );
-      })}
-    </div>
+    <RangeControl
+      range={range}
+      onChange={onRangeChange}
+      enabled={r => rangeEnabled(r, avail)}
+      disabledTitle={historyStart ? `Not enough history yet: it begins ${formatHistoryStart(historyStart)}` : 'Not enough history yet'}
+      ariaLabel="History window"
+    />
   );
 
   if (chartData.length === 0) {

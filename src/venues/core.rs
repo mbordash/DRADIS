@@ -1056,6 +1056,23 @@ mod exit_split_tests {
     }
 }
 
+/// Why a venue loop is running its dashboard sync. [B130]
+///
+/// A sync right after a fill confirms the fill: the venue's positions list
+/// already shows the new holding while its balance can lag the debit by a
+/// second or more (Kalshi, 2026-11-28, twice), so cash plus holdings read
+/// one stake too high. A P&L snapshot is a figure for the chart, the session
+/// P&L and the LLM advisor, and a figure taken while the venue's own books
+/// disagree is not one, so a post-fill sync records none; the next scheduled
+/// sync does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DashboardSync {
+    /// The loop's regular beat (and its first sync): records a P&L snapshot.
+    Scheduled,
+    /// Right after a fill, to confirm it: records no P&L snapshot.
+    PostFill,
+}
+
 pub fn collateral_after_failed_read(last: Option<Decimal>, starting: Decimal) -> Decimal {
     last.unwrap_or(starting)
 }

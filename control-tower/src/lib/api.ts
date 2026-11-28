@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU Affero General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-import type { PaperTradeRow, DynamicConfig, ConfigFieldSchema, PnlSnapshotRow, PnlSpan, TradeRow, TradeStats, OpenPositionRow, LlmRecommendationRow, LlmActionRow, ViperDef, StatusResponse, PortfolioValue, CollateralPoolsResponse, VenueIncome, PositionQuote, SquadronSummary, TelemetrySnapshot, TelemetrySample } from './types';
+import type { PaperTradeRow, DynamicConfig, ConfigFieldSchema, PnlSnapshotRow, PnlSpan, TradeRow, TradeStats, OpenPositionRow, LlmRecommendationRow, LlmActionRow, ViperDef, StatusResponse, PortfolioValue, CollateralPoolsResponse, VenueIncome, PositionQuote, SquadronSummary, TelemetrySnapshot, TelemetrySample, TradelogPage } from './types';
 
 // In development, NEXT_PUBLIC_API_URL=http://localhost:9000 (set in .env.local)
 // hits the DRADIS API directly.
@@ -114,6 +114,25 @@ export async function getPaperTrades(limit = 200, asset?: string, script?: strin
   const url = withAsset(`${BASE}/api/vipers/paper-trades?limit=${limit}${q}`, asset);
   const res = await fetch(url, { cache: 'no-store' });
   if (!res.ok) throw new Error(`GET /api/vipers/paper-trades → ${res.status}`);
+  return res.json();
+}
+
+/** One page of the Trade Log's window: real trades and paper rows newest
+ *  first, with the window's totals. `hours` absent means everything recorded;
+ *  `before` is the previous page's `next_before`. [E112] */
+export async function getTradelogPage(opts: {
+  hours?: number | null; asset?: string; strategies?: string[]; side?: string; paper?: boolean; limit?: number; before?: string | null;
+}): Promise<TradelogPage> {
+  const q = new URLSearchParams();
+  if (opts.hours != null) q.set('hours', String(Math.max(1, Math.round(opts.hours))));
+  if (opts.strategies && opts.strategies.length > 0) q.set('strategy', opts.strategies.join(','));
+  if (opts.side) q.set('side', opts.side);
+  if (opts.paper === false) q.set('paper', 'false');
+  if (opts.limit) q.set('limit', String(opts.limit));
+  if (opts.before) q.set('before', opts.before);
+  const url = withAsset(`${BASE}/api/tradelog?${q.toString()}`, opts.asset);
+  const res = await fetch(url, { cache: 'no-store' });
+  if (!res.ok) throw new Error(`GET /api/tradelog → ${res.status}`);
   return res.json();
 }
 

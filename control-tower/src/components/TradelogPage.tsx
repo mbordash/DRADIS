@@ -16,11 +16,13 @@
 // You should have received a copy of the GNU Affero General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect, useCallback } from 'react';
 import useSWR from 'swr';
-import type { TradeRow, OpenPositionRow, TradeStats, PositionQuote, PaperTradeRow } from '@/lib/types';
-import { getTrades, getTradeStats, getOpenPositions, getPositionQuotes, getPaperTrades, downloadTradelogCsv } from '@/lib/api';
+import type { TradeRow, OpenPositionRow, TradeStats, PositionQuote, PaperTradeRow, TradelogWindow } from '@/lib/types';
+import { getTradelogPage, getTradeStats, getOpenPositions, getPositionQuotes, downloadTradelogCsv } from '@/lib/api';
 import { DEMO_MODE } from '@/lib/demo';
+import { type PnlRange, PNL_RANGES, PNL_RANGE_STORE_KEY, isPnlRange } from '@/lib/pnlRange';
+import RangeControl from './RangeControl';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -330,12 +332,11 @@ function FilterPill({
 /**
  * Top-of-page totals.
  *
- * `entries` is a bounded recent window (200 rows per asset, and the API clamps
- * any limit to 500), so completed-mission counts and realized P&L come from
- * `stats` — lifetime aggregates computed server-side in SQL — rather than a
- * reduce over what happens to be loaded. Launches, in-flight, and unrealized
- * P&L still come from `entries`: those describe currently-open positions, which
- * are never truncated.
+ * `entries` is one page of a time window [E112], so completed-mission counts
+ * and realized P&L come from `stats` — lifetime aggregates computed
+ * server-side in SQL — rather than a reduce over what happens to be loaded.
+ * Launches, in-flight, and unrealized P&L still come from `entries`: those
+ * describe currently-open positions, which are never windowed or paged.
  */
 /**
  * `unknown` carries why the figures are not known yet ("loading…" or a load
@@ -506,30 +507,37 @@ function ExportCsvButton({ assets }: { assets: string[] }) {
  *  server ([E105]); null while no such filter is set or the read is pending. */
 type FilterLifetime = { count: number; wins: number; losses: number; realized: number } | null;
 
-function FilteredPnl({ filtered, edge, truncated, lifetime }: {
-  filtered: LogEntry[]; edge: 'border-t' | 'border-b'; truncated: boolean; lifetime: FilterLifetime;
+function FilteredPnl({ open, window: w, windowLabel, edge, lifetime }: {
+  /** The open rows in view (positions, and open paper rows): unrealized is theirs. */
+  open: LogEntry[];
+  /** The window's totals from the server, over every row in it under the same filters. */
+  window: TradelogWindow;
+  /** "over the last 24h" or "over everything recorded". */
+  windowLabel: string;
+  edge: 'border-t' | 'border-b'; lifetime: FilterLifetime;
 }) {
   // Simulated rows (instance ghost mode, the GBoost and Anchor shadow
   // lanes) stay out of the money figures, matching the lifetime cards
   // above, which the server already scopes to real rows. A live
   // operator must never read a simulated loss as money lost; a customer
   // in ghost mode still gets their simulated running total on its own
-  // line, labeled as such.
+  // line, labeled as such. [E112] Realized, Ghost and Paper are the
+  // window's totals, computed on the server over every row in it, so they
+  // do not change as the pages are turned; only Unrealized is read from
+  // the rows in view, since the open book is never paged.
   const sum  = (xs: LogEntry[]) => xs.reduce((s, e) => s + (e.pnl ?? 0), 0);
-  const real = filtered.filter(e => !e.ghost && !e.paper);
-  const sim  = filtered.filter(e => e.ghost);
-  const paper = filtered.filter(e => e.paper && e.status === 'completed' && e.pnl !== null);
-  const paperPnl = sum(paper);
-  const realized   = sum(real.filter(e => e.status === 'completed'));
-  const unrealized = sum(real.filter(e => e.status !== 'completed' && e.pnl !== null));
+  const realized   = w.real.realized;
+  const unrealized = sum(open.filter(e => !e.ghost && !e.paper && e.pnl !== null));
   const net = realized + unrealized;
-  const simulated = sum(sim.filter(e => e.status === 'completed' || e.pnl !== null));
+  const simulated = w.ghost.realized;
+  const paperPnl = w.paper.realized;
   return (
     <div className={`px-4 py-3 ${edge} border-[#1e1e32] flex flex-wrap gap-6 text-xs font-mono`}>
-      <span className="text-gray-500">
-        Realized: <span className={realized >= 0 ? 'text-green-400' : 'text-red-400'}>
+      <span className="text-gray-500" title={`Every real completed trade in the window ${windowLabel}, under the current filters: ${w.real.count} trades, ${w.real.wins}W/${w.real.losses}L, fees $${w.real.fees.toFixed(4)}. Not only the rows on this page.`}>
+        Realized {windowLabel}: <span className={realized >= 0 ? 'text-green-400' : 'text-red-400'}>
           {realized >= 0 ? '+' : ''}${realized.toFixed(4)}
         </span>
+        <span className="text-gray-600"> ({w.real.count} trades, {w.real.wins}W/{w.real.losses}L)</span>
       </span>
       <span className="text-gray-500">
         Unrealized: <span className={unrealized >= 0 ? 'text-green-400' : 'text-red-400'}>
@@ -541,20 +549,20 @@ function FilteredPnl({ filtered, edge, truncated, lifetime }: {
           {net >= 0 ? '+' : ''}${net.toFixed(4)}
         </span>
       </span>
-      {sim.length > 0 && (
-        <span className="text-gray-500" title="Ghost rows: instance ghost mode and the GBoost / Anchor shadow lanes. Simulated fills, not money; kept out of Realized, Unrealized and Net.">
+      {w.ghost.count > 0 && (
+        <span className="text-gray-500" title="Ghost rows in the window: instance ghost mode and the GBoost / Anchor shadow lanes. Simulated fills, not money; kept out of Realized, Unrealized and Net.">
           👻 Ghost: <span className="text-amber-400 opacity-80">
             {simulated >= 0 ? '+' : ''}${simulated.toFixed(4)}
           </span>
-          <span className="text-gray-600"> ({sim.length} {sim.length === 1 ? 'row' : 'rows'}, not money)</span>
+          <span className="text-gray-600"> ({w.ghost.count} {w.ghost.count === 1 ? 'row' : 'rows'}, not money)</span>
         </span>
       )}
-      {paper.length > 0 && (
-        <span className="text-gray-500" title="Script vipers' paper trades: each script's own ledger; no order was sent. Not money; kept out of Realized, Unrealized and Net.">
+      {w.paper.closed > 0 && (
+        <span className="text-gray-500" title="Script vipers' paper trades closed in the window: each script's own ledger; no order was sent. Not money; kept out of Realized, Unrealized and Net.">
           📝 Paper: <span className="text-sky-300 opacity-80">
             {paperPnl >= 0 ? '+' : ''}${paperPnl.toFixed(4)}
           </span>
-          <span className="text-gray-600"> ({paper.length} closed, not money)</span>
+          <span className="text-gray-600"> ({w.paper.closed} closed, {w.paper.wins}W/{w.paper.losses}L, not money)</span>
         </span>
       )}
       {lifetime && (
@@ -568,23 +576,20 @@ function FilteredPnl({ filtered, edge, truncated, lifetime }: {
           <span className="text-gray-600"> ({lifetime.count} trades, {lifetime.wins}W/{lifetime.losses}L)</span>
         </span>
       )}
-      {truncated && (
-        <span
-          className="text-gray-600 basis-full"
-          title={`The log loads the ${TRADE_WINDOW_ROWS} most recent trades per coin, and the ${PAPER_WINDOW_ROWS} most recent paper trades of each script on each coin. Realized, Unrealized and Net cover only the rows that are loaded and match the filters; a viper's older trades are not in them. The cards above are lifetime totals.`}
-        >
-          Realized and Net above: the {TRADE_WINDOW_ROWS} most recent trades per coin only, not lifetime
-        </span>
-      )}
     </div>
   );
 }
 
-/** Rows fetched per asset for the log. The ledger holds more than this on a busy
- *  instance, so a sum over the loaded rows is a window, not a lifetime figure;
- *  `FilteredPnl` says so whenever any asset's fetch came back full. */
-const TRADE_WINDOW_ROWS = 200;
-const PAPER_WINDOW_ROWS = 50;
+/** Rows per page. The window is cut into pages on the server [E112]; the
+ *  footer's totals cover the whole window whatever page is in view. */
+const PAGE_ROWS = 100;
+
+/** How the footer names the window: the picker's label for a fixed window,
+ *  or everything recorded. */
+function windowLabelOf(range: PnlRange): string {
+  const def = PNL_RANGES.find(r => r.id === range);
+  return def && def.hours !== null ? `over the last ${def.label}` : 'over everything recorded';
+}
 
 export default function TradelogPage({ availableAssets }: Props) {
   // ── Filters ──────────────────────────────────────────────────────────────────
@@ -596,6 +601,27 @@ export default function TradelogPage({ availableAssets }: Props) {
   // where the operator looks for trades; hidden in one press when a busy paper
   // viper crowds the real ones.
   const [showPaper,      setShowPaper]      = useState<boolean>(true);
+  // [E112] The time window, shared with the Portfolio Overview chart through
+  // the same remembered choice (a convenience only; the rows never come from
+  // storage). Every window is offered here: a window the ledger cannot fill
+  // simply holds fewer rows, and the footer names the window either way.
+  const [range, setRange] = useState<PnlRange>('24h');
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(PNL_RANGE_STORE_KEY);
+      if (isPnlRange(saved)) setRange(saved);
+    } catch { /* storage unavailable: keep the default */ }
+  }, []);
+  const changeRange = useCallback((r: PnlRange) => {
+    setRange(r);
+    try { localStorage.setItem(PNL_RANGE_STORE_KEY, r); } catch { /* ignore */ }
+  }, []);
+  const rangeHours = PNL_RANGES.find(r => r.id === range)?.hours ?? null;
+  // Pages are cursors into the window: page N reads the rows older than
+  // `stack[N-1]`, the last instant of page N-1. The stack is keyed by the
+  // window and filters it was turned under, so any change of either reads as
+  // an empty stack at once, with no request made against a stale cursor.
+  const [cursorState, setCursorState] = useState<{ key: string; stack: string[] }>({ key: '', stack: [] });
 
   // ── RTB state ───────────────────────────────────────────────────────────────
   const [rtbEntry,   setRtbEntry]   = useState<LogEntry | null>(null);
@@ -604,41 +630,39 @@ export default function TradelogPage({ availableAssets }: Props) {
   // ── Fetch all assets in parallel ─────────────────────────────────────────────
   const assets = availableAssets.length > 0 ? availableAssets : ['btc', 'eth', 'sol', 'xrp', 'doge'];
 
-  const { data: tradesData, isLoading: tradesLoading, error: tradesError } = useSWR(
-    ['tradelog-trades', assets.join(',')],
-    async () => {
-      const results = await Promise.all(assets.map(a => getTrades(TRADE_WINDOW_ROWS, a).then(rows => rows.map(r => ({ asset: a, ...r })))));
-      return results.flat();
-    },
-    { refreshInterval: 15_000 },
+  const sideParam = sideFilter === 'all' ? undefined : sideFilter.toLowerCase();
+  const assetParam = assetFilter === 'all' ? undefined : assetFilter;
+  // [E112] The strategy pill shows a short name; the server needs the exact
+  // ledger strings. The window's facet list is the authority: every name in
+  // it that shortens to the pill is sent (the server computes the facets
+  // without the strategy filter, so the list does not depend on this choice).
+  // Before the first answer, or for a name the window no longer holds, invert
+  // the short form: the raw name for scripts, the raw name plus "Strategy"
+  // for built-ins. An adopted holding is labeled `ChainAdopted` with no
+  // suffix, which is why the facets come first.
+  const [facets, setFacets] = useState<string[]>([]);
+  const filterStrategies = useMemo(() => {
+    if (strategyFilter === 'all') return [] as string[];
+    const fromFacets = facets.filter(n => shortStrategy(n) === strategyFilter).sort();
+    if (fromFacets.length > 0) return fromFacets;
+    return [strategyFilter.startsWith('Script:') ? strategyFilter : `${strategyFilter}Strategy`];
+  }, [facets, strategyFilter]);
+  const filterKey = [range, assetFilter, filterStrategies.join(','), sideFilter, showPaper ? 'p' : '-'].join('|');
+  const cursors = cursorState.key === filterKey ? cursorState.stack : [];
+  const before = cursors.length > 0 ? cursors[cursors.length - 1] : null;
+
+  const { data: pageData, isLoading: pageLoading, error: pageError } = useSWR(
+    ['tradelog-page', filterKey, before ?? ''],
+    () => getTradelogPage({ hours: rangeHours, asset: assetParam, strategies: filterStrategies, side: sideParam, paper: showPaper, limit: PAGE_ROWS, before }),
+    { refreshInterval: 15_000, keepPreviousData: true },
   );
-  // A per-asset fetch that came back full means the ledger has older rows the
-  // log is not showing, so a filtered sum is a window. [E105] The Tradelog
-  // read -$0.69 for a viper whose 282 trades stood at +$0.72: the window held
-  // its last 189 trades and all four of its losses, and nothing said so.
-  const tradeWindowTruncated = useMemo(() => {
-    const rows = tradesData ?? [];
-    return assets.some(a => rows.filter(r => r.asset === a).length >= TRADE_WINDOW_ROWS);
-  }, [tradesData, assets]);
+  useEffect(() => { if (pageData) setFacets(pageData.strategies); }, [pageData]);
+  const pageRows = pageData?.rows ?? [];
+  const windowTotals: TradelogWindow | null = pageData?.window ?? null;
 
   // [E105] Lifetime figures for the active strategy/side filter, from the
-  // ledger. The strategy pill shows a short name; the ledger needs the exact
-  // string, so every loaded raw name that shortens to the pill is asked for
-  // (normally one) and the answers are summed, per coin in view.
-  const lifetimeStrategies = useMemo(() => {
-    if (strategyFilter === 'all') return [] as string[];
-    const raw = new Set<string>();
-    // Ghost rows are included here; the server answers 0 for a name that has
-    // only ghost rows, so they cost nothing and never widen the figure.
-    for (const r of tradesData ?? []) if (shortStrategy(r.strategy) === strategyFilter) raw.add(r.strategy);
-    // No loaded completed row carries this name (only paper rows, or only an
-    // open position, or every completed trade aged out of the window, which is
-    // the case this figure exists for). The pill is the raw name for scripts
-    // and the raw name minus "Strategy" for built-ins, so invert that; a
-    // strategy filter must never fall through to an unfiltered read.
-    if (raw.size === 0) raw.add(strategyFilter.startsWith('Script:') ? strategyFilter : `${strategyFilter}Strategy`);
-    return Array.from(raw).sort();
-  }, [tradesData, strategyFilter]);
+  // ledger, beside the window's own.
+  const lifetimeStrategies = filterStrategies;
   const lifetimeWanted = strategyFilter !== 'all' || sideFilter !== 'all';
   const lifetimeAssets = assetFilter === 'all' ? assets : assets.filter(a => a === assetFilter);
   const { data: lifetimeData } = useSWR(
@@ -676,20 +700,6 @@ export default function TradelogPage({ availableAssets }: Props) {
     { refreshInterval: 15_000 },
   );
 
-  const { data: paperData } = useSWR(
-    ['tradelog-paper', assets.join(',')],
-    async () => {
-      // A failed read leaves paper rows out; it must not blank the real log.
-      // [B126] The paper window is per script per coin on the server, so a
-      // quiet script keeps weeks of rows beside the busy ones; 50 per window
-      // keeps the answer small (scripts x coins x 50 at most).
-      const results = await Promise.allSettled(assets.map(a => getPaperTrades(PAPER_WINDOW_ROWS, a).then(rows => ({ asset: a, rows }))));
-      return results.flatMap(r => (r.status === 'fulfilled' ? [r.value] : []));
-    },
-    { refreshInterval: 15_000 },
-  );
-
-  const allTrades = tradesData ?? [];
   const allStats = statsData ?? [];
   const allPositions = positionsData ?? [];
 
@@ -697,9 +707,11 @@ export default function TradelogPage({ availableAssets }: Props) {
   // refresh with the last good data still cached is not "unknown": SWR keeps
   // that data, and the list below keeps showing it, so only a read that has
   // never succeeded blanks the cards.
-  const loadErr = (!tradesData && tradesError) || (!statsData && statsError) || (!positionsData && positionsError);
+  const loadErr = (!pageData && pageError) || (!statsData && statsError) || (!positionsData && positionsError);
+  // A page turn or a filter change keeps the previous page while the next
+  // loads, so the cards blank only until the first page has ever arrived.
   const summaryUnknown: string | null =
-    tradesLoading || statsLoading || positionsLoading ? 'loading…'
+    (pageLoading && !pageData) || statsLoading || positionsLoading ? 'loading…'
       : loadErr ? `couldn't load: ${loadErr instanceof Error ? loadErr.message : String(loadErr)}`
       : null;
 
@@ -748,48 +760,42 @@ export default function TradelogPage({ availableAssets }: Props) {
     return m;
   }, [quotes]);
 
-  const isLoading = tradesLoading || positionsLoading;
+  const isLoading = (pageLoading && !pageData) || positionsLoading;
 
   // ── Build unified log ────────────────────────────────────────────────────────
+  // [E112] One page of the window's completed rows (real trades and paper
+  // rows, as the server merged them), plus every open position, which is the
+  // live book and never paged.
   const allEntries = useMemo((): LogEntry[] => {
-    const byAsset: Record<string, { trades: TradeRow[]; positions: OpenPositionRow[] }> = {};
-    for (const a of assets) {
-      byAsset[a] = { trades: [], positions: [] };
-    }
-    for (const t of allTrades as (TradeRow & { asset: string })[]) {
-      if (byAsset[t.asset]) {
-        const { asset: _a, ...row } = t as TradeRow & { asset: string };
-        byAsset[t.asset].trades.push(row);
-      }
+    const byAsset: Record<string, { trades: TradeRow[]; positions: OpenPositionRow[]; paper: PaperTradeRow[] }> = {};
+    const bucket = (a: string) => (byAsset[a] ??= { trades: [], positions: [], paper: [] });
+    for (const a of assets) bucket(a);
+    for (const r of pageRows) {
+      if (r.kind === 'trade') { const { kind: _k, asset, sort_ts: _s, ...row } = r; bucket(asset).trades.push(row); }
+      else { const { kind: _k, asset, sort_ts: _s, ...row } = r; bucket(asset).paper.push(row); }
     }
     for (const p of allPositions as (OpenPositionRow & { asset: string })[]) {
-      if (byAsset[p.asset]) {
-        const { asset: _a, ...row } = p as OpenPositionRow & { asset: string };
-        byAsset[p.asset].positions.push(row);
-      }
+      const { asset, ...row } = p;
+      bucket(asset).positions.push(row);
     }
-
     const entries: LogEntry[] = [];
-    for (const a of assets) {
-      entries.push(...assetToEntries(a, byAsset[a].trades, byAsset[a].positions, quoteByToken));
-    }
-    // Defensive: the asset list names one entry per database today, so no
-    // row arrives twice; should two ever share one, keep one of each row.
-    const seenPaper = new Set<string>();
-    for (const { asset, rows } of paperData ?? []) {
-      const fresh = rows.filter(r => !seenPaper.has(`${r.script}:${r.id}:${r.opened_at}`));
-      fresh.forEach(r => seenPaper.add(`${r.script}:${r.id}:${r.opened_at}`));
-      entries.push(...paperToEntries(asset, fresh));
+    for (const [a, b] of Object.entries(byAsset)) {
+      entries.push(...assetToEntries(a, b.trades, b.positions, quoteByToken));
+      entries.push(...paperToEntries(a, b.paper));
     }
     entries.sort((a, b) => b.ts.getTime() - a.ts.getTime());
     return entries;
-  }, [allTrades, allPositions, assets, quoteByToken, paperData]);
+  }, [pageRows, allPositions, assets, quoteByToken]);
 
   // ── Derived filter options ──────────────────────────────────────────────────
+  // [E112] Every strategy with a row in the window, from the server, plus
+  // the open positions' own; not only the page in view.
   const strategies = useMemo(() => {
-    const set = new Set(allEntries.map(e => shortStrategy(e.strategy)));
+    const set = new Set<string>();
+    for (const name of pageData?.strategies ?? []) set.add(shortStrategy(name));
+    for (const e of allEntries) set.add(shortStrategy(e.strategy));
     return ['all', ...Array.from(set).sort()];
-  }, [allEntries]);
+  }, [pageData, allEntries]);
 
   // ── Apply filters ────────────────────────────────────────────────────────────
   const filtered = useMemo(() => {
@@ -802,7 +808,19 @@ export default function TradelogPage({ availableAssets }: Props) {
       return true;
     });
   }, [allEntries, assetFilter, statusFilter, strategyFilter, sideFilter, showPaper]);
-  const paperCount = useMemo(() => allEntries.filter(e => e.paper).length, [allEntries]);
+  // Paper rows in the window (closed and open), from the server's totals, for
+  // the pill's count. The pill itself is offered whenever any script has a
+  // paper row in the window (the facets say so, whatever the other filters
+  // and whether paper is shown), so it never vanishes under a filter.
+  const paperCount = windowTotals ? windowTotals.paper.closed + windowTotals.paper.open : 0;
+  const paperKnown = facets.some(n => n.startsWith('Script:'));
+  const openEntries = useMemo(() => filtered.filter(e => e.status !== 'completed'), [filtered]);
+  const windowLabel = windowLabelOf(range);
+  const windowRows = windowTotals
+    ? windowTotals.real.count + windowTotals.ghost.count + windowTotals.paper.closed + windowTotals.paper.open
+    : null;
+  const pageIndex = cursors.length + 1;
+  const hasOlder = !!pageData?.next_before;
 
   // ── RTB handler ──────────────────────────────────────────────────────────────
   const handleRtbConfirm = async () => {
@@ -863,6 +881,13 @@ export default function TradelogPage({ availableAssets }: Props) {
       {/* ── Filters ──────────────────────────────────────────────────────────── */}
       <div className="card px-4 py-3 space-y-3">
         <div className="flex flex-wrap items-center gap-2">
+          {/* Window [E112]: the same control and the same remembered choice as the Portfolio Overview chart */}
+          <span
+            className="text-xs text-gray-500 font-mono mr-1 cursor-help"
+            title="Completed trades and paper rows from this long ago to now, newest first, a page at a time. The footer's totals cover the whole window. Open positions are always shown; a script's open paper row shows while it opened inside the window. Shared with the Portfolio Overview chart."
+          >Window:</span>
+          <RangeControl range={range} onChange={changeRange} ariaLabel="Trade Log window" />
+          <span className="text-xs text-gray-500 font-mono ml-4 mr-1" />
           {/* Asset */}
           <span
             className="text-xs text-gray-500 font-mono mr-1 cursor-help"
@@ -896,11 +921,11 @@ export default function TradelogPage({ availableAssets }: Props) {
             <FilterPill key={s} label={s === 'all' ? 'All' : s} active={sideFilter === s} onClick={() => setSideFilter(s)} />
           ))}
 
-          {/* Paper: only when there is any */}
-          {paperCount > 0 && (
+          {/* Paper: only when there is any in the window */}
+          {paperKnown && (
             <>
               <span className="text-xs text-gray-500 font-mono ml-4 mr-1">Paper:</span>
-              <FilterPill label={`📝 Show (${paperCount})`} active={showPaper} onClick={() => setShowPaper(true)} />
+              <FilterPill label={paperCount > 0 ? `📝 Show (${paperCount})` : '📝 Show'} active={showPaper} onClick={() => setShowPaper(true)} />
               <FilterPill label="Hide" active={!showPaper} onClick={() => setShowPaper(false)} />
             </>
           )}
@@ -943,15 +968,15 @@ export default function TradelogPage({ availableAssets }: Props) {
               <span className="ml-1">{refreshing ? 'Refreshing…' : 'Refresh quotes'}</span>
             </button>
             <ExportCsvButton assets={assets} />
-            <span className="text-xs font-mono text-gray-600">
-              {isLoading ? 'Loading…' : `${filtered.length} entries`}
-              {filtered.length < allEntries.length && ` (filtered from ${allEntries.length})`}
+            <span className="text-xs font-mono text-gray-600" title="Rows on this page: one page of the window's completed rows, plus every open position.">
+              {isLoading ? 'Loading…' : `${filtered.length} rows on page ${pageIndex}`}
+              {windowRows !== null && !isLoading && ` · ${windowRows} in the window`}
             </span>
           </div>
         </div>
 
         {/* Filtered P&L header: the footer's summary, so it is visible without scrolling */}
-        {!isLoading && filtered.length > 0 && <FilteredPnl filtered={filtered} edge="border-b" truncated={tradeWindowTruncated} lifetime={filterLifetime} />}
+        {!isLoading && windowTotals && <FilteredPnl open={openEntries} window={windowTotals} windowLabel={windowLabel} edge="border-b" lifetime={filterLifetime} />}
 
         {isLoading ? (
           <div className="flex items-center justify-center h-40 text-gray-600 text-sm">
@@ -959,7 +984,7 @@ export default function TradelogPage({ availableAssets }: Props) {
           </div>
         ) : filtered.length === 0 ? (
           <div className="flex items-center justify-center h-40 text-gray-600 text-sm">
-            No entries match the current filters.
+            {pageIndex > 1 ? 'No rows on this page.' : `No rows ${windowLabel} match the current filters.`}
           </div>
         ) : (
           // `isolate`: the pinned first and last columns use z-index to stay
@@ -1209,8 +1234,29 @@ export default function TradelogPage({ availableAssets }: Props) {
           </div>
         )}
 
+        {/* Pages [E112]: cursors into the window, newest page first */}
+        {!isLoading && (pageIndex > 1 || hasOlder) && (
+          <div className="px-4 py-2 border-t border-[#1e1e32] flex items-center justify-between text-xs font-mono">
+            <button
+              type="button"
+              disabled={pageIndex === 1}
+              onClick={() => setCursorState({ key: filterKey, stack: cursors.slice(0, -1) })}
+              className="px-2 py-0.5 rounded text-gray-400 hover:text-gray-200 hover:bg-[#15152a] disabled:text-gray-700 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors"
+              title="The next newer page"
+            >← Newer</button>
+            <span className="text-gray-600">page {pageIndex}{pageLoading ? ' · loading…' : ''}</span>
+            <button
+              type="button"
+              disabled={!hasOlder || pageLoading}
+              onClick={() => { const nb = pageData?.next_before; if (nb) setCursorState({ key: filterKey, stack: [...cursors, nb] }); }}
+              className="px-2 py-0.5 rounded text-gray-400 hover:text-gray-200 hover:bg-[#15152a] disabled:text-gray-700 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors"
+              title={hasOlder ? 'The next older page' : 'The window ends here'}
+            >Older →</button>
+          </div>
+        )}
+
         {/* Filtered P&L footer (the same summary sits above the table) */}
-        {!isLoading && filtered.length > 0 && <FilteredPnl filtered={filtered} edge="border-t" truncated={tradeWindowTruncated} lifetime={filterLifetime} />}
+        {!isLoading && windowTotals && <FilteredPnl open={openEntries} window={windowTotals} windowLabel={windowLabel} edge="border-t" lifetime={filterLifetime} />}
       </div>
 
       {/* RTB Modal */}

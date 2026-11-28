@@ -25,6 +25,7 @@
 ///   GET    /api/config/schema         — editable-config field schema (drives Advanced UI)
 ///   GET    /api/pnl/history           — recent P&L snapshots  (?limit=200&asset=btc)
 ///   GET    /api/trades                — recent completed trades (?limit=100&asset=btc)
+///   GET    /api/tradelog              — one page of a time window of trades + paper rows, with totals [E112] (api/tradelog.rs)
 ///   GET    /api/positions             — current open positions (?asset=btc)
 ///   DELETE /api/positions/{token_id}  — purge a specific stale row from open_positions
 ///   POST   /api/positions/sync        — trigger immediate chain-sync against Polymarket wallet
@@ -5080,6 +5081,7 @@ pub async fn run_api_server(
     let protected_routes = protected_routes.merge(crate::api::helm::routes());
     // [E86] Build a Viper: the operator's scripted vipers.
     let protected_routes = protected_routes.merge(crate::api::scripts::routes());
+    let protected_routes = protected_routes.merge(crate::api::tradelog::routes());
     // The Markets page: live markets, each with the venue's picture and the engine's own view.
     let protected_routes = protected_routes.merge(crate::api::markets::routes());
 
