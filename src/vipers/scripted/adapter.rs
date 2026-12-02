@@ -170,6 +170,11 @@ pub fn check_buy(
         shares = if whole_contracts { ask_depth.floor() } else { ask_depth.round_dp(2) };
     }
     if shares < min_shares {
+        // The ask had no depth to fill even one contract: say so, rather than
+        // "0 shares is under the venue minimum", which reads as a sizing error.
+        if paper && ask_depth > Decimal::ZERO && ask_depth < min_shares {
+            return Err(format!("the {s} ask {ask} shows only {ask_depth} contracts, under the venue minimum {min_shares}: nothing to fill"));
+        }
         return Err(format!("{shares} shares is under the venue minimum {min_shares}"));
     }
     let fee = crate::venues::taker_fee_per_share(fill_price) * shares;
@@ -187,7 +192,7 @@ pub fn check_buy(
     let take_profit = match take_profit {
         None => None,
         Some(tp) => {
-            let tp = crate::helpers::price::round_to_tick_size(tp);
+            let tp = on_grid_nearest(tp);
             if tp <= fill_price || tp >= Decimal::ONE {
                 return Err(format!("take_profit {tp} must be above the entry {fill_price} and below 1"));
             }
@@ -717,7 +722,7 @@ impl ScriptedStrategy {
                     paper::cache_add(&ctx.squadron_id, &self.script, r);
                     info!("📜 [{}] PAPER {label} {} @ ${:.2} (fee ${:.4}) on {}{} — {why} [v{}]",
                           self.name, b.shares, b.price, b.fee, ctx.market.market_name,
-                          b.take_profit.map_or(String::new(), |t| format!(", take-profit ${t:.2}")), live.script.hash);
+                          b.take_profit.map_or(String::new(), |t| format!(", take-profit ${}", fmt_px(t))), live.script.hash);
                     self.paper_summary(ctx).await;
                 }
                 None => self.reason(ctx, "paper ledger write failed"),
@@ -730,7 +735,7 @@ impl ScriptedStrategy {
             tp_set(pool.as_ref(), &ctx.squadron_id, &self.script, token.as_str(), Some(t)).await;
         }
         info!("📜 [{}] {label} {} @ ${:.2} limit on {}{} — {why} [v{}]{}", self.name, b.shares, b.price,
-              ctx.market.market_name, b.take_profit.map_or(String::new(), |t| format!(", take-profit ${t:.2}")),
+              ctx.market.market_name, b.take_profit.map_or(String::new(), |t| format!(", take-profit ${}", fmt_px(t))),
               live.script.hash, if ghost { " (simulated)" } else { "" });
         StrategySignal::Entry {
             params: Self::order(ctx, token, b.price, b.shares, fee_bps, ghost),
@@ -807,19 +812,19 @@ impl ScriptedStrategy {
             let Some((side, m, snap)) = Self::resolve(full, &r.token_id) else { continue };
             let (bid, _) = Self::bid_fee(m, snap, side);
             let decided = if r.take_profit.is_some_and(|tp| bid > Decimal::ZERO && bid >= tp) {
-                Some(format!("take-profit ${:.2} reached", r.take_profit.unwrap_or_default()))
+                Some(format!("take-profit ${} reached", fmt_px(r.take_profit.unwrap_or_default())))
             } else {
                 let pv = PosView {
                     side: side.as_str(), shares: r.shares, avg_entry: r.entry_price, entry_fee: r.entry_fee,
                     held_secs: (now - r.opened_at).num_seconds(), take_profit: r.take_profit, market_name: r.market.clone(),
                 };
                 match self.call_exit(ctx, live, cmap, &pv) {
-                    Ok(Action::Sell { price, reason }) => match check_sell(price, bid) {
+                    Ok(Action::Sell { price, reason }) => match check_sell(price, bid, live.script.manifest.max_sell_slippage) {
                         Ok(_) => Some(reason.unwrap_or_else(|| "script exit".into())),
                         Err(e) => { self.reason(ctx, &e); None }
                     },
                     Ok(Action::TakeProfit { price }) => {
-                        let tp = crate::helpers::price::round_to_tick_size(price);
+                        let tp = on_grid_nearest(price);
                         if tp > Decimal::ZERO && tp < Decimal::ONE && r.take_profit != Some(tp)
                             && paper::set_take_profit(&pool, r.id, tp).await {
                             paper::cache_set_tp(&ctx.squadron_id, &self.script, r.id, tp);
@@ -863,19 +868,29 @@ impl ScriptedStrategy {
             // The target stays armed: if this sale does not fill, the next
             // tick tries again. It is disarmed once the position is gone.
             if tp.is_some_and(|t| bid > Decimal::ZERO && bid >= t) {
-                return sell(bid, format!("take-profit ${:.2} reached, bid ${bid:.2}", tp.unwrap_or_default()));
+                return sell(bid, format!("take-profit ${} reached, bid ${bid:.2}", fmt_px(tp.unwrap_or_default())));
             }
             let pv = PosView {
                 side: side.as_str(), shares: p.shares, avg_entry: p.avg_entry, entry_fee: p.entry_fee,
                 held_secs: (now - p.opened_at).num_seconds(), take_profit: tp, market_name: p.market_name.clone(),
             };
             match self.call_exit(ctx, live, cmap, &pv) {
-                Ok(Action::Sell { price, reason }) => match check_sell(price, bid) {
-                    Ok(limit) => return sell(limit, reason.unwrap_or_else(|| "script exit".into())),
+                Ok(Action::Sell { price, reason }) => match check_sell(price, bid, live.script.manifest.max_sell_slippage) {
+                    Ok(limit) => {
+                        let mut why = reason.unwrap_or_else(|| "script exit".into());
+                        // [E113] The clamp used to be silent: the exit line showed a
+                        // limit the script never asked for and nothing said why. It
+                        // now rides in the exit's reason, so the log line and the
+                        // trade log row both carry it.
+                        if limit > price {
+                            why = format!("{why}; sell limit raised from {price} to {limit}: at most {} under the bid {bid} (max_sell_slippage)", live.script.manifest.max_sell_slippage);
+                        }
+                        return sell(limit, why);
+                    }
                     Err(e) => self.reason(ctx, &e),
                 },
                 Ok(Action::TakeProfit { price }) => {
-                    let t = crate::helpers::price::round_to_tick_size(price);
+                    let t = on_grid_nearest(price);
                     if t > Decimal::ZERO && t < Decimal::ONE && tp != Some(t) {
                         tp_set(pool.as_ref(), &ctx.squadron_id, &self.script, token.as_str(), Some(t)).await;
                     }
@@ -890,8 +905,9 @@ impl ScriptedStrategy {
 }
 
 /// A taker sale's limit: inside (0, 1), at or under the bid, and never more
-/// than `MAX_SLIPPAGE` under it.
-pub fn check_sell(price: Decimal, bid: Decimal) -> Result<Decimal, String> {
+/// than `max_slippage` under it ([E113] the manifest's `max_sell_slippage`,
+/// two ticks unless the script asks for more).
+pub fn check_sell(price: Decimal, bid: Decimal, max_slippage: Decimal) -> Result<Decimal, String> {
     let step = crate::venues::taker_price_step(bid);
     let mut p = (price / step).round() * step;
     // The mirror of `check_buy`: a sale AT a bid between ticks ($0.975) must
@@ -909,7 +925,7 @@ pub fn check_sell(price: Decimal, bid: Decimal) -> Result<Decimal, String> {
     if p > bid {
         return Err(format!("sell at {p} is above the bid {bid}: a taker order would not fill"));
     }
-    Ok(p.max(on_grid_up(bid - MAX_SLIPPAGE)))
+    Ok(p.max(on_grid_up(bid - max_slippage)))
 }
 
 /// `price` on the venue's grid where it sits, rounded down (a buy limit never
@@ -922,6 +938,22 @@ fn on_grid_down(price: Decimal) -> Decimal {
 fn on_grid_up(price: Decimal) -> Decimal {
     let step = crate::venues::taker_price_step(price);
     (price / step).ceil() * step
+}
+
+/// A price for a log line: two decimals, or three where it sits on a
+/// tenth-of-a-cent tick, so a 0.995 take-profit does not print as $1.00.
+fn fmt_px(p: Decimal) -> String {
+    let two = p.round_dp(2);
+    if two == p { format!("{two:.2}") } else { format!("{:.3}", p.round_dp(3)) }
+}
+
+/// `price` on the venue's grid where it sits, to the nearest tick. [B107f] A
+/// take-profit used to be rounded to the whole cent whatever the venue quoted,
+/// so 0.995 on Kalshi (tenths of a cent above 0.90 since B106) became 1.00 and
+/// was refused as "below 1"; on the venue's own grid it stays 0.995.
+fn on_grid_nearest(price: Decimal) -> Decimal {
+    let step = crate::venues::taker_price_step(price);
+    (price / step).round() * step
 }
 
 #[async_trait::async_trait]
@@ -1337,6 +1369,21 @@ mod tests {
         let e = check_buy(Side::No, dec!(0.42), dec!(5), Some(dec!(0.40)), dec!(0.42), dec!(100), true,
             dec!(0), dec!(10), None, None, true, dec!(1)).unwrap_err();
         assert!(e.contains("take_profit"), "{e}");
+        // [B107f] A take-profit sits on the venue's taker grid, not the whole cent:
+        // 0.995 stays 0.995 where the venue quotes tenths above 0.90 (Kalshi,
+        // B106), and is 1.00, refused, only where it does not.
+        let sub = crate::venues::SUB_CENT_TAKER_PRICES;
+        let r = check_buy(Side::Yes, dec!(0.98), dec!(5), Some(dec!(0.995)), dec!(0.98), dec!(100), true,
+            dec!(0), dec!(10), None, None, true, dec!(1));
+        if sub {
+            assert_eq!(r.unwrap().take_profit, Some(dec!(0.995)), "0.995 is a tick on this venue");
+        } else {
+            assert!(r.unwrap_err().contains("take_profit"), "0.995 rounds to 1.00 on a whole-cent venue");
+        }
+        // A paper buy against an ask with no depth for one contract says so.
+        let e = check_buy(Side::Yes, dec!(0.42), dec!(5), None, dec!(0.42), dec!(0.4), true,
+            dec!(0), dec!(10), None, None, true, dec!(1)).unwrap_err();
+        assert!(e.contains("nothing to fill") && e.contains("0.4 contracts"), "{e}");
         let e = check_buy(Side::No, dec!(0.42), dec!(5), None, dec!(0.42), dec!(100), true,
             dec!(0), dec!(10), Some(Side::Yes), None, true, dec!(1)).unwrap_err();
         assert_eq!(e, "already holds YES on this market", "one position per market, either side");
@@ -1363,8 +1410,8 @@ mod tests {
         assert!(check_buy(Side::No, dec!(0.96), dec!(5), None, dec!(0.972), dec!(100), false,
             dec!(0), dec!(10), None, Some(dec!(100)), true, dec!(1)).unwrap_err().contains("below the NO ask"),
             "a price under the ask is still refused");
-        assert_eq!(check_sell(dec!(0.975), dec!(0.975)), Ok(if sub { dec!(0.975) } else { dec!(0.97) }));
-        assert_eq!(check_sell(dec!(0.42), dec!(0.42)), Ok(dec!(0.42)));
+        assert_eq!(check_sell(dec!(0.975), dec!(0.975), MAX_SLIPPAGE), Ok(if sub { dec!(0.975) } else { dec!(0.97) }));
+        assert_eq!(check_sell(dec!(0.42), dec!(0.42), MAX_SLIPPAGE), Ok(dec!(0.42)));
     }
 
     /// A taker limit is the script's price on the venue's grid at the touch,
@@ -1389,11 +1436,11 @@ mod tests {
         assert_eq!(buy(dec!(0.055), dec!(0.055)), Ok(if sub { dec!(0.055) } else { dec!(0.06) }), "the low end of the ladder");
         assert_eq!(buy(dec!(0.42), dec!(0.42)), Ok(dec!(0.42)));
         assert_eq!(buy(dec!(0.45), dec!(0.42)), Ok(dec!(0.44)), "two cents over the touch at most");
-        assert_eq!(check_sell(dec!(0.82), dec!(0.82)), Ok(dec!(0.82)));
-        assert_eq!(check_sell(dec!(0.905), dec!(0.905)), Ok(if sub { dec!(0.905) } else { dec!(0.90) }));
+        assert_eq!(check_sell(dec!(0.82), dec!(0.82), MAX_SLIPPAGE), Ok(dec!(0.82)));
+        assert_eq!(check_sell(dec!(0.905), dec!(0.905), MAX_SLIPPAGE), Ok(if sub { dec!(0.905) } else { dec!(0.90) }));
         // The two-tick cap stays on the ladder where it lands: 0.115 is not a level.
         assert_eq!(buy(dec!(0.12), dec!(0.095)), Ok(dec!(0.11)), "0.115 is not a level on either grid");
-        assert_eq!(check_sell(dec!(0.80), dec!(0.905)), Ok(dec!(0.89)));
+        assert_eq!(check_sell(dec!(0.80), dec!(0.905), MAX_SLIPPAGE), Ok(dec!(0.89)));
     }
 
     /// [B106] An ask of 0.991-0.999 used to round up to $1 and be refused as
@@ -1423,10 +1470,13 @@ mod tests {
         let b = check_buy(Side::Yes, dec!(0.95), dec!(5), None, dec!(0.42), dec!(100), false,
             dec!(0), dec!(10), None, Some(dec!(100)), true, dec!(1)).unwrap();
         assert_eq!(b.price, dec!(0.44), "a buy at 0.95 against an ask of 0.42 is limited to 0.44");
-        assert_eq!(check_sell(dec!(0.10), dec!(0.40)), Ok(dec!(0.38)), "a sale at 0.10 into a 0.40 bid sells at 0.38 at worst");
-        assert_eq!(check_sell(dec!(0.40), dec!(0.40)), Ok(dec!(0.40)));
-        assert!(check_sell(dec!(0.45), dec!(0.40)).unwrap_err().contains("above the bid"));
-        assert!(check_sell(dec!(0.30), dec!(0)).unwrap_err().contains("no bid"));
+        assert_eq!(check_sell(dec!(0.10), dec!(0.40), MAX_SLIPPAGE), Ok(dec!(0.38)), "a sale at 0.10 into a 0.40 bid sells at 0.38 at worst");
+        // [E113] A script that declares a wider `max_sell_slippage` gets it, no further.
+        assert_eq!(check_sell(dec!(0.10), dec!(0.40), dec!(0.05)), Ok(dec!(0.35)), "a five-cent cap sells at 0.35 at worst");
+        assert_eq!(check_sell(dec!(0.37), dec!(0.40), dec!(0.05)), Ok(dec!(0.37)), "a limit inside the cap is kept");
+        assert_eq!(check_sell(dec!(0.40), dec!(0.40), MAX_SLIPPAGE), Ok(dec!(0.40)));
+        assert!(check_sell(dec!(0.45), dec!(0.40), MAX_SLIPPAGE).unwrap_err().contains("above the bid"));
+        assert!(check_sell(dec!(0.30), dec!(0), MAX_SLIPPAGE).unwrap_err().contains("no bid"));
     }
 
     fn hold(c: &StrategyContext, asset: &str, token: &MarketId) -> crate::state::PositionKey {

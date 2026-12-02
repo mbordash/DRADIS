@@ -44,9 +44,21 @@ ghost instance, turning a script's Live switch on moves it from paper to ghost.
   like every other viper's. Paper entries are exempt.
 - **Order sanity.** Prices must be strictly between 0 and 1, on the one-cent
   tick. A buy's limit is never more than 2¢ over the ask, and a sale's never
-  more than 2¢ under the bid. Size must be at least the venue's minimum (whole
-  contracts on Kalshi and Polymarket US). A viper holds one position per
-  market, either side.
+  more under the bid than the manifest's `max_sell_slippage` (2¢ unless the
+  manifest says otherwise, at most 10¢). A `sell:` priced lower is raised to
+  that distance under the bid, and the exit's reason says so in the log and
+  the trade log. Size must be at least the venue's minimum (whole contracts on
+  Kalshi and Polymarket US). A viper holds one position per market, either
+  side.
+- **The venue's entry cutoff.** Whatever a script decides, the squadron opens
+  nothing new inside the last seconds of a market: 60 s on Kalshi and on
+  Polymarket International's 15-minute markets, 120 s on Polymarket US, the
+  profile's entry floor (minutes) on Polymarket International's hourly
+  markets, or the Entry Cutoff setting (Advanced Config, Exit Accounting)
+  when it is set, never under 15 s. A script's own time-to-close check (a
+  parameter it declares, compared against `ctx.secs_to_close`) can be
+  stricter but not looser. An entry the cutoff holds back shows the reason on
+  the viper's card. Exits, cancels and take-profits run to the close.
 - **Exits outlive the switches.** Turning a viper off, or taking it off Live,
   stops new entries only. Whatever it holds keeps its stop and take-profit
   until the position closes or settles.
@@ -116,6 +128,10 @@ page writes both, and they travel in the instance backup.
   `sports`, `politics`, `unknown`. A Helm squadron never attaches one.
 - `venues`: `kalshi`, `intl_clob`, `us_retail`. Empty means every venue.
 - `max_exposure_usdc`: required, above 0 and at most 1000.
+- `max_sell_slippage`: optional, 0.01 to 0.10, default 0.02: how far under the
+  bid a taker sale's limit may be set. Raise it for a stop on a thin 15-minute
+  book that keeps filling in part; the default keeps a stop from becoming a
+  dump. Left out of the saved file at the default.
 - `params`: up to 32 parameters, each `decimal`, `int` or `bool`, with an
   optional range. Names follow the same rule as the viper's (3 to 32
   characters of `a-z`, `0-9` and `_`, starting with a letter), and may not be
@@ -167,7 +183,7 @@ fn exit(ctx, pos) {
 | Return | Meaning |
 |---|---|
 | `()` | Hold. |
-| `#{ sell: price, reason? }` | A taker sale at or under the bid (never more than 2¢ under). |
+| `#{ sell: price, reason? }` | A taker sale at or under the bid (never more than `max_sell_slippage` under, 2¢ by default). |
 | `#{ take_profit: price }` | Set or move the take-profit. |
 
 **Take-profit.** Kalshi and Polymarket US have no resting exit order, so on

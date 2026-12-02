@@ -401,6 +401,7 @@ fn default_maker_oracle_drift_exit_frac()   -> Decimal { config::MAKER_ORACLE_DR
 fn default_maker_resting_exit_enabled()     -> bool    { config::MAKER_RESTING_EXIT_ENABLED           }
 fn default_exit_reconcile_max_deviation()   -> Decimal { config::EXIT_RECONCILE_MAX_DEVIATION        }
 fn default_exit_retry_cooldown_secs()       -> u64     { config::EXIT_RETRY_COOLDOWN_SECS              }
+fn default_entry_cutoff_secs()              -> u64     { config::ENTRY_CUTOFF_SECS                     }
 fn default_ghost_mode()                     -> bool    { config::GHOST_MODE_DEFAULT                 }
 fn default_maker_resting_exit_min_edge_pct() -> Decimal { config::MAKER_RESTING_EXIT_MIN_EDGE_PCT     }
 fn default_maker_resting_exit_ask_improvement_ticks() -> i64 { config::MAKER_RESTING_EXIT_ASK_IMPROVEMENT_TICKS }
@@ -659,8 +660,11 @@ fn default_true() -> bool { true }
 /// Layer a config patch over the current config's JSON: each top-level field
 /// in the patch replaces the current one, except `custom_vipers`, which merges
 /// per script so that saving one script's settings cannot drop another's.
-/// Inside one script's entry the patch's fields replace the current ones
-/// (`params` as a whole), and a `null` entry removes the script's settings.
+/// Inside one script's entry the patch's fields replace the current ones,
+/// except `params`, which merges key by key ([B132]: a patch naming one
+/// parameter used to replace the whole object and wiped a live script's other
+/// eleven for 54 s on production, 2026-11-29); a `null` parameter removes
+/// that key, and a `null` entry removes the script's settings.
 fn merge_patch_into(obj: &mut serde_json::Map<String, serde_json::Value>, patch: &serde_json::Map<String, serde_json::Value>) {
     // [E106] `"schedule": null` means "clear it", and the field is a list, so
     // the stored value is `[]`.
@@ -675,6 +679,14 @@ fn merge_patch_into(obj: &mut serde_json::Map<String, serde_json::Value>, patch:
                         (serde_json::Value::Null, _) => { cur.remove(name); }
                         (serde_json::Value::Object(fields), Some(existing)) => {
                             for (f, fv) in fields {
+                                if f == "params" {
+                                    if let (Some(pv), Some(cur_p)) = (fv.as_object(), existing.get_mut("params").and_then(|c| c.as_object_mut())) {
+                                        for (pk, pval) in pv {
+                                            if pval.is_null() { cur_p.remove(pk); } else { cur_p.insert(pk.clone(), pval.clone()); }
+                                        }
+                                        continue;
+                                    }
+                                }
                                 existing.insert(f.clone(), if f == "schedule" { unnull_schedule(fv) } else { fv.clone() });
                             }
                         }
@@ -1124,6 +1136,20 @@ pub struct DynamicConfig {
     /// is enforced where the value is used.
     #[serde(default = "default_exit_retry_cooldown_secs")]
     pub exit_retry_cooldown_secs:      u64,
+    /// [E113] Seconds before a market's close at which this squadron stops
+    /// opening new positions on it. Exits, cancels and take-profits still flow.
+    ///
+    /// Every venue loop had its own compile-time window (60 s on Kalshi and on
+    /// Polymarket International's 15-minute markets, 120 s on Polymarket US,
+    /// the profile's entry floor on its hourly markets) and dropped the
+    /// entry without a word; a customer whose script was set to enter down to
+    /// 45 s before a 15-minute close saw it never fire and nothing said why
+    /// (2026-12-02). 0 keeps the venue's default. Read through
+    /// [`DynamicConfig::entry_cutoff_secs_or`], never directly: a set value is
+    /// floored at `ENTRY_CUTOFF_FLOOR_SECS` where it is used, because the
+    /// Control Tower PATCH path does not run the build caps.
+    #[serde(default = "default_entry_cutoff_secs")]
+    pub entry_cutoff_secs:             u64,
     /// Price floor for the resting ask, as a fraction over avg entry.
     #[serde(default = "default_maker_resting_exit_min_edge_pct")]
     pub maker_resting_exit_min_edge_pct: Decimal,
@@ -1908,6 +1934,7 @@ impl Default for DynamicConfig {
             maker_resting_exit_enabled:    config::MAKER_RESTING_EXIT_ENABLED,
             exit_reconcile_max_deviation:  config::EXIT_RECONCILE_MAX_DEVIATION,
             exit_retry_cooldown_secs:      config::EXIT_RETRY_COOLDOWN_SECS,
+            entry_cutoff_secs:             config::ENTRY_CUTOFF_SECS,
             maker_resting_exit_min_edge_pct: config::MAKER_RESTING_EXIT_MIN_EDGE_PCT,
             maker_resting_exit_ask_improvement_ticks: config::MAKER_RESTING_EXIT_ASK_IMPROVEMENT_TICKS,
             maker_resting_exit_reprice_threshold: config::MAKER_RESTING_EXIT_REPRICE_THRESHOLD,
@@ -2447,8 +2474,9 @@ pub fn build_cap_for(field: &str) -> Option<Decimal> {
 /// The shortest pace the exit path will run at, whatever the config says.
 ///
 /// One second, because below it the pace stops being a pace: the patrol
-/// ticks every 50ms and every exit attempt is a freshly signed FAK, so a zero
-/// here would submit up to twenty orders a second per strategy against a book
+/// ticks every 75 ms (Polymarket International) or 500 ms (Kalshi, Polymarket
+/// US) and every exit attempt is a freshly signed FAK, so a zero here would
+/// submit up to thirteen orders a second per strategy against a book
 /// the venue has just said holds no liquidity — the WebSocket snapshot the
 /// price is taken from does not refresh faster than a few hundred
 /// milliseconds, so those resubmissions would price against the SAME
@@ -2457,6 +2485,13 @@ pub fn build_cap_for(field: &str) -> Option<Decimal> {
 /// at one per second. Enforced in code, not only in the schema: a PATCH from
 /// the Control Tower or the LLM advisor does not pass through `apply_build_caps`.
 pub const EXIT_RETRY_COOLDOWN_FLOOR_SECS: u64 = 1;
+
+/// [E113] The least an operator can set `entry_cutoff_secs` to, in seconds.
+/// The venue's settlement index lags its order book by a few seconds and a
+/// stop cannot be expected to fill in a market's last seconds, so a buy
+/// inside this window is a bet with no exit; the window can be narrowed
+/// from the venue default, not removed. Enforced where the value is read.
+pub const ENTRY_CUTOFF_FLOOR_SECS: i64 = 15;
 
 impl DynamicConfig {
     /// Is the named strategy switched on in this config?
@@ -2516,6 +2551,17 @@ impl DynamicConfig {
     /// patrol reads the knob.
     pub fn exit_retry_cooldown_secs_floored(&self) -> u64 {
         self.exit_retry_cooldown_secs.max(EXIT_RETRY_COOLDOWN_FLOOR_SECS)
+    }
+
+    /// [E113] `entry_cutoff_secs` as the loops use it: the venue's own default
+    /// when the knob is 0, otherwise the operator's value, never under
+    /// `ENTRY_CUTOFF_FLOOR_SECS`. The only way a loop reads the knob.
+    pub fn entry_cutoff_secs_or(&self, venue_default_secs: i64) -> i64 {
+        if self.entry_cutoff_secs == 0 {
+            venue_default_secs
+        } else {
+            i64::try_from(self.entry_cutoff_secs).unwrap_or(i64::MAX).max(ENTRY_CUTOFF_FLOOR_SECS)
+        }
     }
 
     /// Staleness at which a resting Bookline bid is withdrawn, never tighter than
@@ -3403,6 +3449,33 @@ mod custom_viper_patch_tests {
         assert!(out.custom_vipers["gamma"].enabled, "a new entry takes the defaults it does not name");
     }
 
+    /// [B132] A patch that names one parameter leaves the script's other
+    /// parameters as they were; `null` removes one; a patch with no `params`
+    /// touches none of them.
+    #[test]
+    fn a_params_patch_merges_key_by_key_and_null_removes_a_key() {
+        let mut cfg = DynamicConfig::default();
+        let mut params = std::collections::BTreeMap::new();
+        for (k, v) in [("contracts", 10), ("hold_secs", 120), ("window_secs", 300)] { params.insert(k.to_string(), serde_json::json!(v)); }
+        cfg.custom_vipers.insert("sniper".into(), CustomViperConfig { params, ..Default::default() });
+        let mut v = serde_json::to_value(&cfg).unwrap();
+        let patch = serde_json::json!({ "custom_vipers": { "sniper": { "params": { "contracts": 5, "window_secs": null, "max_ask": 0.985 } } } });
+        merge_patch_into(v.as_object_mut().unwrap(), patch.as_object().unwrap());
+        let out: DynamicConfig = serde_json::from_value(v).unwrap();
+        let p = &out.custom_vipers["sniper"].params;
+        assert_eq!(p["contracts"], serde_json::json!(5), "the named key takes the patch");
+        assert_eq!(p["hold_secs"], serde_json::json!(120), "an unnamed key keeps its value");
+        assert!(!p.contains_key("window_secs"), "null removes a key");
+        assert_eq!(p["max_ask"], serde_json::json!(0.985), "a new key is added");
+
+        let mut v = serde_json::to_value(&out).unwrap();
+        let patch = serde_json::json!({ "custom_vipers": { "sniper": { "live": true } } });
+        merge_patch_into(v.as_object_mut().unwrap(), patch.as_object().unwrap());
+        let out2: DynamicConfig = serde_json::from_value(v).unwrap();
+        assert_eq!(out2.custom_vipers["sniper"].params.len(), 3, "a patch without params touches none");
+        assert!(out2.custom_vipers["sniper"].live);
+    }
+
     /// A squadron row that missed the fan-out cannot keep a script live, or
     /// make it live, or loosen its cap; its own on/off stays its own.
     #[test]
@@ -4270,6 +4343,41 @@ mod exit_retry_cooldown_tests {
             assert!(!dc.strategy_enabled(name), "{name} should read disabled");
         }
         assert!(dc.strategy_enabled("NoSuchStrategy"), "unknown names run, as in the executor");
+    }
+}
+
+#[cfg(test)]
+mod entry_cutoff_tests {
+    use super::*;
+
+    /// The shipped default is 0, which hands every loop back the window it
+    /// had before the knob existed: adding the knob changes no behavior.
+    #[test]
+    fn zero_means_the_venue_default_on_every_venue() {
+        let dc = DynamicConfig::default();
+        assert_eq!(dc.entry_cutoff_secs, 0);
+        assert_eq!(dc.entry_cutoff_secs_or(60), 60, "Kalshi and Polymarket International keep 60 s");
+        assert_eq!(dc.entry_cutoff_secs_or(120), 120, "Polymarket US keeps 120 s");
+        // A config persisted before the field existed reads the same.
+        let mut legacy = serde_json::to_value(DynamicConfig::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("entry_cutoff_secs");
+        let legacy: DynamicConfig = serde_json::from_value(legacy).expect("pre-field config parses");
+        assert_eq!(legacy.entry_cutoff_secs_or(60), 60);
+    }
+
+    /// A set value is used on every venue alike, and never under the floor:
+    /// the PATCH path can persist 5, the loops run 15.
+    #[test]
+    fn a_set_value_is_shared_by_the_venues_and_floored_where_it_is_read() {
+        let mut v = serde_json::to_value(DynamicConfig::default()).unwrap();
+        v["entry_cutoff_secs"] = serde_json::json!(45);
+        let dc: DynamicConfig = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(dc.entry_cutoff_secs_or(60), 45);
+        assert_eq!(dc.entry_cutoff_secs_or(120), 45, "the operator's value overrides every venue default");
+        v["entry_cutoff_secs"] = serde_json::json!(5);
+        let low: DynamicConfig = serde_json::from_value(v).unwrap();
+        assert_eq!(low.entry_cutoff_secs, 5, "the raw field keeps what was patched");
+        assert_eq!(low.entry_cutoff_secs_or(60), ENTRY_CUTOFF_FLOOR_SECS);
     }
 }
 

@@ -109,7 +109,7 @@ fn canonical_manifest(m: &Manifest) -> Value {
         o.insert("description".into(), Value::String(p.description.clone()));
         (k.clone(), Value::Object(o))
     }).collect();
-    serde_json::json!({
+    let mut v = serde_json::json!({
         "description": m.description,
         "classes": m.classes,
         "venues": m.venues,
@@ -117,7 +117,16 @@ fn canonical_manifest(m: &Manifest) -> Value {
         "params": params,
         "market": m.market,
         "api_version": m.api_version.unwrap_or(1),
-    })
+    });
+    // [E113] A sell-slippage cap above the engine's long-standing default is a
+    // real change to what the viper does with the operator's money, so the
+    // digest and the registry signature cover it. At the default the key is
+    // left out, exactly as the saved manifest leaves it out, so every bundle
+    // published before the field existed keeps its digest.
+    if m.max_sell_slippage != super::manifest::DEFAULT_SELL_SLIPPAGE {
+        v["max_sell_slippage"] = Value::String(dec_str(m.max_sell_slippage));
+    }
+    v
 }
 
 /// Sorted keys, no whitespace. `serde_json::Map` is a `BTreeMap` in this
@@ -324,6 +333,14 @@ mod tests {
         m.venues = vec!["kalshi".into()];
         assert_ne!(content_digest(&m, SRC), base);
         assert_ne!(content_digest(&manifest(), &SRC.replace("\"x\"", "\"y\"")), base);
+        // [E113] A wider sell-slippage cap is a new version; the default is not
+        // part of the digest, so the pinned digest above still holds.
+        let mut m = manifest();
+        m.max_sell_slippage = rust_decimal_macros::dec!(0.05);
+        assert_ne!(content_digest(&m, SRC), base, "a raised max_sell_slippage is a new version");
+        let mut m = manifest();
+        m.max_sell_slippage = super::super::manifest::DEFAULT_SELL_SLIPPAGE;
+        assert_eq!(content_digest(&m, SRC), base, "the default cap leaves the digest as it was");
     }
 
     fn bundle() -> Bundle {

@@ -1521,6 +1521,11 @@ impl Squadron {
                     let dyn_cfg = Arc::new(dynamic_config.read().unwrap().clone());
                     // Snapshot the resting-exit knobs before `dyn_cfg` is moved
                     // into the StrategyContext below.
+                    // [E113] The entry cutoff, read here for the same reason: the
+                    // operator's value on every market, else 60 s on the 15-minute
+                    // market and the profile's compile-time floor on the hourly.
+                    let entry_cutoff_ultra_secs = dyn_cfg.entry_cutoff_secs_or(60);
+                    let entry_cutoff_hourly_secs = dyn_cfg.entry_cutoff_secs_or(config::MIN_SECONDS_TO_EXPIRY_FOR_ENTRY);
                     let resting_exit_reprice_threshold = dyn_cfg.maker_resting_exit_reprice_threshold;
                     let resting_exit_knobs = resting_exit::Knobs::snapshot(&dyn_cfg);
                     // Read through the floored accessor — see its doc for why the
@@ -2656,8 +2661,17 @@ impl Squadron {
                                 let ultra_entry = strategies.iter().find(|s| s.name() == sn).map(|s| s.market_role()).unwrap_or_default()
                                     == crate::orchestrator::strategy::MarketRole::UltraShort;
                                 if ultra_entry && !ultra_wanted { continue; }
-                                let entry_floor = if ultra_entry { 60 } else { config::MIN_SECONDS_TO_EXPIRY_FOR_ENTRY };
-                                if let Some(close_time) = target_market_close_time { if (close_time - Utc::now()).num_seconds() < entry_floor { continue; } }
+                                // [E113] Both floors are the operator's entry cutoff when set;
+                                // otherwise the 15-minute market keeps 60 s and the hourly keeps
+                                // the profile's compile-time floor. Either drop is shown on the
+                                // viper's card instead of vanishing.
+                                let entry_floor = if ultra_entry { entry_cutoff_ultra_secs } else { entry_cutoff_hourly_secs };
+                                if let Some(close_time) = target_market_close_time {
+                                    if (close_time - Utc::now()).num_seconds() < entry_floor {
+                                        crate::helpers::viper_status::report_reason(&crypto_filter, &sn, &crate::helpers::viper_status::entry_cutoff_reason(entry_floor));
+                                        continue;
+                                    }
+                                }
                                 if let Some(lt) = last_trade_time.get(&sn) { if lt.elapsed() < Duration::from_secs(config::TRADE_COOLDOWN_SECS as u64) { continue; } }
                                 if let Some(lt) = last_stop_loss_time.get(&sn) {
                                     // Escalate with the loss streak: 180s → 360s → 720s → 1440s, capped 1h.

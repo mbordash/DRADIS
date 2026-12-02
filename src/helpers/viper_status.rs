@@ -177,6 +177,19 @@ impl ViperStatus {
 /// [E102a] The reason shown while a squadron is held (`squadron_held`).
 pub const SQUADRON_HELD: &str = "squadron held: new squadron, nothing opens until you arm it from its card";
 
+/// [E113] The reason shown while a market is inside the entry cutoff: the
+/// squadron manages what it holds but opens nothing new. One wording for
+/// all three venue loops; the number is the window as the loop applied it.
+pub fn entry_cutoff_reason(window_secs: i64) -> String {
+    format!("inside the entry cutoff: no new positions in the last {window_secs}s of the market (Entry Cutoff setting)")
+}
+
+/// [E113] The reason shown while a squadron is settling after an order it
+/// just placed: entries wait out the pause, exits do not.
+pub fn action_cooldown_reason(secs: u64) -> String {
+    format!("settling for {secs}s after an order on this squadron; exits still flow")
+}
+
 pub fn normalize_reason(reason: &str) -> String {
     let chars: Vec<char> = reason.chars().collect();
     let mut out = String::with_capacity(reason.len());

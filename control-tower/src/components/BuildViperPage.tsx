@@ -460,10 +460,14 @@ function SettingsPanel({ name, manifest, cfg, instanceGhost, paperCount, paperPn
     // Checked here because the engine quietly falls back to the default for a
     // value it cannot use, and the operator would never know.
     const bad: string[] = [];
-    const params: Record<string, number | boolean> = {};
+    const params: Record<string, number | boolean | null> = {};
     for (const [k, p] of Object.entries(manifest.params ?? {})) {
       const v = values[k];
-      if (v === undefined || v === '') continue;
+      // [B132] A field the operator cleared is sent as null, which removes the
+      // stored override so the manifest default applies again. The engine
+      // now merges params key by key, so an omitted key would keep the old
+      // override instead of dropping it as the wholesale replace used to.
+      if (v === undefined || v === '') { params[k] = null; continue; }
       if (p.type === 'bool') { params[k] = v === 'true'; continue; }
       const n = Number(v);
       if (!Number.isFinite(n)) { bad.push(`${k}: '${v}' is not a number`); continue; }

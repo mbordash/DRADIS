@@ -1317,8 +1317,10 @@ export interface CustomViperConfig {
   live?: boolean;
   /** The operator's cap, if lower than the manifest's. Decimal string. */
   max_exposure_usdc?: string | number | null;
-  /** Parameter overrides, checked against the manifest by the engine. */
-  params?: Record<string, number | string | boolean>;
+  /** Parameter overrides, checked against the manifest by the engine. In a
+   *  patch, `null` removes one override so the manifest default applies
+   *  [B132]; a stored row never carries null. */
+  params?: Record<string, number | string | boolean | null>;
   /** [E102a] Paper on this squadron even while the script is live on the
    *  instance. Squadron rows only; the engine refuses it on the global row. */
   paper_here?: boolean;
