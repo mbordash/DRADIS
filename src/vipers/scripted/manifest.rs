@@ -36,6 +36,15 @@ pub const VENUES: &[&str] = &["intl_clob", "us_retail", "kalshi"];
 pub const MAX_EXPOSURE_CEILING: Decimal = rust_decimal_macros::dec!(1000);
 /// At most this many declared parameters per script.
 pub const MAX_PARAMS: usize = 32;
+/// [E113] The default and the most a script may ask for in `max_sell_slippage`:
+/// how far under the bid a taker sale's limit may sit. Two ticks has been the
+/// engine's fixed cap since the adapter shipped; a thin 15-minute book can need
+/// more to clear a stop, and ten cents is where a "stop" becomes a dump.
+pub const DEFAULT_SELL_SLIPPAGE: Decimal = rust_decimal_macros::dec!(0.02);
+pub const MIN_SELL_SLIPPAGE: Decimal = rust_decimal_macros::dec!(0.01);
+pub const MAX_SELL_SLIPPAGE_CEILING: Decimal = rust_decimal_macros::dec!(0.10);
+fn default_max_sell_slippage() -> Decimal { DEFAULT_SELL_SLIPPAGE }
+fn is_default_sell_slippage(v: &Decimal) -> bool { *v == DEFAULT_SELL_SLIPPAGE }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -52,6 +61,13 @@ pub struct Manifest {
     pub venues: Vec<String>,
     /// The adapter's hard cap on this viper's open cost basis, in dollars.
     pub max_exposure_usdc: Decimal,
+    /// [E113] How far under the bid this viper's taker sales may be priced,
+    /// in dollars per contract (0.01 to 0.10, default 0.02). A `sell:` the
+    /// script prices lower is raised to this distance under the bid and the
+    /// exit's reason says so. Left out of the file at the default so an older
+    /// build reads the manifest unchanged.
+    #[serde(default = "default_max_sell_slippage", skip_serializing_if = "is_default_sell_slippage")]
+    pub max_sell_slippage: Decimal,
     /// Operator parameters, by name, readable from the script as `ctx.params`.
     #[serde(default)]
     pub params: BTreeMap<String, Param>,
@@ -166,6 +182,9 @@ impl Manifest {
         }
         if self.max_exposure_usdc <= Decimal::ZERO || self.max_exposure_usdc > MAX_EXPOSURE_CEILING {
             out.push(format!("max_exposure_usdc must be above 0 and at most {MAX_EXPOSURE_CEILING}"));
+        }
+        if self.max_sell_slippage < MIN_SELL_SLIPPAGE || self.max_sell_slippage > MAX_SELL_SLIPPAGE_CEILING {
+            out.push(format!("max_sell_slippage must be between {MIN_SELL_SLIPPAGE} and {MAX_SELL_SLIPPAGE_CEILING}"));
         }
         if self.params.len() > MAX_PARAMS {
             out.push(format!("at most {MAX_PARAMS} params"));

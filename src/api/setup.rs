@@ -1976,6 +1976,11 @@ mod tests {
                 // for the account; applying a profile never moves it (0 keeps
                 // the profile's compiled limit anyway).
                 "max_daily_drawdown_usdc",
+                // [E113] The entry cutoff is the operator's own call about how
+                // close to a market's end this instance still opens positions,
+                // set for a script's needs, not a risk posture; applying a
+                // profile never moves it (0 keeps the venue default anyway).
+                "entry_cutoff_secs",
                 // [E102a] Whether a squadron is held is the operator's per-squadron
                 // decision; a profile must never arm or hold anything.
                 "squadron_held",

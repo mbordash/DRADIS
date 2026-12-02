@@ -1096,6 +1096,14 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
         v.push(F::new(g, e, "exit_retry_cooldown_secs", "Exit Retry Pace", "secs", true,
             "Seconds between one strategy's exit attempts. When a sell finds no liquidity the engine retries at the fresh bid after this pause. Lower it so a position on a collapsing book is retried sooner (each second of waiting on a fast-falling bid costs price); raise it if exits are hammering a thin book. Cannot go below 1s: below that the engine would resubmit against the same order-book snapshot many times a second.")
             .min(1.0).step(1.0).unit("s"));
+        // [E113] Filed with the exit knob for the same reason: it is about how
+        // close to a market's end the squadron still acts, on every viper.
+        // 0 is the venue default; the 15 s minimum is enforced in code
+        // (`DynamicConfig::entry_cutoff_secs_or`) because the PATCH path does
+        // not validate against this schema.
+        v.push(F::new(g, e, "entry_cutoff_secs", "Entry Cutoff", "secs", true,
+            "Seconds before a market closes at which this squadron stops opening new positions on it. Exits, cancels and take-profits keep flowing right up to the close. 0 uses the venue's default: 60 seconds on Kalshi and on Polymarket International's 15-minute markets, 120 on Polymarket US, and the profile's entry floor (5 minutes on balanced) on Polymarket International's hourly markets. A script with its own minimum time to close still obeys this window, and a viper held by it shows the reason on its card. Cannot go below 15 seconds: the settlement index lags the order book by a few seconds and a stop cannot be expected to fill in a market's last moments, so a buy inside that window would have no exit.")
+            .min(0.0).step(5.0).unit("s"));
     }
 
     {

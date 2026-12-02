@@ -1547,7 +1547,9 @@ async fn trade_one_market(
         touch_heartbeat(process_heartbeat_secs);
 
         // ── Close-phase gate (shared, venue-neutral MarketConfig::phase) ──────
-        match market_cfg.phase(Utc::now(), MARKET_RTB_WINDOW_SECS) {
+        // [E113] The entry cutoff as the operator set it, or this venue's default.
+        let rtb_window_secs = dyn_cfg.entry_cutoff_secs_or(MARKET_RTB_WINDOW_SECS);
+        match market_cfg.phase(Utc::now(), rtb_window_secs) {
             MarketPhase::Closed => {
                 info!("🏁 US market \"{}\" reached close — standing down to rotate", market_cfg.market_name);
                 if let Some(r) = recorder.take() {
@@ -1587,7 +1589,7 @@ async fn trade_one_market(
                     winding_down = true;
                     info!(
                         "⏳ US market \"{}\" within {}s of close — RTB, no new entries",
-                        market_cfg.market_name, MARKET_RTB_WINDOW_SECS
+                        market_cfg.market_name, rtb_window_secs
                     );
                     cag.update_state(&squadron_id, SquadronState::Rtb);
                 }
@@ -1608,9 +1610,14 @@ async fn trade_one_market(
             publish_us_roles(markets_tx, &squadron_id, &strategies, maker_q.as_deref());
         }
 
-        if strategies.is_empty() || Instant::now() < cooldown_until {
+        if strategies.is_empty() {
             continue;
         }
+        // [E113] The pause after an order used to skip the whole tick, so for
+        // 30 s after its own entry filled a stop could not even be evaluated,
+        // and the remainder of a partial exit waited the same 30 s. The tick
+        // now runs; the pause holds back only what opens exposure, per signal.
+        let in_action_cooldown = Instant::now() < cooldown_until;
 
         // Build a venue-neutral snapshot from both legs' live books. The crypto
         // wing enriches it with live Raptor intelligence (oracle, velocity,
@@ -1739,7 +1746,15 @@ async fn trade_one_market(
         for (strategy_name, signal) in signals {
             // Inside the RTB window we manage what we hold but take on nothing
             // new: cancels and exits still flow, entries and quotes do not.
+            // [E113] The viper's card says so; it used to be a silent drop.
             if winding_down && signal.opens_exposure() {
+                crate::helpers::viper_status::report_reason(&asset.to_uppercase(), &strategy_name, &crate::helpers::viper_status::entry_cutoff_reason(rtb_window_secs));
+                release_entry_reservations(&squadron_id, &strategy_name, &signal);
+                continue;
+            }
+            // [E113] Settling after an order: entries wait, exits flow.
+            if in_action_cooldown && signal.opens_exposure() {
+                crate::helpers::viper_status::report_reason(&asset.to_uppercase(), &strategy_name, &crate::helpers::viper_status::action_cooldown_reason(ACTION_COOLDOWN_SECS));
                 release_entry_reservations(&squadron_id, &strategy_name, &signal);
                 continue;
             }
@@ -1750,7 +1765,7 @@ async fn trade_one_market(
                 release_entry_reservations(&squadron_id, &strategy_name, &signal);
                 continue;
             }
-            if dispatch_signal(&squadron_id, venue.as_ref(), &pool, &positions, &lifecycle, &scope, &strategy_name, &signal, starting).await {
+            if dispatch_signal(&squadron_id, venue.as_ref(), &pool, &positions, &lifecycle, &scope, &strategy_name, &signal, starting, dyn_cfg.exit_retry_cooldown_secs_floored()).await {
                 acted = true;
             } else if signal.opens_exposure() {
                 release_entry_reservations(&squadron_id, &strategy_name, &signal);
@@ -2151,7 +2166,7 @@ async fn flatten_before_stand_down(
             reason: "SquadronStandDown".to_string(),
             exit_pair: false,
         };
-        dispatch_signal(squadron_id, venue.as_ref(), pool, positions, lifecycle, scope, &strategy, &signal, starting).await;
+        dispatch_signal(squadron_id, venue.as_ref(), pool, positions, lifecycle, scope, &strategy, &signal, starting, crate::helpers::dynamic_config::EXIT_RETRY_COOLDOWN_FLOOR_SECS).await;
     }
 }
 
@@ -2334,6 +2349,11 @@ async fn dispatch_signal(
     strategy_name: &str,
     signal: &StrategySignal,
     starting: Decimal,
+    // [E113] Seconds between one strategy's exit attempts on a token after a
+    // sell that traded nothing: the operator's `exit_retry_cooldown_secs`,
+    // floored. It was a compile-time 5 s here while the Control Tower showed
+    // a knob this loop never read.
+    exit_pace_secs: u64,
 ) -> bool {
     match signal {
         StrategySignal::Entry { params, pair_params: Some(pp) } => {
@@ -2524,7 +2544,7 @@ async fn dispatch_signal(
             // An exit that didn't fill re-signals on the very next tick (the stop
             // condition is still true), so back off between attempts rather than
             // hammering the order endpoint, as the Kalshi trader does.
-            if exit_retry_backed_off(strategy_name, params.token_id.as_str()) {
+            if exit_retry_backed_off(strategy_name, params.token_id.as_str(), exit_pace_secs) {
                 return false;
             }
             // One sale per token at a time: hold the claim for this exit so a
@@ -2663,20 +2683,21 @@ async fn dispatch_signal(
     }
 }
 
-/// Minimum gap between retries of an exit that did not execute.
-const EXIT_RETRY_BACKOFF_SECS: u64 = 5;
-
 fn exit_retry_backoff() -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
     static B: OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
     B.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-fn exit_retry_backed_off(strategy_name: &str, token_id: &str) -> bool {
+/// Is a retry of this strategy's exit on this token still inside the pace
+/// armed by its last failed attempt? `pace_secs` is the operator's
+/// `exit_retry_cooldown_secs`, already floored (the loop passes it; the
+/// stand-down path passes the floor itself, since the squadron is leaving).
+fn exit_retry_backed_off(strategy_name: &str, token_id: &str, pace_secs: u64) -> bool {
     let map = exit_retry_backoff();
     let guard = match map.lock() { Ok(g) => g, Err(p) => p.into_inner() };
     guard
         .get(&format!("{strategy_name}:{token_id}"))
-        .is_some_and(|t| t.elapsed().as_secs() < EXIT_RETRY_BACKOFF_SECS)
+        .is_some_and(|t| t.elapsed().as_secs() < pace_secs)
 }
 
 fn arm_exit_retry_backoff(strategy_name: &str, token_id: &str) {
@@ -2703,15 +2724,25 @@ mod exit_retry_backoff_tests {
     fn a_failed_exit_backs_off_only_its_own_strategy_and_token() {
         let (s, other_s) = ("UsBackoffTestStrategy", "UsBackoffTestOtherStrategy");
         let (tok, other_tok) = ("us-backoff-test-token", "us-backoff-test-other-token");
-        assert!(!exit_retry_backed_off(s, tok), "nothing is armed before a failure");
+        assert!(!exit_retry_backed_off(s, tok, 5), "nothing is armed before a failure");
 
         arm_exit_retry_backoff(s, tok);
-        assert!(exit_retry_backed_off(s, tok), "a failed exit must back off the retry");
-        assert!(!exit_retry_backed_off(s, other_tok), "another token is unaffected");
-        assert!(!exit_retry_backed_off(other_s, tok), "another strategy on the same token is unaffected");
+        assert!(exit_retry_backed_off(s, tok, 5), "a failed exit must back off the retry");
+        assert!(!exit_retry_backed_off(s, other_tok, 5), "another token is unaffected");
+        assert!(!exit_retry_backed_off(other_s, tok, 5), "another strategy on the same token is unaffected");
 
         clear_exit_retry_backoff(s, tok);
-        assert!(!exit_retry_backed_off(s, tok), "a filled exit clears the backoff");
+        assert!(!exit_retry_backed_off(s, tok, 5), "a filled exit clears the backoff");
+    }
+
+    /// [E113] The pace is the operator's knob, not a constant.
+    #[test]
+    fn the_pace_comes_from_the_caller() {
+        let (s, tok) = ("UsBackoffPaceTestStrategy", "us-backoff-pace-test-token");
+        arm_exit_retry_backoff(s, tok);
+        assert!(exit_retry_backed_off(s, tok, 5), "a 5 s pace holds the retry just after arming");
+        assert!(!exit_retry_backed_off(s, tok, 0), "a 0 s pace (the floor is applied by the caller) never holds");
+        clear_exit_retry_backoff(s, tok);
     }
 }
 

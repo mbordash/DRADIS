@@ -1801,6 +1801,15 @@ pub const STOP_LOSS_COOLDOWN_SECS: u64 = 180;
 /// it below 1s whatever is configured — see `EXIT_RETRY_COOLDOWN_FLOOR_SECS`.
 pub const EXIT_RETRY_COOLDOWN_SECS: u64 = 5;
 
+/// [E113] Compile-time default of the `entry_cutoff_secs` DynamicConfig knob
+/// (Control Tower: Exit Accounting -> Entry Cutoff). Seconds before a market's
+/// close at which the squadron stops opening new positions on it; exits still
+/// flow. 0 means the venue's own default (60 s on Kalshi and on Polymarket
+/// International's 15-minute markets, 120 s on Polymarket US, and
+/// `MIN_SECONDS_TO_EXPIRY_FOR_ENTRY` on Polymarket International's hourly
+/// markets). A set value is never run below `ENTRY_CUTOFF_FLOOR_SECS`.
+pub const ENTRY_CUTOFF_SECS: u64 = 0;
+
 /// Kalshi categories that back DRADIS's `politics` market class.
 ///
 /// Kalshi splits what DRADIS calls politics across two of its own categories,
