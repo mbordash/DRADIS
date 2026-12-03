@@ -113,6 +113,8 @@ function ParamDiff({ before, after }: { before: ScriptManifest; after: ScriptMan
     { label: 'venues', a: before.venues.join(', ') || 'all', b: after.venues.join(', ') || 'all' },
     { label: 'market', a: before.market ?? 'hourly', b: after.market ?? 'hourly' },
     { label: 'cap', a: `$${val(before.max_exposure_usdc)}`, b: `$${val(after.max_exposure_usdc)}` },
+    // [E114] A bundle that only widens the sell-slippage cap is a new version to the engine's digest; say so here too.
+    { label: 'max sell slippage', a: val(before.max_sell_slippage ?? 0.02), b: val(after.max_sell_slippage ?? 0.02) },
   ].filter((r) => r.a !== r.b);
   if (!rows.length && !top.length) return <p className="text-[11px] font-mono text-gray-500">No manifest or parameter changes.</p>;
   return (

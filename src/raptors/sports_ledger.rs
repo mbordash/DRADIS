@@ -1670,6 +1670,17 @@ mod tests {
 
     fn t(s: &str) -> DateTime<Utc> { parse_time(s).unwrap() }
 
+    /// The published board is process-wide and `publish_rows` is three steps
+    /// (read the board, fold, replace), so two tests publishing in parallel can
+    /// each fold from the same stale read and the second replace erases the
+    /// first test's rows: a lost update, not a stale read ([B137]: one failure
+    /// in a full Kalshi run on 2026-12-02, green alone and on rerun). Production
+    /// has one writer, the ledger task, so the engine is not exposed. The two
+    /// tests below take this lock in turn; the rest of the module never touches
+    /// the board.
+    static BOARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn board_lock() -> std::sync::MutexGuard<'static, ()> { BOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner()) }
+
     fn row(token: &str, label: &str, consensus: Option<f64>, commence: &str, ts: &str) -> db::SportsLedgerRow {
         db::SportsLedgerRow {
             ts: ts.into(), league: "mlb".into(), sport_key: "baseball_mlb".into(),
@@ -1688,6 +1699,7 @@ mod tests {
     /// turn the pre-seed empty board into a pull on every resting quote.
     #[test]
     fn publishing_marks_the_board_as_having_spoken() {
+        let _board = board_lock();
         publish_rows(&[row("spoken-yes", "Arsenal", Some(0.61), "2026-09-20T01:38:00Z", "2026-09-19T23:00:00Z")], t("2026-09-19T23:00:00Z"));
         assert!(board_ready(), "a published board has spoken");
         // A later publish of nothing at all does not unsay it.
@@ -1761,6 +1773,7 @@ mod tests {
     /// matched has no line at all.
     #[test]
     fn the_published_board_answers_by_token() {
+        let _board = board_lock();
         publish_rows(&[row("pub-yes", "Arsenal", Some(0.61), "2026-09-20T01:38:00Z", "2026-09-19T23:00:00Z")], t("2026-09-19T23:00:00Z"));
         let line = line_for("pub-yes", "pub-no").expect("the YES token is on the board");
         assert!((line.yes.unwrap().consensus - 0.61).abs() < 1e-9);

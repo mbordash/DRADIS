@@ -61,6 +61,10 @@ const CLASS_LABELS: Record<string, { label: string; hint?: string }> = {
   },
 };
 const EMPTY_CFG: CustomViperConfig = {};
+// [E113] Mirrors manifest.rs DEFAULT_SELL_SLIPPAGE / MIN_SELL_SLIPPAGE / MAX_SELL_SLIPPAGE_CEILING.
+const SELL_SLIPPAGE_DEFAULT = 0.02;
+const SELL_SLIPPAGE_MIN = 0.01;
+const SELL_SLIPPAGE_MAX = 0.10;
 const VENUES: { id: string; label: string }[] = [
   { id: 'kalshi', label: 'Kalshi' },
   { id: 'intl_clob', label: 'Polymarket International' },
@@ -207,7 +211,7 @@ function ManifestForm({ draft, setDraft, disabled }: { draft: Draft; setDraft: (
 
   return (
     <div className="space-y-3">
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
         <div>
           <label className={labelCls} htmlFor="viper-name">Name {draft.isNew ? '' : '(fixed once saved)'}</label>
           <input id="viper-name" className={inputCls} value={m.name} disabled={disabled || !draft.isNew}
@@ -223,11 +227,25 @@ function ManifestForm({ draft, setDraft, disabled }: { draft: Draft; setDraft: (
           <input id="viper-cap" className={inputCls} value={num(m.max_exposure_usdc)} disabled={disabled}
                  onChange={(e) => set({ max_exposure_usdc: e.target.value })} />
         </div>
+        <div>
+          <label className={labelCls} htmlFor="viper-sell-slip">Max sell slippage</label>
+          <input id="viper-sell-slip" className={inputCls} value={num(m.max_sell_slippage ?? '')} disabled={disabled}
+                 placeholder={`${SELL_SLIPPAGE_DEFAULT} (default)`}
+                 onChange={(e) => set({ max_sell_slippage: e.target.value })}
+                 title={`A sale the script prices lower than this far under the bid is raised to this distance, and the exit's reason says so. ${SELL_SLIPPAGE_MIN} to ${SELL_SLIPPAGE_MAX}; empty keeps the default ${SELL_SLIPPAGE_DEFAULT}. Raise it for a stop on a thin 15-minute book that keeps filling in part. Only scripts that sell before settlement use it.`} />
+        </div>
       </div>
       <div>
         <label className={labelCls} htmlFor="viper-desc">Description</label>
         <input id="viper-desc" className={inputCls} value={m.description ?? ''} disabled={disabled}
                onChange={(e) => set({ description: e.target.value })} />
+        {/* [E114] The manifest's api_version, read-only: every DRADIS so far provides
+            level 1, so there is nothing to choose yet; the line exists so the field
+            is visible here and not only in the manifest file or the import panel. */}
+        <p className="mt-1 text-[10px] font-mono text-gray-500"
+           title="The script API level this viper's manifest declares (api_version). Every DRADIS release so far provides level 1. A viper that needs a higher level than the engine provides is refused at import, with both levels named.">
+          Script API level {m.api_version ?? 1}
+        </p>
       </div>
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div>
@@ -330,7 +348,17 @@ function normalized(d: Draft): { manifest: ScriptManifest; problems: string[] } 
   if (!finite(d.manifest.max_exposure_usdc) || Number(d.manifest.max_exposure_usdc) <= 0) {
     problems.push(`max exposure '${num(d.manifest.max_exposure_usdc)}' must be a number above 0`);
   }
-  return { manifest: { ...d.manifest, max_exposure_usdc: Number(d.manifest.max_exposure_usdc), params }, problems };
+  // [E113] Empty means the engine default and leaves the key out of the saved
+  // manifest, so a file at the default stays readable by older builds.
+  const slipRaw = d.manifest.max_sell_slippage;
+  const slipEmpty = slipRaw === undefined || slipRaw === null || slipRaw === '';
+  if (!slipEmpty && (!finite(slipRaw) || Number(slipRaw) < SELL_SLIPPAGE_MIN || Number(slipRaw) > SELL_SLIPPAGE_MAX)) {
+    problems.push(`max sell slippage '${num(slipRaw)}' must be a number from ${SELL_SLIPPAGE_MIN} to ${SELL_SLIPPAGE_MAX}`);
+  }
+  const { max_sell_slippage: _dropped, ...rest } = d.manifest;
+  const manifest: ScriptManifest = { ...rest, max_exposure_usdc: Number(d.manifest.max_exposure_usdc), params };
+  if (!slipEmpty && Number(slipRaw) !== SELL_SLIPPAGE_DEFAULT) manifest.max_sell_slippage = Number(slipRaw);
+  return { manifest, problems };
 }
 
 // ── Settings: switches, cap, schedule and parameter values ────────────────────

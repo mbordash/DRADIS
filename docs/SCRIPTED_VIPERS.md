@@ -128,10 +128,15 @@ page writes both, and they travel in the instance backup.
   `sports`, `politics`, `unknown`. A Helm squadron never attaches one.
 - `venues`: `kalshi`, `intl_clob`, `us_retail`. Empty means every venue.
 - `max_exposure_usdc`: required, above 0 and at most 1000.
+- `api_version`: optional, default 1: the script API level the viper needs. The
+  Build a Viper page shows it under the description; an import that needs a
+  higher level than the engine provides is refused with both levels named.
 - `max_sell_slippage`: optional, 0.01 to 0.10, default 0.02: how far under the
   bid a taker sale's limit may be set. Raise it for a stop on a thin 15-minute
   book that keeps filling in part; the default keeps a stop from becoming a
-  dump. Left out of the saved file at the default.
+  dump. Set it on the Build a Viper page ("Max sell slippage", beside the
+  exposure cap; empty keeps the default). Left out of the saved file at the
+  default.
 - `params`: up to 32 parameters, each `decimal`, `int` or `bool`, with an
   optional range. Names follow the same rule as the viper's (3 to 32
   characters of `a-z`, `0-9` and `_`, starting with a letter), and may not be
