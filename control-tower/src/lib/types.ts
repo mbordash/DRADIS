@@ -1351,6 +1351,9 @@ export interface ScriptManifest {
   /** Empty: every venue. */
   venues: string[];
   max_exposure_usdc: number | string;
+  /** [E113] How far under the bid a taker sale's limit may sit, 0.01 to 0.10.
+   *  Absent means the engine default, 0.02; the saved file omits it at the default. */
+  max_sell_slippage?: number | string;
   params: Record<string, ScriptParam>;
   /** [E95] Which of the squadron's markets the script trades; absent = hourly. */
   market?: 'hourly' | 'window' | 'ultra_short';

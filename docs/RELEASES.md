@@ -4,7 +4,12 @@ Customer-facing notes, one entry per Marketplace version, newest first. The
 short form at the top of each entry is what goes in the AWS Marketplace
 version's release notes field; the detail below it is the full account.
 
-## 1.9.6 (unreleased)
+## 1.9.7 (unreleased)
+
+- Build a Viper: the manifest's `max_sell_slippage` (how far under the bid a script's sale may be re-priced, 0.01 to 0.10) now has its own field beside the exposure cap, with the default shown and the range checked before save. It shipped in 1.9.6 reachable only through the API or the manifest file on the data volume.
+- Build a Viper also shows the manifest's script API level (`api_version`) under the description, so every manifest field is now visible on the page.
+
+## 1.9.6 (2026-12-02)
 
 - Entry Cutoff: a new setting (Advanced Config, Exit Accounting) for how many seconds before a market closes the squadron stops opening new positions on it. Each venue had its own fixed window, 60 seconds on Kalshi and on Polymarket International's 15-minute markets, 120 on Polymarket US and the profile's entry floor on Polymarket International's hourly markets, and an entry inside it was dropped without a word, so a script set to enter down to 45 seconds before a 15-minute close never fired and nothing said why. The window is now shown on the viper's card as the reason whenever it holds an entry back, and it can be narrowed down to 15 seconds or widened. 0, the default, keeps the venue's window, so nothing changes until you set it. Exits, cancels and take-profits were never subject to it and still run to the close.
 - Exit Retry Pace now applies on Kalshi and Polymarket US. The setting was read only by the Polymarket International engine; the other two paced a retried exit at a fixed 5 seconds whatever the dial said. All three now use the setting, with the same 1-second minimum.
