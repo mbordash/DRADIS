@@ -54,7 +54,12 @@
 ///      a lone leg [B139]. The partner's resting bid is pulled with it on every venue
 ///      (Polymarket International before the sale, Kalshi and Polymarket US
 ///      once the sale confirms [B138]): with the held leg gone there is no
-///      pair left for it to complete.
+///      pair left for it to complete. The market then takes no new pair until
+///      its close [B140]: the book just moved through a stop, and with the
+///      stop and the pull both done inside seconds the next tick would
+///      otherwise re-bid it (2026-12-04: three lone legs in 4.5 minutes).
+///      A pair stop-loss (path 3) arms the same lock. While either leg is
+///      still held the entry side refuses a second pair outright.
 ///   6. Otherwise the leg is held to settlement (zero exit fee, EV about zero at
 ///      a near-fair fill). Worst case is the leg's notional, bounded first by
 ///      the stop and then by TIME_DECAY_POSITION_SIZE_USDC per leg.
@@ -232,6 +237,43 @@ fn time_decay_gate_log_permitted(asset: &str, reason: &str) -> bool {
     }
 }
 
+/// [B140] Markets where a Time Decay lone leg was stopped, each locked against a
+/// fresh pair until its close: YES token id -> locked until. Process-global like
+/// Maker's toxic cooldown, because patrol rebuilds the strategy objects on every
+/// market rotation and a per-instance set would not outlive the stop.
+///
+/// Why a lock at all: a stopped leg means this book is moving against whichever
+/// side fills, and the stop (B139) plus the partner pull (B138) leave the market
+/// clear within seconds, so without memory the next tick re-bids the same book.
+/// On 2026-12-04 that was three lone legs in 4.5 minutes on one ETH hourly.
+/// Keyed on the YES token: both legs belong to one market, and a new market has
+/// a new token, so a lock can never carry over to the next expiry. Deliberately
+/// not scoped to the squadron: two squadrons on one market share the lock,
+/// because the evidence is about the book, not about who held the leg. An
+/// engine restart clears the registry.
+fn time_decay_stop_locks() -> &'static std::sync::Mutex<std::collections::HashMap<String, DateTime<Utc>>> {
+    static REG: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, DateTime<Utc>>>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Lock `yes_token`'s market against a new Time Decay pair until `until`. A later
+/// arm never shortens a lock already held (the stop signal re-fires every tick
+/// while the exit retries).
+fn arm_time_decay_stop_lock(yes_token: &str, until: DateTime<Utc>) {
+    let mut reg = time_decay_stop_locks().lock().unwrap_or_else(|p| p.into_inner());
+    let slot = reg.entry(yes_token.to_string()).or_insert(until);
+    if until > *slot { *slot = until; }
+}
+
+/// True while `yes_token`'s market is locked at `now`. Expired locks are pruned
+/// on read, so the registry holds at most one entry per market still open.
+fn time_decay_stop_locked(yes_token: &str, now: DateTime<Utc>) -> bool {
+    let mut reg = time_decay_stop_locks().lock().unwrap_or_else(|p| p.into_inner());
+    reg.retain(|_, until| *until > now);
+    reg.contains_key(yes_token)
+}
+
 pub struct TimeDecayStrategyImpl;
 
 #[async_trait]
@@ -272,6 +314,28 @@ impl Strategy for TimeDecayStrategyImpl {
         {
             idle("outside theta window (expiry timing)");
             return Ok(StrategySignal::NoSignal);
+        }
+
+        // ── [B140] One pair per market after a lone-leg stop ──────────────────
+        if time_decay_stop_locked(market.yes_token.as_str(), Utc::now()) {
+            idle("a lone leg was stopped on this market this expiry: no new pair");
+            return Ok(StrategySignal::NoSignal);
+        }
+
+        // ── [B140] No second pair while either leg is held ───────────────────
+        // The Kalshi and US loops evaluate the entry before the exit on a tick
+        // and their pair-entry arm would record a new guard over a held leg's;
+        // the exposure cap alone does not refuse ($5 held + $5 new is not above
+        // a $10 cap). Refuse here, on every venue, so the lock above is a
+        // second line and not the only one.
+        {
+            let pos_map = ctx.positions.lock().await;
+            if pos_map.contains_key(&PositionKey::new(&ctx.squadron_id, STRATEGY_NAME, market.yes_token.clone()))
+                || pos_map.contains_key(&PositionKey::new(&ctx.squadron_id, STRATEGY_NAME, market.no_token.clone()))
+            {
+                idle("pair already on this market");
+                return Ok(StrategySignal::NoSignal);
+            }
         }
 
         // ── Oracle Volatility Gate ────────────────────────────────────────────
@@ -473,6 +537,14 @@ impl Strategy for TimeDecayStrategyImpl {
                     dc.time_decay_iv_stop_tighten_multiplier,
                 );
                 let partner = if partner_resting { "partner bid resting" } else { "partner bid gone" };
+                if matches!(decision, LoneLegDecision::Stop) {
+                    // [B140] This book is done for the expiry, whether or not the
+                    // sale below fills on this tick (a killed FAK retries next tick
+                    // and re-arms the same lock).
+                    let until = market.market_close_time
+                        .unwrap_or_else(|| Utc::now() + chrono::Duration::seconds(dc.time_decay_max_secs_to_expiry));
+                    arm_time_decay_stop_lock(market.yes_token.as_str(), until);
+                }
                 return Ok(match decision {
                     LoneLegDecision::Stop => StrategySignal::Exit {
                         params: OrderParams {
@@ -537,6 +609,11 @@ impl Strategy for TimeDecayStrategyImpl {
                 let entry_combined = yp.avg_entry + np.avg_entry;
                 let sl_threshold = entry_combined * (dec!(1) - effective_stop_pct);
                 if combined_bid < sl_threshold {
+                    // [B140] A torn pair is the same evidence against this book
+                    // as a stopped lone leg: no new pair here until the close.
+                    let until = market.market_close_time
+                        .unwrap_or_else(|| Utc::now() + chrono::Duration::seconds(dc.time_decay_max_secs_to_expiry));
+                    arm_time_decay_stop_lock(market.yes_token.as_str(), until);
                     return Ok(StrategySignal::Exit {
                         params: OrderParams { token_id: market.yes_token.clone(), price: yes_bid, shares: yp.shares, fee_bps: market.yes_fee_bps as u16, is_neg_risk: market.is_neg_risk, market_name: market.market_name.clone(), condition_id: market.condition_id.clone(), order_type: TimeInForce::Fak, post_only: false, ghost_mode: dc.ghost_mode },
                         reason: format!("Time Decay SL{}", if iv_elevated { " (IV-tightened)" } else { "" }),
@@ -743,6 +820,48 @@ mod lone_leg_tests {
         // 1.75c, floored to 2c, so 0.33 holds and 0.329 stops.
         assert_eq!(lone_leg_decision(dec!(0.35), dec!(0.33), dec!(0.05), false, dec!(0.5)), LoneLegDecision::Hold);
         assert_eq!(lone_leg_decision(dec!(0.35), dec!(0.329), dec!(0.05), false, dec!(0.5)), LoneLegDecision::Stop);
+    }
+}
+
+#[cfg(test)]
+mod stop_lock_tests {
+    use super::{arm_time_decay_stop_lock, time_decay_stop_locked};
+    use chrono::{Duration, Utc};
+
+    /// The registry is process-global and a read prunes every expired key with
+    /// the caller's `now`, so two tests passing future instants would prune
+    /// each other's locks: they run one at a time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Production 2026-12-04 13:30-13:35 ET: a lone leg stopped on the ETH 2pm
+    /// market and the viper re-bid the same book twice more inside the window.
+    /// Once a stop is armed, that market is locked until its close; another
+    /// market is not; the lock lifts at the close and is pruned.
+    #[test]
+    fn a_stopped_market_takes_no_new_pair_until_its_close() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Utc::now();
+        let close = now + Duration::minutes(25);
+        assert!(!time_decay_stop_locked("KXETHD-TEST-A#yes", now));
+        arm_time_decay_stop_lock("KXETHD-TEST-A#yes", close);
+        assert!(time_decay_stop_locked("KXETHD-TEST-A#yes", now));
+        assert!(time_decay_stop_locked("KXETHD-TEST-A#yes", close - Duration::seconds(1)));
+        assert!(!time_decay_stop_locked("KXETHD-TEST-B#yes", now), "another market is not locked");
+        assert!(!time_decay_stop_locked("KXETHD-TEST-A#yes", close), "the lock lifts at the close");
+        assert!(!time_decay_stop_locked("KXETHD-TEST-A#yes", now), "an expired lock is pruned, not revived");
+    }
+
+    /// The stop signal re-fires every tick while a killed FAK retries; re-arming
+    /// with an earlier instant must not shorten the lock already held.
+    #[test]
+    fn re_arming_never_shortens_a_lock() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Utc::now();
+        arm_time_decay_stop_lock("KXETHD-TEST-C#yes", now + Duration::minutes(20));
+        arm_time_decay_stop_lock("KXETHD-TEST-C#yes", now + Duration::minutes(5));
+        assert!(time_decay_stop_locked("KXETHD-TEST-C#yes", now + Duration::minutes(10)));
+        arm_time_decay_stop_lock("KXETHD-TEST-C#yes", now + Duration::minutes(30));
+        assert!(time_decay_stop_locked("KXETHD-TEST-C#yes", now + Duration::minutes(25)), "a later close extends it");
     }
 }
 
