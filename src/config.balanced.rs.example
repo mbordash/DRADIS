@@ -1738,10 +1738,14 @@ pub const TIME_DECAY_LONE_LEG_STOP_LOSS_PERCENT: Decimal = dec!(0.10);
 /// profile templates and above the aggressive default; see
 /// `MOMENTUM_STOP_LOSS_CEILING` for why a ceiling is not the profile's default.
 pub const TIME_DECAY_STOP_LOSS_CEILING: Decimal = dec!(0.10);
-/// [E85] 1800 s, the whole entry window: no stop fires during the hold, so a
-/// lone leg rides to settlement (as Anchor does) instead of the stop selling
-/// at-the-money noise near expiry (trade 250 stopped at 0.36, settled in its
-/// favor). The forced expiry exit of a completed pair is not gated by this.
+/// [E85] 1800 s, the whole entry window: the PAIR stop never fires during the
+/// hold, so a completed pair rides to settlement (where it nets to $1.00)
+/// instead of the stop selling at-the-money noise near expiry. The lone-leg
+/// stop is not gated by this since 1.9.8 [B139]: it fires on any tick once the
+/// leg is `TIME_DECAY_LONE_LEG_STOP_LOSS_PERCENT` (never less than 2c) under
+/// its entry; a lone leg is a naked at-the-money binary and the hold was what
+/// let two of them run 13 to 17c before the stop could act. The forced expiry
+/// exit of a completed pair is not gated by this either.
 pub const TIME_DECAY_MIN_HOLD_SECS: i64 = 1800;
 pub const TIME_DECAY_STOP_LOSS_COOLDOWN_SECS: u64 = 600;
 

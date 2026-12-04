@@ -2324,6 +2324,12 @@ async fn manual_exit(
         if req.strategy == crate::vipers::anchor_impl::STRATEGY_NAME {
             close_anchor_ledger_row(&pool, &req.asset, &req.token_id, fill.price, fill.fee).await;
         }
+        // [B138] A HoldAndManage lone leg sold in full: its partner's bid has
+        // no pair left to complete. A partial close keeps the leg, so the
+        // partner keeps resting for it.
+        if crate::state::lone_leg_policy(&req.strategy) == crate::state::LoneLegPolicy::HoldAndManage {
+            pull_partner_bid_after_close_now(&session, &pool, venue.as_ref(), &req.strategy, &req.market, &market).await;
+        }
     }
 
     info!("✅ Close Now: manual exit complete — order {}", fill.order_id);
@@ -2363,6 +2369,84 @@ struct ExitResponse {
     /// Net of both legs' fees.
     pnl: String,
     fees: String,
+}
+
+/// [B138] Close Now sold a `HoldAndManage` (Time Decay) lone leg in full: the
+/// partner's bid still rests, and with the held leg gone there is no pair left
+/// for it to complete; a fill now would be a fresh one-sided position nobody
+/// chose. The partner is the strategy's other pending row on the same market.
+///
+/// Whose order it is decides who pulls it. The Polymarket International loop
+/// shares `session.positions` with this handler, so the partner's unconfirmed
+/// guard is here, and the bid is pulled through the venue trait and settled
+/// here as that loop's own exit path does (pending row closed, guard and token
+/// claim dropped). The Kalshi and Polymarket US loops keep their own position
+/// maps and their lifecycle tracks the bid by strategy and squadron: no guard
+/// here, nothing is sent from here. Those loops learn of this close through the
+/// operator-release registry (`forget_position`) and pull the partner on their
+/// next tick, at most one dashboard cycle later. Canceling from here by market
+/// and side instead would hit orders this handler cannot tell apart (another
+/// strategy's bid on the leg, a sibling squadron's; on Kalshi every order is
+/// reported on the YES book, so a NO bid is a YES ask and would not even match).
+async fn pull_partner_bid_after_close_now<V: Execution + ?Sized>(
+    session: &crate::cag::session::SessionState,
+    pool: &sqlx::SqlitePool,
+    venue: &V,
+    strategy: &str,
+    market_name: &str,
+    sold: &MarketId,
+) {
+    let partners: Vec<String> = match sqlx::query_scalar::<_, String>(
+        "SELECT token_id FROM open_positions WHERE strategy = ? AND market = ? AND token_id != ? AND status = 'pending' AND ghost_mode = 0"
+    ).bind(strategy).bind(market_name).bind(sold.as_str()).fetch_all(pool).await {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("Close Now: could not look up {strategy}'s partner leg on {market_name}: {e} — a resting partner bid is left to its loop");
+            return;
+        }
+    };
+    let ten = std::time::Duration::from_secs(10);
+    for partner in partners {
+        let partner_id = MarketId::new(partner.clone());
+        let guard_here = session.positions.lock().await.iter()
+            .any(|(k, p)| k.strategy == strategy && k.market == partner_id && p.fill_confirmed_at.is_none());
+        if !guard_here {
+            info!("Close Now: {strategy}'s partner bid on {partner} is its trading loop's order — the loop pulls it on its next tick, now that the lone leg's close is noted");
+            continue;
+        }
+        let orders = match tokio::time::timeout(ten, venue.open_orders()).await {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => {
+                warn!("Close Now: could not read the open orders to pull {strategy}'s partner bid on {partner}: {e} — it stays on the book");
+                continue;
+            }
+            Err(_) => {
+                warn!("Close Now: the open-orders read timed out (10s) — {strategy}'s partner bid on {partner} stays on the book");
+                continue;
+            }
+        };
+        let bids: Vec<_> = orders.iter().filter(|o| o.market == partner_id && o.side == Side::Buy).collect();
+        if bids.is_empty() {
+            info!("Close Now: partner leg {partner} had no resting bid to pull — its pending row is left for its sync task to resolve");
+            continue;
+        }
+        let mut pulled = 0usize;
+        for o in bids {
+            match tokio::time::timeout(ten, venue.cancel(o.order_id.clone())).await {
+                Ok(Ok(())) => {
+                    pulled += 1;
+                    info!("🧹 Close Now: pulled {strategy}'s partner bid {} on {partner} — the held leg was sold, no pair left to complete", o.order_id);
+                }
+                Ok(Err(e)) => warn!("Close Now: cancel of {strategy}'s partner bid {} on {partner} refused: {e} — if it filled, its sync task confirms it", o.order_id),
+                Err(_) => warn!("Close Now: cancel of {strategy}'s partner bid {} on {partner} timed out (10s) — check the venue", o.order_id),
+            }
+        }
+        if pulled > 0 {
+            db::close_pending_open_position(pool, &partner).await;
+            session.positions.lock().await.retain(|k, p| !(k.strategy == strategy && k.market == partner_id && p.fill_confirmed_at.is_none()));
+            session.token_ownership.lock().await.remove(&partner_id);
+        }
+    }
 }
 
 /// Close the row, hand the token to the trading loop, drop every squadron's

@@ -229,6 +229,25 @@ pub struct ReleasedQuote {
     pub market: MarketId,
 }
 
+/// What [`OrderLifecycle::pull_stranded_partner`] found on the partner leg [B138].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartnerPull {
+    /// The venue confirmed the cancel of this many orders. What traded before
+    /// the cancel is a sized position; the rest is released for its row.
+    Pulled(usize),
+    /// The partner filled (before, or in the race with the cancel) and no order
+    /// of this strategy's still rests on it: a position of its own, the viper's
+    /// to manage. Nothing was canceled.
+    Held,
+    /// Nothing of this strategy's works on the partner leg and no position is
+    /// held there: already released, never placed, or a canceled order whose
+    /// fill the reconciler is still reading (not canceled again).
+    Nothing,
+    /// A cancel was sent and the venue did not confirm it: the order stays
+    /// tracked and working, the reconciler's or the quote backstop's to end.
+    Unconfirmed,
+}
+
 /// A tracked order the venue's fill feed reported filled, with the venue's
 /// cumulative count and price, so the caller can size the position's row to
 /// what actually traded rather than what was asked for.
@@ -674,6 +693,53 @@ impl OrderLifecycle {
             }
         }
         cancelled
+    }
+
+    /// [B138] Pull the partner's resting bid after a `HoldAndManage` lone leg
+    /// has left: sold by the viper's stop, or closed by the operator.
+    ///
+    /// A Time Decay pair is two bids that fill apart. While one leg is held,
+    /// its partner rests for the whole quote window so a later fill completes
+    /// the pair [B87]. Once the held leg is sold there is no pair left to
+    /// complete: a partner that fills afterward is a fresh one-sided position
+    /// nobody chose, minutes before the close. On 2026-12-03 (eth-open, trade
+    /// 1063) the YES leg was stopped at 21:35 ET and the NO 0.47 bid for 15.62
+    /// contracts stayed on the Kalshi book to the close. Polymarket
+    /// International pulled it from the start (`patrol_impl`); the Kalshi and
+    /// Polymarket US loops never did.
+    ///
+    /// Every order this strategy has resting on the partner leg is pulled,
+    /// including the remainder of a quote that traded in part: the traded part
+    /// is a lone leg of its own now, and the rest would only add to it. The
+    /// cancel goes through [`cancel_resting_for`](Self::cancel_resting_for), so
+    /// every race is the one already handled there: a cancel refused because
+    /// the bid filled confirms the guard at the traded size; a partial fill
+    /// confirms the traded part and releases the rest; a cancel the venue does
+    /// not confirm leaves the order tracked for the reconciler. The caller
+    /// drains the reports afterward (`take_released`, `take_confirmed`).
+    pub async fn pull_stranded_partner<V: Execution + ?Sized>(
+        &self,
+        venue: &V,
+        positions: &Arc<Mutex<PositionMap>>,
+        strategy: &str,
+        partner: &MarketId,
+    ) -> PartnerPull {
+        let confirmed = |map: &PositionMap| map
+            .get(&PositionKey::new(&self.squadron_id, strategy, partner.clone()))
+            .is_some_and(|p| p.fill_confirmed_at.is_some());
+        if !self.resting_for(strategy, partner).await {
+            return if confirmed(&*positions.lock().await) { PartnerPull::Held } else { PartnerPull::Nothing };
+        }
+        let pulled = self.cancel_resting_for(venue, positions, strategy, partner).await;
+        if pulled > 0 {
+            PartnerPull::Pulled(pulled)
+        } else if self.working_for(strategy, partner).await {
+            PartnerPull::Unconfirmed
+        } else if confirmed(&*positions.lock().await) {
+            PartnerPull::Held
+        } else {
+            PartnerPull::Nothing
+        }
     }
 
     /// Quotes released without a fill since the last call: the caller closes
@@ -1434,6 +1500,162 @@ mod resting_quote_tests {
 
     async fn shares_of(map: &Arc<Mutex<PositionMap>>, strategy: &str) -> Option<(Decimal, bool)> {
         map.lock().await.get(&PositionKey::new(SQ, strategy, MarketId::new(LEG))).map(|p| (p.shares, p.fill_confirmed_at.is_some()))
+    }
+
+    const NO_LEG: &str = "KXBTCD-26OCT2917-T80499.99#no";
+
+    fn pair(map: &mut PositionMap, held_shares: Decimal, partner_shares: Decimal) {
+        guard(map, "TimeDecayStrategy", LEG, held_shares, dec!(0.49), true);
+        guard(map, "TimeDecayStrategy", NO_LEG, partner_shares, dec!(0.47), false);
+        for (leg, other) in [(LEG, NO_LEG), (NO_LEG, LEG)] {
+            map.get_mut(&PositionKey::new(SQ, "TimeDecayStrategy", MarketId::new(leg))).unwrap().paired_leg_token_id = Some(MarketId::new(other));
+        }
+    }
+
+    async fn no_leg(map: &Arc<Mutex<PositionMap>>) -> Option<(Decimal, bool)> {
+        map.lock().await.get(&PositionKey::new(SQ, "TimeDecayStrategy", MarketId::new(NO_LEG))).map(|p| (p.shares, p.fill_confirmed_at.is_some()))
+    }
+
+    /// [B138] The 2026-12-03 eth-open shape: the YES leg filled and was stopped,
+    /// the NO 0.47 bid still rests unfilled. Pulling the partner cancels that
+    /// one order, clears its unconfirmed guard and reports it for its row; the
+    /// sold leg's own order is not touched.
+    #[tokio::test]
+    async fn a_stranded_partner_bid_is_pulled_after_the_lone_leg_left() {
+        let lc = OrderLifecycle::new(LifecycleConfig::us(), SQ);
+        let venue = QuoteVenue::new();
+        let map: Arc<Mutex<PositionMap>> = Arc::new(Mutex::new(HashMap::new()));
+        pair(&mut *map.lock().await, dec!(15.62), dec!(15.62));
+        lc.track_resting(&ack("q-no", NO_LEG, dec!(15.62), dec!(0.47)), "TimeDecayStrategy", TimeInForce::Gtc, Some(MarketId::new(LEG))).await;
+        // The stop sold the YES leg: its guard is gone.
+        map.lock().await.remove(&PositionKey::new(SQ, "TimeDecayStrategy", MarketId::new(LEG)));
+
+        let got = lc.pull_stranded_partner(&venue, &map, "TimeDecayStrategy", &MarketId::new(NO_LEG)).await;
+        assert_eq!(got, PartnerPull::Pulled(1));
+        assert_eq!(venue.cancelled(), vec!["q-no".to_string()]);
+        assert_eq!(no_leg(&map).await, None, "the unfilled partner guard is released");
+        assert!(!lc.tracks_anything().await);
+        assert_eq!(lc.take_released().await, vec![ReleasedQuote { strategy: "TimeDecayStrategy".into(), market: MarketId::new(NO_LEG) }]);
+        assert!(lc.take_confirmed().await.is_empty());
+    }
+
+    /// [B138] The partner filled in the race: the venue refuses the cancel and
+    /// reports the order traded in full. Nothing is released; the guard is a
+    /// position at the traded size, the viper's lone leg to manage.
+    #[tokio::test]
+    async fn a_partner_that_filled_in_the_race_is_kept_as_a_position() {
+        let lc = OrderLifecycle::new(LifecycleConfig::us(), SQ);
+        let mut venue = QuoteVenue::new();
+        venue.refuse = vec!["q-no".into()];
+        venue.states.insert("q-no".into(), OrderState { filled: Some(dec!(15.62)), resting: Some(false) });
+        let map: Arc<Mutex<PositionMap>> = Arc::new(Mutex::new(HashMap::new()));
+        pair(&mut *map.lock().await, dec!(15.62), dec!(15.62));
+        lc.track_resting(&ack("q-no", NO_LEG, dec!(15.62), dec!(0.47)), "TimeDecayStrategy", TimeInForce::Gtc, Some(MarketId::new(LEG))).await;
+        map.lock().await.remove(&PositionKey::new(SQ, "TimeDecayStrategy", MarketId::new(LEG)));
+
+        let got = lc.pull_stranded_partner(&venue, &map, "TimeDecayStrategy", &MarketId::new(NO_LEG)).await;
+        assert_eq!(got, PartnerPull::Held);
+        assert!(venue.cancelled().is_empty(), "the refused cancel landed nothing");
+        assert_eq!(no_leg(&map).await, Some((dec!(15.62), true)), "confirmed at the traded size");
+        assert!(lc.take_released().await.is_empty());
+        assert_eq!(lc.take_confirmed().await.len(), 1);
+    }
+
+    /// [B138] Five of the partner's 15.62 traded before the cancel landed: the
+    /// five are confirmed as a position, the remainder is pulled, nothing is
+    /// released.
+    #[tokio::test]
+    async fn a_partly_filled_partner_keeps_the_traded_part_and_loses_the_rest() {
+        let lc = OrderLifecycle::new(LifecycleConfig::us(), SQ);
+        let mut venue = QuoteVenue::new();
+        venue.fills.insert("q-no".into(), dec!(5));
+        let map: Arc<Mutex<PositionMap>> = Arc::new(Mutex::new(HashMap::new()));
+        pair(&mut *map.lock().await, dec!(15.62), dec!(15.62));
+        lc.track_resting(&ack("q-no", NO_LEG, dec!(15.62), dec!(0.47)), "TimeDecayStrategy", TimeInForce::Gtc, Some(MarketId::new(LEG))).await;
+        map.lock().await.remove(&PositionKey::new(SQ, "TimeDecayStrategy", MarketId::new(LEG)));
+
+        let got = lc.pull_stranded_partner(&venue, &map, "TimeDecayStrategy", &MarketId::new(NO_LEG)).await;
+        assert_eq!(got, PartnerPull::Pulled(1));
+        assert_eq!(venue.cancelled(), vec!["q-no".to_string()]);
+        assert_eq!(no_leg(&map).await, Some((dec!(5), true)));
+        assert!(lc.take_released().await.is_empty());
+        assert_eq!(lc.take_confirmed().await.len(), 1);
+    }
+
+    /// [B138] A partner the fill feed already confirmed, with nothing resting:
+    /// a held position, untouched. And a leg with neither guard nor order:
+    /// nothing to do. Neither sends a cancel.
+    #[tokio::test]
+    async fn a_held_or_absent_partner_is_left_alone() {
+        let lc = OrderLifecycle::new(LifecycleConfig::us(), SQ);
+        let venue = QuoteVenue::new();
+        let map: Arc<Mutex<PositionMap>> = Arc::new(Mutex::new(HashMap::new()));
+        pair(&mut *map.lock().await, dec!(15.62), dec!(15.62));
+        map.lock().await.get_mut(&PositionKey::new(SQ, "TimeDecayStrategy", MarketId::new(NO_LEG))).unwrap().fill_confirmed_at = Some(Utc::now());
+        assert_eq!(lc.pull_stranded_partner(&venue, &map, "TimeDecayStrategy", &MarketId::new(NO_LEG)).await, PartnerPull::Held);
+        assert_eq!(no_leg(&map).await, Some((dec!(15.62), true)));
+        map.lock().await.clear();
+        assert_eq!(lc.pull_stranded_partner(&venue, &map, "TimeDecayStrategy", &MarketId::new(NO_LEG)).await, PartnerPull::Nothing);
+        assert!(venue.cancelled().is_empty());
+    }
+
+    /// [B138] Another strategy's bid on the partner leg is not the partner:
+    /// the lifecycle is strategy-scoped, so nothing is canceled and the answer
+    /// is `Nothing`.
+    #[tokio::test]
+    async fn another_strategys_bid_on_the_partner_leg_is_not_pulled() {
+        let lc = OrderLifecycle::new(LifecycleConfig::us(), SQ);
+        let venue = QuoteVenue::new();
+        let map: Arc<Mutex<PositionMap>> = Arc::new(Mutex::new(HashMap::new()));
+        guard(&mut *map.lock().await, "MakerStrategy", NO_LEG, dec!(10), dec!(0.46), false);
+        lc.track_resting(&ack("q-maker", NO_LEG, dec!(10), dec!(0.46)), "MakerStrategy", TimeInForce::Gtc, None).await;
+
+        assert_eq!(lc.pull_stranded_partner(&venue, &map, "TimeDecayStrategy", &MarketId::new(NO_LEG)).await, PartnerPull::Nothing);
+        assert!(venue.cancelled().is_empty());
+        assert!(lc.working_for("MakerStrategy", &MarketId::new(NO_LEG)).await, "the maker's bid still works");
+        assert!(map.lock().await.contains_key(&PositionKey::new(SQ, "MakerStrategy", MarketId::new(NO_LEG))));
+    }
+
+    /// [B138] A partner order already canceled, whose fill the reconciler is
+    /// still reading: not canceled a second time, and the answer is `Nothing`
+    /// (the reconciler finishes it).
+    #[tokio::test]
+    async fn an_already_canceled_partner_order_is_not_canceled_again() {
+        let lc = OrderLifecycle::new(LifecycleConfig::us(), SQ);
+        let mut venue = QuoteVenue::new();
+        venue.fill_err = true;
+        let map: Arc<Mutex<PositionMap>> = Arc::new(Mutex::new(HashMap::new()));
+        pair(&mut *map.lock().await, dec!(15.62), dec!(15.62));
+        lc.track_resting(&ack("q-no", NO_LEG, dec!(15.62), dec!(0.47)), "TimeDecayStrategy", TimeInForce::Gtc, Some(MarketId::new(LEG))).await;
+        map.lock().await.remove(&PositionKey::new(SQ, "TimeDecayStrategy", MarketId::new(LEG)));
+
+        // First pull: the venue cancels but cannot say what traded; the order
+        // stays tracked as canceled for the reconciler.
+        assert_eq!(lc.pull_stranded_partner(&venue, &map, "TimeDecayStrategy", &MarketId::new(NO_LEG)).await, PartnerPull::Pulled(1));
+        assert!(lc.resting_for("TimeDecayStrategy", &MarketId::new(NO_LEG)).await && !lc.working_for("TimeDecayStrategy", &MarketId::new(NO_LEG)).await);
+        // Second pull (the dashboard tick's operator release, say): no new cancel.
+        assert_eq!(lc.pull_stranded_partner(&venue, &map, "TimeDecayStrategy", &MarketId::new(NO_LEG)).await, PartnerPull::Nothing);
+        assert_eq!(venue.cancelled(), vec!["q-no".to_string()], "one cancel, not two");
+        assert_eq!(no_leg(&map).await, Some((dec!(15.62), false)), "the guard waits on the fill read");
+    }
+
+    /// [B138] The venue neither cancels nor answers (a rate limit): the order
+    /// stays tracked and working for the next attempt, the guard stays.
+    #[tokio::test]
+    async fn an_unconfirmed_partner_cancel_leaves_the_order_tracked() {
+        let lc = OrderLifecycle::new(LifecycleConfig::us(), SQ);
+        let mut venue = QuoteVenue::new();
+        venue.refuse = vec!["q-no".into()];
+        venue.fill_err = true;
+        let map: Arc<Mutex<PositionMap>> = Arc::new(Mutex::new(HashMap::new()));
+        pair(&mut *map.lock().await, dec!(15.62), dec!(15.62));
+        lc.track_resting(&ack("q-no", NO_LEG, dec!(15.62), dec!(0.47)), "TimeDecayStrategy", TimeInForce::Gtc, Some(MarketId::new(LEG))).await;
+        map.lock().await.remove(&PositionKey::new(SQ, "TimeDecayStrategy", MarketId::new(LEG)));
+
+        assert_eq!(lc.pull_stranded_partner(&venue, &map, "TimeDecayStrategy", &MarketId::new(NO_LEG)).await, PartnerPull::Unconfirmed);
+        assert!(lc.working_for("TimeDecayStrategy", &MarketId::new(NO_LEG)).await);
+        assert_eq!(no_leg(&map).await, Some((dec!(15.62), false)));
+        assert!(lc.take_released().await.is_empty());
     }
 
     /// Rotation cancels the resting quote, clears its unconfirmed guard and
