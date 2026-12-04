@@ -49,8 +49,12 @@
 ///   (`state::lone_leg_policy`): the partner bid keeps resting until the expiry
 ///   buffer (its sync task cancels it then), and the held leg is managed here:
 ///   5. Lone-leg stop: sell the leg (FAK) when its bid falls
-///      TIME_DECAY_LONE_LEG_STOP_LOSS_PERCENT below its own entry, after the
-///      min hold. The partner bid is pulled by the exit path first.
+///      TIME_DECAY_LONE_LEG_STOP_LOSS_PERCENT below its own entry (never less
+///      than LONE_LEG_STOP_FLOOR), on any tick: the min hold does not apply to
+///      a lone leg [B139]. The partner's resting bid is pulled with it on every venue
+///      (Polymarket International before the sale, Kalshi and Polymarket US
+///      once the sale confirms [B138]): with the held leg gone there is no
+///      pair left for it to complete.
 ///   6. Otherwise the leg is held to settlement (zero exit fee, EV about zero at
 ///      a near-fair fill). Worst case is the leg's notional, bounded first by
 ///      the stop and then by TIME_DECAY_POSITION_SIZE_USDC per leg.
@@ -127,9 +131,21 @@ pub enum LoneLegDecision {
     Stop,
 }
 
+/// The least a lone-leg stop may sit below its entry, whatever the percentage
+/// and the velocity tightening say. On the conservative profile 8% x 0.35 of a
+/// 0.49 entry is 1.4c, a stop that a one-cent wobble would fire and pay the
+/// taker fee on; the floor is what the min hold used to protect against [B139].
+pub const LONE_LEG_STOP_FLOOR: Decimal = dec!(0.02);
+
 /// The lone-leg stop, pure. `stop_pct` is a fraction of the leg's own entry
 /// (`time_decay_lone_leg_stop_pct`), tightened by `tighten_mult` while oracle
-/// velocity is elevated, exactly as the pair stop is. Suppressed inside the min
+/// velocity is elevated, exactly as the pair stop is, and never closer than
+/// [`LONE_LEG_STOP_FLOOR`]. Not held back by `time_decay_min_hold_secs`: that
+/// hold keeps the PAIR stop from paying the spread on a one-cent wobble, but a
+/// lone leg is a naked at-the-money binary with minutes left, and the hold is
+/// what decided both December 2026 losses on production (eth-open 12-03 and
+/// xrp-open 12-04: the leg was 3 to 6c down inside 40 s, the stop fired at
+/// exactly +120 s, 13 to 17c down) [B139]. Was: suppressed inside the min
 /// hold. A non-positive bid is an empty book, not a crash: there is nothing to
 /// sell into, and an exit priced at zero would be booked as a wipeout.
 pub fn lone_leg_decision(
@@ -138,14 +154,13 @@ pub fn lone_leg_decision(
     stop_pct: Decimal,
     iv_elevated: bool,
     tighten_mult: Decimal,
-    held_secs: i64,
-    min_hold_secs: i64,
 ) -> LoneLegDecision {
-    if bid <= Decimal::ZERO || held_secs < min_hold_secs {
+    if bid <= Decimal::ZERO {
         return LoneLegDecision::Hold;
     }
     let pct = if iv_elevated { stop_pct * tighten_mult } else { stop_pct };
-    if bid < entry * (dec!(1) - pct) {
+    let distance = (entry * pct).max(LONE_LEG_STOP_FLOOR);
+    if bid < entry - distance {
         LoneLegDecision::Stop
     } else {
         LoneLegDecision::Hold
@@ -452,9 +467,10 @@ impl Strategy for TimeDecayStrategyImpl {
                 let (max_fast_vel, _) = TimeDecayStrategy::iv_thresholds(snap.oracle_price, dc.time_decay_max_fast_velocity_pct, dc.time_decay_max_slow_drift_pct);
                 let iv_elevated = snap.oracle_price > dec!(0) && snap.velocity.abs() > max_fast_vel; // [B96] no price, no IV read
                 let held_secs = (Utc::now() - leg.fill_effective_at(ghost).unwrap_or(leg.opened_at)).num_seconds();
+                // [B139] No min hold here: see `lone_leg_decision`.
                 let decision = lone_leg_decision(
                     leg.avg_entry, bid, dc.time_decay_lone_leg_stop_pct, iv_elevated,
-                    dc.time_decay_iv_stop_tighten_multiplier, held_secs, dc.time_decay_min_hold_secs,
+                    dc.time_decay_iv_stop_tighten_multiplier,
                 );
                 let partner = if partner_resting { "partner bid resting" } else { "partner bid gone" };
                 return Ok(match decision {
@@ -677,28 +693,56 @@ mod lone_leg_tests {
     /// not happen. At 0.40 (−11%) the stop fires.
     #[test]
     fn the_production_leg_is_held_and_a_real_drop_is_stopped() {
-        let hold = lone_leg_decision(dec!(0.45), dec!(0.44), dec!(0.10), false, dec!(0.5), 300, 120);
+        let hold = lone_leg_decision(dec!(0.45), dec!(0.44), dec!(0.10), false, dec!(0.5));
         assert_eq!(hold, LoneLegDecision::Hold);
-        let stop = lone_leg_decision(dec!(0.45), dec!(0.40), dec!(0.10), false, dec!(0.5), 300, 120);
+        let stop = lone_leg_decision(dec!(0.45), dec!(0.40), dec!(0.10), false, dec!(0.5));
         assert_eq!(stop, LoneLegDecision::Stop);
         // Exactly at the threshold is not through it.
-        assert_eq!(lone_leg_decision(dec!(0.45), dec!(0.405), dec!(0.10), false, dec!(0.5), 300, 120), LoneLegDecision::Hold);
+        assert_eq!(lone_leg_decision(dec!(0.45), dec!(0.405), dec!(0.10), false, dec!(0.5)), LoneLegDecision::Hold);
     }
 
     /// Elevated oracle velocity halves the stop, as it does for the pair.
     #[test]
     fn elevated_velocity_tightens_the_stop() {
-        assert_eq!(lone_leg_decision(dec!(0.45), dec!(0.42), dec!(0.10), false, dec!(0.5), 300, 120), LoneLegDecision::Hold);
-        assert_eq!(lone_leg_decision(dec!(0.45), dec!(0.42), dec!(0.10), true, dec!(0.5), 300, 120), LoneLegDecision::Stop);
+        assert_eq!(lone_leg_decision(dec!(0.45), dec!(0.42), dec!(0.10), false, dec!(0.5)), LoneLegDecision::Hold);
+        assert_eq!(lone_leg_decision(dec!(0.45), dec!(0.42), dec!(0.10), true, dec!(0.5)), LoneLegDecision::Stop);
     }
 
-    /// Inside the min hold nothing fires, and an empty book (bid 0) is never a
-    /// stop: there is nothing to sell into and a zero-priced exit would book a
-    /// wipeout that did not happen.
+    /// An empty book (bid 0) is never a stop: there is nothing to sell into and
+    /// a zero-priced exit would book a wipeout that did not happen.
     #[test]
-    fn min_hold_and_an_empty_book_both_hold() {
-        assert_eq!(lone_leg_decision(dec!(0.45), dec!(0.30), dec!(0.10), false, dec!(0.5), 60, 120), LoneLegDecision::Hold);
-        assert_eq!(lone_leg_decision(dec!(0.45), dec!(0), dec!(0.10), false, dec!(0.5), 300, 120), LoneLegDecision::Hold);
+    fn an_empty_book_holds() {
+        assert_eq!(lone_leg_decision(dec!(0.45), dec!(0), dec!(0.10), false, dec!(0.5)), LoneLegDecision::Hold);
+    }
+
+    /// [B139] The two December 2026 production losses, from the books. ETH
+    /// 12-03: entry 0.49, bid 0.45 at +41 s. XRP 12-04: entry 0.46, bid 0.40 at
+    /// +2 s. Both stop at once under an 8% distance (3.9c / 3.7c); the old min
+    /// hold held them to +120 s, 13c and 17c down.
+    #[test]
+    fn the_december_lone_legs_stop_inside_the_first_minute() {
+        assert_eq!(lone_leg_decision(dec!(0.49), dec!(0.46), dec!(0.08), false, dec!(0.35)), LoneLegDecision::Hold, "ETH at +11 s: 3c down, inside 3.9c");
+        assert_eq!(lone_leg_decision(dec!(0.49), dec!(0.45), dec!(0.08), false, dec!(0.35)), LoneLegDecision::Stop, "ETH at +41 s");
+        assert_eq!(lone_leg_decision(dec!(0.46), dec!(0.40), dec!(0.08), false, dec!(0.35)), LoneLegDecision::Stop, "XRP at +2 s");
+    }
+
+    /// [B139] The tightened distance never goes under the floor: the
+    /// conservative profile's 8% x 0.35 of 0.49 is 1.4c, so a one-cent wobble to
+    /// 0.48 or 0.47 holds, and only a bid under 0.47 (2c down) stops. A wide
+    /// percentage is not floored down.
+    #[test]
+    fn the_stop_distance_is_floored_at_two_cents() {
+        assert_eq!(lone_leg_decision(dec!(0.49), dec!(0.48), dec!(0.08), true, dec!(0.35)), LoneLegDecision::Hold);
+        assert_eq!(lone_leg_decision(dec!(0.49), dec!(0.47), dec!(0.08), true, dec!(0.35)), LoneLegDecision::Hold, "exactly at the floor is not through it");
+        assert_eq!(lone_leg_decision(dec!(0.49), dec!(0.469), dec!(0.08), true, dec!(0.35)), LoneLegDecision::Stop);
+        assert_eq!(lone_leg_decision(dec!(0.49), dec!(0.44), dec!(0.12), false, dec!(0.5)), LoneLegDecision::Hold, "12% of 0.49 is 5.9c; 0.44 is 5c down, inside: the floor never narrows a wide stop");
+        // On a cent-tick book "not through at exactly 2c" means the first bid
+        // that stops is 3c down: the realized floor stop is 3c + the taker fee.
+        assert_eq!(lone_leg_decision(dec!(0.49), dec!(0.46), dec!(0.08), true, dec!(0.35)), LoneLegDecision::Stop);
+        // The band floor with the schema's smallest percentage: 0.35 x 5% is
+        // 1.75c, floored to 2c, so 0.33 holds and 0.329 stops.
+        assert_eq!(lone_leg_decision(dec!(0.35), dec!(0.33), dec!(0.05), false, dec!(0.5)), LoneLegDecision::Hold);
+        assert_eq!(lone_leg_decision(dec!(0.35), dec!(0.329), dec!(0.05), false, dec!(0.5)), LoneLegDecision::Stop);
     }
 }
 

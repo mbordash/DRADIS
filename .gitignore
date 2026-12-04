@@ -106,6 +106,7 @@ docs/spikes/ultra-short-market-spike.md
 docs/spikes/community-vipers-spike.md
 docs/spikes/multi-underlying-kalshi-design.md
 docs/spikes/b114-at-the-money-hourly-design.md
+docs/spikes/time-decay-complete-pair-design.md
 
 # Private keys
 *.pem

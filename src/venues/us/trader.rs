@@ -73,9 +73,9 @@ use crate::raptors::tide::TideSnapshot;
 use crate::state::{
     TradeScope,
     MarketConfig, MarketPhase, MarketSnapshot, OrderParams, Position, PositionMap, PriceState,
-    StrategySignal, PositionKey};
+    StrategySignal, PositionKey, LoneLegPolicy, lone_leg_policy};
 use crate::venues::core::{Execution, MarketId, OrderIntent, Side, Fill, OrderId, TimeInForce};
-use crate::venues::lifecycle::{acknowledged_resting, LifecycleConfig, OrderLifecycle};
+use crate::venues::lifecycle::{acknowledged_resting, LifecycleConfig, OrderLifecycle, PartnerPull};
 
 use super::{ws, UsRetailVenue};
 
@@ -1433,7 +1433,7 @@ async fn trade_one_market(
                     }
                 }
                 release_swept_positions(&positions).await;
-                release_operator_closed_positions(&positions).await;
+                release_operator_closed_positions(venue.as_ref(), &pool, &positions, lifecycle.as_ref()).await;
                 // Simulated holds carried through an earlier market's close, booked
                 // from their rows once the venue states the result [B65].
                 if let Some(p) = &pool {
@@ -2565,8 +2565,14 @@ async fn dispatch_signal(
                 let mut map = positions.lock().await;
                 let opened_at = map.get(&key).map(|p| p.opened_at);
                 if opened_at.is_some_and(|t| db::take_operator_release(strategy_name, params.token_id.as_str(), t)) {
-                    map.remove(&key);
+                    let partner = map.remove(&key).and_then(|p| p.paired_leg_token_id);
                     info!("🧾 [{strategy_name}] {} was closed by the operator — guard dropped, no exit sent", params.token_id);
+                    drop(map);
+                    // [B138] The operator sold a HoldAndManage lone leg: its
+                    // partner's bid has no pair left to complete.
+                    if let Some(partner) = partner.filter(|_| lone_leg_policy(strategy_name) == LoneLegPolicy::HoldAndManage) {
+                        pull_partner_after_lone_leg_exit(venue, pool, positions, lifecycle, strategy_name, &partner, "closed by the operator").await;
+                    }
                     return false;
                 }
             }
@@ -2627,6 +2633,20 @@ async fn dispatch_signal(
                 .await
                 .get(&PositionKey::new(squadron_id, strategy_name, params.token_id.clone()))
                 .map(|p| (p.avg_entry, p.shares, p.entry_fee));
+            // [B138] A HoldAndManage lone-leg exit (`exit_pair` false) leaves
+            // the partner's bid resting with no pair left to complete. Read the
+            // partner here, before the guard leaves the map; pulled AFTER the
+            // sale confirms, never before: a killed FAK keeps the position
+            // (below), and a leg still held must keep its partner [B87].
+            // Polymarket International pulls first and accepts that race; this
+            // loop does not. Stand-down cancels every order before it flattens.
+            let stranded_partner = if !*exit_pair && reason != "SquadronStandDown" && lone_leg_policy(strategy_name) == LoneLegPolicy::HoldAndManage {
+                positions.lock().await
+                    .get(&PositionKey::new(squadron_id, strategy_name, params.token_id.clone()))
+                    .and_then(|p| p.paired_leg_token_id.clone())
+            } else {
+                None
+            };
             let exit_fill = dispatch_single(squadron_id, venue, pool, positions, lifecycle, scope, strategy_name, params, Side::Sell, starting).await;
             let Some(exit_fill) = exit_fill else {
                 // Nothing traded (an error or a 0-of-N fill), so we still own the
@@ -2666,6 +2686,10 @@ async fn dispatch_signal(
                 }
                 warn!("⚠️ [{strategy_name}] exit ({reason}) on {} sold {} of {}: {remaining} sh still held — guard and row kept at the remainder, the viper re-emits for it",
                     params.token_id, split.sold, split.sold + remaining);
+                // [B138] The stop decided; the viper re-emits for the rest.
+                if let Some(partner) = &stranded_partner {
+                    pull_partner_after_lone_leg_exit(venue, pool, positions, lifecycle, strategy_name, partner, reason).await;
+                }
                 return true;
             }
             map.remove(&key);
@@ -2676,6 +2700,10 @@ async fn dispatch_signal(
                     .map(|(k, _)| (k.strategy.clone(), k.market.clone()))
                     .collect();
                 for k in paired { map.remove(&PositionKey::new(squadron_id, k.0, k.1)); }
+            }
+            drop(map);
+            if let Some(partner) = &stranded_partner {
+                pull_partner_after_lone_leg_exit(venue, pool, positions, lifecycle, strategy_name, partner, reason).await;
             }
             true
         }
@@ -3550,16 +3578,54 @@ fn publish_us_roles(
 /// holds the entry, so a sibling squadron's tick cannot take it. The exit arm
 /// checks the same registry before selling, so the 30-second cadence here is
 /// only how long the exposure caps keep counting a closed position [B73].
-async fn release_operator_closed_positions(positions: &Arc<Mutex<PositionMap>>) {
+async fn release_operator_closed_positions(venue: &UsRetailVenue, pool: &Option<sqlx::SqlitePool>, positions: &Arc<Mutex<PositionMap>>, lifecycle: &OrderLifecycle) {
     let mut map = positions.lock().await;
     let closed: Vec<PositionKey> = map.iter()
         .filter(|(k, p)| db::take_operator_release(&k.strategy, k.market.as_str(), p.opened_at))
         .map(|(k, _)| k.clone())
         .collect();
+    let mut stranded = Vec::new();
     for k in closed {
-        map.remove(&k);
+        let partner = map.remove(&k).and_then(|p| p.paired_leg_token_id);
         info!("🧾 Released {}'s in-memory position on {} — the operator closed it from the Trade Log", k.strategy, k.market);
+        if let Some(partner) = partner.filter(|_| lone_leg_policy(&k.strategy) == LoneLegPolicy::HoldAndManage) {
+            stranded.push((k.strategy, partner));
+        }
     }
+    drop(map);
+    // [B138] The operator sold a HoldAndManage lone leg: its partner's bid
+    // has no pair left to complete.
+    for (strategy, partner) in stranded {
+        pull_partner_after_lone_leg_exit(venue, pool, positions, lifecycle, &strategy, &partner, "closed by the operator").await;
+    }
+}
+
+/// [B138] After a `HoldAndManage` (Time Decay) lone leg has left this loop,
+/// sold by its stop or closed by the operator, pull the partner's bid still
+/// resting on the book: with the held leg gone there is no pair left for it
+/// to complete, and a fill now would be a fresh one-sided position nobody
+/// chose, minutes before the close. The lifecycle settles every race (a bid
+/// that filled first is confirmed as a position, a partial fill keeps its
+/// traded part); its reports are drained here so the partner's row follows.
+/// On 2026-12-03 the eth-open NO 0.47 bid rested to the close after the YES
+/// leg was stopped (trade 1063); Polymarket International had pulled it from
+/// the start, this loop never had.
+async fn pull_partner_after_lone_leg_exit(
+    venue: &UsRetailVenue,
+    pool: &Option<sqlx::SqlitePool>,
+    positions: &Arc<Mutex<PositionMap>>,
+    lifecycle: &OrderLifecycle,
+    strategy_name: &str,
+    partner: &MarketId,
+    why: &str,
+) {
+    match lifecycle.pull_stranded_partner(venue, positions, strategy_name, partner).await {
+        PartnerPull::Pulled(n) => info!("🧹 [{strategy_name}] pulled {n} resting partner bid(s) on {partner} after the lone-leg exit ({why}) — no pair left to complete"),
+        PartnerPull::Held => info!("🧾 [{strategy_name}] partner leg {partner} had filled by the lone-leg exit ({why}) — a position of its own, managed by the viper"),
+        PartnerPull::Nothing => {}
+        PartnerPull::Unconfirmed => warn!("⚠️ [{strategy_name}] partner bid on {partner} could not be canceled after the lone-leg exit ({why}) — stays tracked; the reconciler or the quote backstop ends it"),
+    }
+    settle_lifecycle_reports(pool, lifecycle).await;
 }
 
 /// Drop map entries for tokens whose `open_positions` row the settlement
