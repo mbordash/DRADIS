@@ -22,6 +22,7 @@ import type { TradeRow, OpenPositionRow, TradeStats, PositionQuote, PaperTradeRo
 import { getTradelogPage, getTradeStats, getOpenPositions, getPositionQuotes, downloadTradelogCsv } from '@/lib/api';
 import { DEMO_MODE } from '@/lib/demo';
 import { type PnlRange, PNL_RANGES, PNL_RANGE_STORE_KEY, isPnlRange } from '@/lib/pnlRange';
+import { useShowSimulated } from '@/lib/simulated';
 import RangeControl from './RangeControl';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -63,9 +64,12 @@ interface LogEntry {
   shares:    number;
   pnl:       number | null; // realized for completed; unrealized for open
   reason:    string;
+  /** A ghost row: instance ghost mode or a viper's shadow lane (GBoost,
+   *  Anchor, Bookline). Simulated, not money, kept out of every money total. */
   ghost:     boolean;
-  /** A script viper's paper trade: its own ledger, never an order. Not money,
-   *  so kept out of every total, like ghost rows but on a line of its own. */
+  /** A script viper's paper trade: its own ledger, never an order. Simulated
+   *  like a ghost row and shown as one ([E115]); the two differ only in
+   *  which ledger recorded them, which the row's tooltip says. */
   paper:     boolean;
   /** Set only on Helm trades; links the row to the conviction behind it. */
   intentId?: number | null;
@@ -507,9 +511,14 @@ function ExportCsvButton({ assets }: { assets: string[] }) {
  *  server ([E105]); null while no such filter is set or the read is pending. */
 type FilterLifetime = { count: number; wins: number; losses: number; realized: number } | null;
 
-function FilteredPnl({ open, window: w, windowLabel, edge, lifetime }: {
+function FilteredPnl({ open, window: w, windowLabel, edge, lifetime, showSim }: {
   /** The open rows in view (positions, and open paper rows): unrealized is theirs. */
   open: LogEntry[];
+  /** Whether simulated rows are shown. Hidden, the server leaves paper out of
+   *  the window's totals while ghost is still counted, so the one Simulated
+   *  line would print a real ghost total beside a suppressed paper zero;
+   *  hidden rows need no total, so the line goes with them. */
+  showSim: boolean;
   /** The window's totals from the server, over every row in it under the same filters. */
   window: TradelogWindow;
   /** "over the last 24h" or "over everything recorded". */
@@ -517,20 +526,23 @@ function FilteredPnl({ open, window: w, windowLabel, edge, lifetime }: {
   edge: 'border-t' | 'border-b'; lifetime: FilterLifetime;
 }) {
   // Simulated rows (instance ghost mode, the GBoost and Anchor shadow
-  // lanes) stay out of the money figures, matching the lifetime cards
-  // above, which the server already scopes to real rows. A live
-  // operator must never read a simulated loss as money lost; a customer
-  // in ghost mode still gets their simulated running total on its own
-  // line, labeled as such. [E112] Realized, Ghost and Paper are the
-  // window's totals, computed on the server over every row in it, so they
-  // do not change as the pages are turned; only Unrealized is read from
-  // the rows in view, since the open book is never paged.
+  // lanes, script vipers' paper trades) stay out of the money figures,
+  // matching the lifetime cards above, which the server already scopes to
+  // real rows. A live operator must never read a simulated loss as money
+  // lost; a customer in ghost mode still gets their simulated running total
+  // on its own line, labeled as such. [E112] Realized and the simulated
+  // totals are the window's, computed on the server over every row in it,
+  // so they do not change as the pages are turned; only Unrealized is read
+  // from the rows in view, since the open book is never paged. [E115] Ghost
+  // and paper are one Simulated line: both are "not money", and the split
+  // by ledger is in its tooltip.
   const sum  = (xs: LogEntry[]) => xs.reduce((s, e) => s + (e.pnl ?? 0), 0);
   const realized   = w.real.realized;
   const unrealized = sum(open.filter(e => !e.ghost && !e.paper && e.pnl !== null));
   const net = realized + unrealized;
-  const simulated = w.ghost.realized;
-  const paperPnl = w.paper.realized;
+  const simulated = w.ghost.realized + w.paper.realized;
+  const simRows = w.ghost.count + w.paper.closed;
+  const signed = (x: number) => `${x >= 0 ? '+' : ''}$${x.toFixed(4)}`;
   return (
     <div className={`px-4 py-3 ${edge} border-[#1e1e32] flex flex-wrap gap-6 text-xs font-mono`}>
       <span className="text-gray-500" title={`Every real completed trade in the window ${windowLabel}, under the current filters: ${w.real.count} trades, ${w.real.wins}W/${w.real.losses}L, fees $${w.real.fees.toFixed(4)}. Not only the rows on this page.`}>
@@ -549,20 +561,15 @@ function FilteredPnl({ open, window: w, windowLabel, edge, lifetime }: {
           {net >= 0 ? '+' : ''}${net.toFixed(4)}
         </span>
       </span>
-      {w.ghost.count > 0 && (
-        <span className="text-gray-500" title="Ghost rows in the window: instance ghost mode and the GBoost / Anchor shadow lanes. Simulated fills, not money; kept out of Realized, Unrealized and Net.">
-          👻 Ghost: <span className="text-amber-400 opacity-80">
-            {simulated >= 0 ? '+' : ''}${simulated.toFixed(4)}
-          </span>
-          <span className="text-gray-600"> ({w.ghost.count} {w.ghost.count === 1 ? 'row' : 'rows'}, not money)</span>
-        </span>
-      )}
-      {w.paper.closed > 0 && (
-        <span className="text-gray-500" title="Script vipers' paper trades closed in the window: each script's own ledger; no order was sent. Not money; kept out of Realized, Unrealized and Net.">
-          📝 Paper: <span className="text-sky-300 opacity-80">
-            {paperPnl >= 0 ? '+' : ''}${paperPnl.toFixed(4)}
-          </span>
-          <span className="text-gray-600"> ({w.paper.closed} closed, {w.paper.wins}W/{w.paper.losses}L, not money)</span>
+      {showSim && simRows > 0 && (
+        <span
+          className="text-gray-500"
+          title={`Simulated rows closed in the window: no money moved; kept out of Realized, Unrealized and Net. `
+            + `Ghost rows (instance ghost mode, a shadow lane): ${w.ghost.count}, ${signed(w.ghost.realized)}. `
+            + `Script paper trades: ${w.paper.closed}, ${w.paper.wins}W/${w.paper.losses}L, ${signed(w.paper.realized)}.`}
+        >
+          Simulated: <span className="text-amber-400 opacity-80">{signed(simulated)}</span>
+          <span className="text-gray-600"> ({simRows} {simRows === 1 ? 'row' : 'rows'}, not money)</span>
         </span>
       )}
       {lifetime && (
@@ -597,10 +604,11 @@ export default function TradelogPage({ availableAssets }: Props) {
   const [statusFilter,   setStatusFilter]   = useState<string>('all');
   const [strategyFilter, setStrategyFilter] = useState<string>('all');
   const [sideFilter,     setSideFilter]     = useState<string>('all');
-  // Script paper trades: shown by default, so a viper's first trade appears
-  // where the operator looks for trades; hidden in one press when a busy paper
-  // viper crowds the real ones.
-  const [showPaper,      setShowPaper]      = useState<boolean>(true);
+  // [E115] Simulated rows (ghost rows and script paper trades) under one
+  // Show/Hide, remembered with the chart's markers: shown here by default,
+  // so a viper's first paper trade appears where the operator looks for
+  // trades; hidden in one press when a busy paper viper crowds the real ones.
+  const [showSim,        setShowSim]        = useShowSimulated(true);
   // [E112] The time window, shared with the Portfolio Overview chart through
   // the same remembered choice (a convenience only; the rows never come from
   // storage). Every window is offered here: a window the ledger cannot fill
@@ -647,13 +655,13 @@ export default function TradelogPage({ availableAssets }: Props) {
     if (fromFacets.length > 0) return fromFacets;
     return [strategyFilter.startsWith('Script:') ? strategyFilter : `${strategyFilter}Strategy`];
   }, [facets, strategyFilter]);
-  const filterKey = [range, assetFilter, filterStrategies.join(','), sideFilter, showPaper ? 'p' : '-'].join('|');
+  const filterKey = [range, assetFilter, filterStrategies.join(','), sideFilter, showSim ? 's' : '-'].join('|');
   const cursors = cursorState.key === filterKey ? cursorState.stack : [];
   const before = cursors.length > 0 ? cursors[cursors.length - 1] : null;
 
   const { data: pageData, isLoading: pageLoading, error: pageError } = useSWR(
     ['tradelog-page', filterKey, before ?? ''],
-    () => getTradelogPage({ hours: rangeHours, asset: assetParam, strategies: filterStrategies, side: sideParam, paper: showPaper, limit: PAGE_ROWS, before }),
+    () => getTradelogPage({ hours: rangeHours, asset: assetParam, strategies: filterStrategies, side: sideParam, paper: showSim, limit: PAGE_ROWS, before }),
     { refreshInterval: 15_000, keepPreviousData: true },
   );
   useEffect(() => { if (pageData) setFacets(pageData.strategies); }, [pageData]);
@@ -804,16 +812,20 @@ export default function TradelogPage({ availableAssets }: Props) {
       if (statusFilter   !== 'all' && e.status                       !== statusFilter)   return false;
       if (strategyFilter !== 'all' && shortStrategy(e.strategy)      !== strategyFilter) return false;
       if (sideFilter     !== 'all' && e.side.toUpperCase()           !== sideFilter)     return false;
-      if (!showPaper && e.paper) return false;
+      // Paper rows are left out server-side (`paper=false`); ghost rows come
+      // with the real ones and are dropped here, so a page may run a few
+      // rows short while hidden. Ghost rows are rare enough for that.
+      if (!showSim && (e.paper || e.ghost)) return false;
       return true;
     });
-  }, [allEntries, assetFilter, statusFilter, strategyFilter, sideFilter, showPaper]);
-  // Paper rows in the window (closed and open), from the server's totals, for
-  // the pill's count. The pill itself is offered whenever any script has a
-  // paper row in the window (the facets say so, whatever the other filters
-  // and whether paper is shown), so it never vanishes under a filter.
-  const paperCount = windowTotals ? windowTotals.paper.closed + windowTotals.paper.open : 0;
-  const paperKnown = facets.some(n => n.startsWith('Script:'));
+  }, [allEntries, assetFilter, statusFilter, strategyFilter, sideFilter, showSim]);
+  // Simulated rows in the window (ghost rows, and paper rows closed and open),
+  // from the server's totals, for the pill's count. The pill itself is
+  // offered whenever any script has a paper row in the window (the facets say
+  // so, whatever the other filters and whether paper is shown) or a ghost row
+  // is in it, so it never vanishes under a filter.
+  const simCount = windowTotals ? windowTotals.ghost.count + windowTotals.paper.closed + windowTotals.paper.open : 0;
+  const simKnown = facets.some(n => n.startsWith('Script:')) || (windowTotals?.ghost.count ?? 0) > 0;
   const openEntries = useMemo(() => filtered.filter(e => e.status !== 'completed'), [filtered]);
   const windowLabel = windowLabelOf(range);
   const windowRows = windowTotals
@@ -921,12 +933,16 @@ export default function TradelogPage({ availableAssets }: Props) {
             <FilterPill key={s} label={s === 'all' ? 'All' : s} active={sideFilter === s} onClick={() => setSideFilter(s)} />
           ))}
 
-          {/* Paper: only when there is any in the window */}
-          {paperKnown && (
+          {/* Simulated rows: only when there are any in the window. The same
+              choice hides their markers on the Portfolio Overview chart. */}
+          {simKnown && (
             <>
-              <span className="text-xs text-gray-500 font-mono ml-4 mr-1">Paper:</span>
-              <FilterPill label={paperCount > 0 ? `📝 Show (${paperCount})` : '📝 Show'} active={showPaper} onClick={() => setShowPaper(true)} />
-              <FilterPill label="Hide" active={!showPaper} onClick={() => setShowPaper(false)} />
+              <span className="text-xs text-gray-500 font-mono ml-4 mr-1"
+                    title="Ghost rows (instance ghost mode, or a viper's shadow lane) and script vipers' paper trades. Not money. One choice for this log and the chart's markers.">Simulated:</span>
+              {/* The count only while shown: hidden, the server's window total
+                  leaves paper out, so the number would be the ghost rows alone. */}
+              <FilterPill label={showSim && simCount > 0 ? `Show (${simCount})` : 'Show'} active={showSim} onClick={() => setShowSim(true)} />
+              <FilterPill label="Hide" active={!showSim} onClick={() => setShowSim(false)} />
             </>
           )}
         </div>
@@ -976,7 +992,7 @@ export default function TradelogPage({ availableAssets }: Props) {
         </div>
 
         {/* Filtered P&L header: the footer's summary, so it is visible without scrolling */}
-        {!isLoading && windowTotals && <FilteredPnl open={openEntries} window={windowTotals} windowLabel={windowLabel} edge="border-b" lifetime={filterLifetime} />}
+        {!isLoading && windowTotals && <FilteredPnl open={openEntries} window={windowTotals} windowLabel={windowLabel} edge="border-b" lifetime={filterLifetime} showSim={showSim} />}
 
         {isLoading ? (
           <div className="flex items-center justify-center h-40 text-gray-600 text-sm">
@@ -1186,19 +1202,21 @@ export default function TradelogPage({ availableAssets }: Props) {
 
                       {/* Reason / Mode */}
                       <td className="px-3 py-2 text-gray-500 max-w-[180px]">
-                        {e.paper && (
+                        {/* [E115] One badge for every simulated row; the ledger
+                            that recorded it is in the tooltip. */}
+                        {(e.paper || e.ghost) && (
                           <span
-                            className="block text-sky-300/80 text-[10px]"
-                            title="A script viper's paper trade: its own ledger, at the venue's touch and fee. No order was sent. Not money: kept out of every total."
+                            className="block text-amber-300/80 text-[10px]"
+                            title={e.paper
+                              ? "Simulated: a script viper's paper trade, in its own ledger at the venue's touch and fee. No order was sent. Not money: kept out of every total."
+                              : "Simulated: a ghost row, from instance ghost mode or a viper's shadow lane. No order was sent. Not money: kept out of every total."}
                           >
-                            📝 paper
+                            simulated
                           </span>
                         )}
                         {e.status === 'completed' && e.reason ? (
                           <TipCell full={e.reason} maxChars={28} />
-                        ) : e.paper ? null : e.ghost ? (
-                          <span className="text-amber-400 opacity-70">👻 ghost</span>
-                        ) : (
+                        ) : (e.paper || e.ghost) ? null : (
                           <span className="text-green-400 opacity-70">⚡ live</span>
                         )}
                         {/* The log says what executed; the intent says why it was
@@ -1256,7 +1274,7 @@ export default function TradelogPage({ availableAssets }: Props) {
         )}
 
         {/* Filtered P&L footer (the same summary sits above the table) */}
-        {!isLoading && windowTotals && <FilteredPnl open={openEntries} window={windowTotals} windowLabel={windowLabel} edge="border-t" lifetime={filterLifetime} />}
+        {!isLoading && windowTotals && <FilteredPnl open={openEntries} window={windowTotals} windowLabel={windowLabel} edge="border-t" lifetime={filterLifetime} showSim={showSim} />}
       </div>
 
       {/* RTB Modal */}
