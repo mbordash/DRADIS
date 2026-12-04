@@ -27,6 +27,7 @@ import {
   historyBeginsAfterWindow,
 } from '@/lib/pnlRange';
 import RangeControl from './RangeControl';
+import { useShowSimulated } from '@/lib/simulated';
 
 interface Props {
   data: PnlSnapshotRow[];
@@ -237,6 +238,14 @@ export default function PnlChart({
   // isTooltipActive survive), so the index is the only handle back to the row.
   // It is resolved against `chartDataWithMarkers` below.
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+  // [E115] Simulated markers (ghost closes and ghost entries: instance ghost
+  // mode, a viper's shadow lane) are hidden here by default on a live
+  // instance and shown on request; the choice is the Trade Log's Simulated
+  // pill, so one press decides for both. On a live instance the lines never
+  // carried their P&L. On an instance in ghost mode every fill is simulated
+  // and the line IS the simulated running total, so there the markers show
+  // by default: hiding them would empty the chart of events.
+  const [showSim, setShowSim] = useShowSimulated(ghostMode === true);
   // Custom marker tooltip — bypasses Recharts hit-area limitations.
   //
   // Carries the whole EVENT ARRAY for the hovered point plus the point's raw
@@ -328,15 +337,19 @@ export default function PnlChart({
     ? new Date(reversedData[reversedData.length - 1].ts).getTime()
     : Date.now();
 
-  const tradesInRange = (trades ?? []).filter(trade => {
+  const tradesInWindow = (trades ?? []).filter(trade => {
     const tradeTime = new Date(trade.ts).getTime();
     return tradeTime >= oldestSnapshotTime && tradeTime <= newestSnapshotTime;
   });
-
-  const positionsInRange = (openPositions ?? []).filter(position => {
+  const positionsInWindow = (openPositions ?? []).filter(position => {
     const positionTime = new Date(position.ts).getTime();
     return positionTime >= oldestSnapshotTime && positionTime <= newestSnapshotTime;
   });
+  // The simulated events in the window, whether or not they are drawn.
+  const simInWindow = tradesInWindow.filter(t => t.ghost === true).length
+    + positionsInWindow.filter(p => p.ghost_mode === true).length;
+  const tradesInRange = showSim ? tradesInWindow : tradesInWindow.filter(t => t.ghost !== true);
+  const positionsInRange = showSim ? positionsInWindow : positionsInWindow.filter(p => p.ghost_mode !== true);
 
   // Build marker lookup maps keyed by the chart point's RAW timestamp.
   //
@@ -507,6 +520,20 @@ export default function PnlChart({
               <div className="w-4 h-4 rounded-full bg-emerald-400 flex items-center justify-center text-white text-[8px] font-bold">S</div>
               <span className="text-gray-500">Exits ({tradeEvents.length})</span>
             </div>
+          )}
+          {simInWindow > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowSim(!showSim)}
+              className={`px-2 py-0.5 rounded border transition-colors ${showSim
+                ? 'border-amber-500/40 text-amber-300 hover:text-amber-200'
+                : 'border-[#1e1e32] text-gray-500 hover:text-gray-300'}`}
+              title={`${simInWindow} simulated ${simInWindow === 1 ? 'event' : 'events'} in this window. ${ghostMode
+                ? 'This instance is in ghost mode: every fill is simulated, and the lines are the simulated running total.'
+                : "Ghost rows from instance ghost mode or a viper's shadow lane: not money, and never in the lines."} ${showSim ? 'Shown as markers; press to hide.' : 'Hidden; press to show.'} The Trade Log's Simulated pill is the same choice.`}
+            >
+              {showSim ? `${simInWindow} simulated shown` : `${simInWindow} simulated hidden`}
+            </button>
           )}
         </div>
         </div>
@@ -699,9 +726,9 @@ export default function PnlChart({
                 <span className="inline-block w-4 h-4 rounded-full bg-emerald-400 text-white text-[8px] font-semibold leading-4 text-center align-middle">S</span> sell (profit) / <span className="inline-block w-4 h-4 rounded-full bg-red-400 text-white text-[8px] font-semibold leading-4 text-center align-middle">S</span> sell (loss)
               </span>
             )}
-            {(tradesInRange.length < (trades?.length ?? 0) || positionsInRange.length < (openPositions?.length ?? 0)) && (
+            {(tradesInWindow.length < (trades?.length ?? 0) || positionsInWindow.length < (openPositions?.length ?? 0)) && (
               <span className="text-gray-700">
-                {' '}(showing {positionsInRange.length + tradesInRange.length} of {(trades?.length ?? 0) + (openPositions?.length ?? 0)} events in range)
+                {' '}({positionsInWindow.length + tradesInWindow.length} of {(trades?.length ?? 0) + (openPositions?.length ?? 0)} events in range)
               </span>
             )}
           </>

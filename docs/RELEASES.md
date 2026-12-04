@@ -4,7 +4,12 @@ Customer-facing notes, one entry per Marketplace version, newest first. The
 short form at the top of each entry is what goes in the AWS Marketplace
 version's release notes field; the detail below it is the full account.
 
-## 1.9.7 (unreleased)
+## 1.9.8 (unreleased)
+
+- Trade Log: ghost rows (instance ghost mode, the GBoost and Anchor shadow lanes) and script vipers' paper trades are now one kind of row, badged "simulated" (the Trade Log's word for both; Setup and the header badge still say ghost for the instance setting), under one Show/Hide pill and one footer line with the split by ledger in its tooltip. While hidden, the line and the pill's count are withheld rather than printed from the ghost rows alone. Before, the pill hid paper rows only, so a shadow-lane settlement could not be hidden, and the footer carried two lines for the same "not money" idea.
+- Portfolio Overview: simulated markers (ghost closes and entries) are hidden by default on a live instance and shown with one press; on an instance in ghost mode, where every fill is simulated, they show by default. The choice is the Trade Log's Simulated pill, remembered in the browser. The lines do not change.
+
+## 1.9.7 (2026-12-03)
 
 - Build a Viper: the manifest's `max_sell_slippage` (how far under the bid a script's sale may be re-priced, 0.01 to 0.10) now has its own field beside the exposure cap, with the default shown and the range checked before save. It shipped in 1.9.6 reachable only through the API or the manifest file on the data volume.
 - Build a Viper also shows the manifest's script API level (`api_version`) under the description, so every manifest field is now visible on the page.
