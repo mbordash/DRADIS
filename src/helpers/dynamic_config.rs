@@ -395,6 +395,8 @@ fn default_maker_toxic_flow_exit_obi()      -> Decimal { config::MAKER_TOXIC_FLO
 fn default_maker_toxic_reentry_cooldown_secs() -> i64  { config::MAKER_TOXIC_REENTRY_COOLDOWN_SECS     }
 fn default_maker_toxic_min_hold_secs()      -> i64     { config::MAKER_TOXIC_MIN_HOLD_SECS            }
 fn default_maker_toxic_min_adverse_pct()    -> Decimal { config::MAKER_TOXIC_MIN_ADVERSE_PCT          }
+fn default_maker_min_bid_depth_mult()       -> Decimal { config::MAKER_MIN_BID_DEPTH_MULT             }
+fn default_maker_thin_book_stop_grace_secs() -> i64    { config::MAKER_THIN_BOOK_STOP_GRACE_SECS      }
 fn default_maker_toxic_obi_confirm_ticks()  -> u32     { config::MAKER_TOXIC_OBI_CONFIRM_TICKS        }
 fn default_maker_oracle_drift_pull_frac()   -> Decimal { config::MAKER_ORACLE_DRIFT_PULL_FRAC         }
 fn default_maker_oracle_drift_exit_frac()   -> Decimal { config::MAKER_ORACLE_DRIFT_EXIT_FRAC         }
@@ -1102,6 +1104,14 @@ pub struct DynamicConfig {
     /// Bid must be at least this fraction below avg entry for ToxicFill to fire.
     #[serde(default = "default_maker_toxic_min_adverse_pct")]
     pub maker_toxic_min_adverse_pct:   Decimal,
+    /// [E118] Resting depth required at a side's best bid before quoting it, as
+    /// a multiple of the contracts our quote would add. 0 = off.
+    #[serde(default = "default_maker_min_bid_depth_mult")]
+    pub maker_min_bid_depth_mult:      Decimal,
+    /// [B141] Seconds a stop is deferred while the best bid is thinner than the
+    /// position and the oracle shows no adverse move. 0 = off.
+    #[serde(default = "default_maker_thin_book_stop_grace_secs")]
+    pub maker_thin_book_stop_grace_secs: i64,
     /// Consecutive OBI breaches required before ToxicFill fires.
     #[serde(default = "default_maker_toxic_obi_confirm_ticks")]
     pub maker_toxic_obi_confirm_ticks: u32,
@@ -1928,6 +1938,8 @@ impl Default for DynamicConfig {
             maker_toxic_reentry_cooldown_secs: config::MAKER_TOXIC_REENTRY_COOLDOWN_SECS,
             maker_toxic_min_hold_secs:     config::MAKER_TOXIC_MIN_HOLD_SECS,
             maker_toxic_min_adverse_pct:   config::MAKER_TOXIC_MIN_ADVERSE_PCT,
+            maker_min_bid_depth_mult:      config::MAKER_MIN_BID_DEPTH_MULT,
+            maker_thin_book_stop_grace_secs: config::MAKER_THIN_BOOK_STOP_GRACE_SECS,
             maker_toxic_obi_confirm_ticks: config::MAKER_TOXIC_OBI_CONFIRM_TICKS,
             maker_oracle_drift_pull_frac:  config::MAKER_ORACLE_DRIFT_PULL_FRAC,
             maker_oracle_drift_exit_frac:  config::MAKER_ORACLE_DRIFT_EXIT_FRAC,

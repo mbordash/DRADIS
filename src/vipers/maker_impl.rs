@@ -70,9 +70,65 @@ struct DepthSample {
 /// numbers) used for log throttling; the second is a human-readable detail
 /// string with the live values.  Keeping the throttle key stable prevents the
 /// 50 ms tick loop from defeating the throttle via fluctuating price numbers.
+/// [E118] Whether a side's best bid is deep enough to quote above. `depth` is
+/// the contracts resting at the best bid, the quote would add `quote_usdc /
+/// bid_price` contracts, and `mult` is `maker_min_bid_depth_mult`. 0 or less
+/// is off. A bid price of zero cannot be quoted (the entry floor refuses it
+/// anyway), so it is not deep enough either.
+pub fn bid_depth_ok(depth: Decimal, mult: Decimal, quote_usdc: Decimal, bid_price: Decimal) -> bool {
+    if mult <= dec!(0) { return true; }
+    if bid_price <= dec!(0) { return false; }
+    depth >= mult * (quote_usdc / bid_price)
+}
+
+/// [B141] Whether a wanted stop is held back this tick: only with a grace
+/// configured, only while the best bid holds fewer contracts than the position
+/// (`thin`), only while the oracle has a reading and shows no adverse move
+/// (`oracle_flat`), and only until the grace has run (`deferred_for` is how long
+/// the stop has been wanted without a break; None means this is not a stop tick).
+pub fn stop_deferred(thin: bool, oracle_flat: bool, grace_secs: i64, deferred_for: Option<i64>) -> bool {
+    grace_secs > 0 && thin && oracle_flat && deferred_for.is_some_and(|s| s < grace_secs)
+}
+
+/// Process-global per-token streak of ticks on which a stop was wanted, so the
+/// [B141] grace is measured from the first such tick and resets when the stop
+/// condition clears. Global for the rotation-survival reason the other
+/// registries give.
+fn maker_stop_streaks() -> &'static std::sync::Mutex<HashMap<String, Instant>> {
+    static REG: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Instant>>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Drop the stop streak for a token that no longer has a position, so a later
+/// position on the same token does not inherit an old start instant.
+fn clear_maker_stop_streak(token_id: &str) {
+    let mut reg = match maker_stop_streaks().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    reg.remove(token_id);
+}
+
+/// Seconds the stop on `token_id` has been continuously wanted (0 on the first
+/// tick); None, and the streak cleared, on a tick where it is not.
+fn maker_stop_streak_secs(token_id: &str, wanted: bool) -> Option<i64> {
+    let mut reg = match maker_stop_streaks().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if !wanted {
+        reg.remove(token_id);
+        return None;
+    }
+    let started = reg.entry(token_id.to_string()).or_insert_with(Instant::now);
+    Some(started.elapsed().as_secs() as i64)
+}
+
 fn side_reject_reason(
     has_ask: bool,
     book_ok: bool,
+    thin_bid: Option<(Decimal, Decimal, Decimal)>,
     taker_block: bool,
     toxic_cooldown: bool,
     spread: Decimal,
@@ -92,6 +148,9 @@ fn side_reject_reason(
     }
     if !book_ok {
         return Some(("book_imbalance", "book_imbalance".to_string()));
+    }
+    if let Some((depth, needed, would_add)) = thin_bid {
+        return Some(("thin_bid", format!("thin_bid (best bid holds {:.0} contracts, needs {:.0}: Min Bid Depth x the {:.0} this quote would add)", depth, needed, would_add)));
     }
     if taker_block {
         return Some(("taker_flow_drain", "taker_flow_drain".to_string()));
@@ -280,26 +339,80 @@ fn maturation_wait(
     configured.min(scaled)
 }
 
-/// Process-global post-ToxicFill re-entry cooldown: token_id → the instant the
-/// last ToxicFill exit fired for that token.  Global (not a per-strategy field)
-/// for the same reason as `maker_market_first_seen`: patrol rebuilds the strategy
-/// objects on every market rotation (`create_all_strategies()`), which would wipe
-/// per-instance state and let the maker immediately re-quote into the very book it
-/// was just picked off in.  Keyed on the specific YES/NO token so only the toxic
-/// side is locked out; a genuinely new market gets a fresh token_id (no stale block).
-fn maker_toxic_cooldowns() -> &'static std::sync::Mutex<HashMap<String, Instant>> {
-    static REG: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Instant>>> =
+/// Process-global post-ToxicFill re-entry cooldown: token_id → (the instant the
+/// last pull or toxic exit fired for that token, strikes).  Global (not a
+/// per-strategy field) for the same reason as `maker_market_first_seen`: patrol
+/// rebuilds the strategy objects on every market rotation
+/// (`create_all_strategies()`), which would wipe per-instance state and let the
+/// maker immediately re-quote into the very book it was just picked off in.
+/// Keyed on the specific YES/NO token so only the toxic side is locked out; a
+/// genuinely new market gets a fresh token_id (no stale block).
+///
+/// [B143] `strikes` escalates the lockout. The entry gate
+/// (`maker_max_book_imbalance_ratio` 3.0 is OBI -0.50 exactly) and the pull
+/// (`maker_toxic_flow_exit_obi` -0.50) sit at the same level, so a book that
+/// hovers there is quoted, pulled, and re-quoted the moment a flat lockout
+/// lapses: 2026-12-05 01:03-01:14 ET, sol-open, four place/pull cycles in 11
+/// minutes (180 s lockout + 15 s dwell + placement) and the fifth quote filled
+/// in 42 s on the book that had just failed four times. Each pull inside twice
+/// the previous lockout doubles the next one (1x, 2x, 4x, 8x of
+/// `maker_toxic_reentry_cooldown_secs`, capped there: 24 min at the 180 s
+/// default); a quiet gap longer than twice the last lockout starts over at 1x.
+fn maker_toxic_cooldowns() -> &'static std::sync::Mutex<HashMap<String, (Instant, u32)>> {
+    static REG: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (Instant, u32)>>> =
         std::sync::OnceLock::new();
     REG.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-/// Record that a ToxicFill exit just fired for `token_id`, arming the re-entry cooldown.
-fn arm_maker_toxic_cooldown(token_id: &str) {
+/// The most strikes that still lengthen the lockout: 2^(4-1) = 8x the base.
+const MAKER_LOCKOUT_MAX_STRIKES: u32 = 4;
+
+/// [B143] The lockout a token serves at `strikes` strikes: `base` doubled per
+/// strike past the first, capped at 8x. A non-positive base is no lockout.
+pub fn escalated_lockout_secs(base_secs: i64, strikes: u32) -> i64 {
+    if base_secs <= 0 { return 0; }
+    let doublings = strikes.clamp(1, MAKER_LOCKOUT_MAX_STRIKES) - 1;
+    base_secs.saturating_mul(1i64 << doublings)
+}
+
+/// [B143] The strike count a new pull earns, given how long ago the previous one
+/// was armed and how many strikes it carried. Inside the previous lockout no
+/// re-quote was possible (the entry gate holds), so an arm there is the same
+/// pull or exit re-firing while its order is in flight (a FAK that did not fill
+/// re-signals every tick, a pull the venue has not confirmed is re-pulled): the
+/// count is kept. Between the lockout and twice its length the re-quote that
+/// followed it was pulled again: one more strike. Later than that: back to one.
+/// With no lockout configured there is no ladder.
+pub fn next_strikes(previous: Option<(i64, u32)>, base_secs: i64) -> u32 {
+    if base_secs <= 0 { return 1; }
+    match previous {
+        Some((elapsed_secs, strikes)) if elapsed_secs < escalated_lockout_secs(base_secs, strikes) => {
+            strikes.clamp(1, MAKER_LOCKOUT_MAX_STRIKES)
+        }
+        Some((elapsed_secs, strikes)) if elapsed_secs < escalated_lockout_secs(base_secs, strikes).saturating_mul(2) => {
+            strikes.saturating_add(1).min(MAKER_LOCKOUT_MAX_STRIKES)
+        }
+        _ => 1,
+    }
+}
+
+/// The multiplier a lockout at `strikes` strikes carries: 1, 2, 4 or 8.
+pub fn lockout_mult(strikes: u32) -> u32 {
+    1u32 << (strikes.clamp(1, MAKER_LOCKOUT_MAX_STRIKES) - 1)
+}
+
+/// Record that a quote pull, toxic exit or stop just fired for `token_id`,
+/// arming the re-entry lockout. Returns the strikes the token now carries (1 to
+/// 4), for the log line via `escalated_lockout_secs` and `lockout_mult`.
+fn arm_maker_toxic_cooldown(token_id: &str, base_secs: i64) -> u32 {
     let mut reg = match maker_toxic_cooldowns().lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
-    reg.insert(token_id.to_string(), Instant::now());
+    let previous = reg.get(token_id).map(|(t, n)| (t.elapsed().as_secs() as i64, *n));
+    let strikes = next_strikes(previous, base_secs);
+    reg.insert(token_id.to_string(), (Instant::now(), strikes));
+    strikes
 }
 
 /// Per-token throttle for the ToxicFill-exit log line. The exit signal legitimately
@@ -468,9 +581,12 @@ fn resting_exit_price(
     Some(price)
 }
 
-/// Returns true if `token_id` is still within its post-ToxicFill re-entry cooldown
-/// (i.e. fewer than `cooldown_secs` have elapsed since the last toxic exit).  A
-/// non-positive `cooldown_secs` disables the gate.  Expired entries are pruned on read.
+/// Returns true if `token_id` is still within its post-pull re-entry lockout:
+/// fewer than `cooldown_secs`, escalated by the token's strikes [B143], have
+/// elapsed since the last pull or toxic exit. A non-positive `cooldown_secs`
+/// disables the gate. An entry whose lockout has lapsed stays in the registry
+/// (not pruned) for twice its length, so a pull right after the re-quote still
+/// counts as the next strike; it is pruned once that window has passed too.
 fn maker_toxic_cooldown_active(token_id: &str, cooldown_secs: i64) -> bool {
     if cooldown_secs <= 0 {
         return false;
@@ -479,11 +595,15 @@ fn maker_toxic_cooldown_active(token_id: &str, cooldown_secs: i64) -> bool {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
-    if let Some(t) = reg.get(token_id) {
-        if (t.elapsed().as_secs() as i64) < cooldown_secs {
+    if let Some((t, strikes)) = reg.get(token_id) {
+        let elapsed = t.elapsed().as_secs() as i64;
+        let lockout = escalated_lockout_secs(cooldown_secs, *strikes);
+        if elapsed < lockout {
             return true;
         }
-        reg.remove(token_id);
+        if elapsed >= lockout.max(1).saturating_mul(2) {
+            reg.remove(token_id);
+        }
     }
     false
 }
@@ -1031,8 +1151,27 @@ impl Strategy for MakerStrategyImpl {
         let horizon_vetoes_yes = config::MAKER_HORIZON_GATE_ENFORCE && horizon_blocks_yes;
         let horizon_vetoes_no  = config::MAKER_HORIZON_GATE_ENFORCE && horizon_blocks_no;
 
+        // ── [E118] Resting depth at the best bid ─────────────────────────────
+        // The touch on purpose, whatever `obi_use_whole_book` says: the touch is
+        // what a stop sells into. Once our own quote rests it IS the touch and
+        // this reads our size, which cannot affect placement: the loops drop a
+        // re-emission while a guard holds, and a failing gate only yields
+        // NoSignal (the one cancel path is the exit side's MakerCancel).
+        let gate_quote_usdc = dc.maker_quote_size_usdc.min(dc.maker_max_exposure_usdc);
+        let yes_depth_ok = bid_depth_ok(snapshot.yes_bid_depth, dc.maker_min_bid_depth_mult, gate_quote_usdc, yes_bid_price);
+        let no_depth_ok  = bid_depth_ok(snapshot.no_bid_depth,  dc.maker_min_bid_depth_mult, gate_quote_usdc, no_bid_price);
+        let thin_detail = |ok: bool, depth: Decimal, price: Decimal| -> Option<(Decimal, Decimal, Decimal)> {
+            (!ok && price > dec!(0)).then(|| {
+                let would_add = gate_quote_usdc / price;
+                (depth, dc.maker_min_bid_depth_mult * would_add, would_add)
+            })
+        };
+        let yes_thin_bid = thin_detail(yes_depth_ok, snapshot.yes_bid_depth, yes_bid_price);
+        let no_thin_bid  = thin_detail(no_depth_ok,  snapshot.no_bid_depth,  no_bid_price);
+
         let yes_gates_pass = snapshot.yes_has_ask()
             && yes_book_ok
+            && yes_depth_ok
             && !taker_flow_blocks_yes
             && !yes_toxic_cooldown
             && !horizon_vetoes_yes
@@ -1045,6 +1184,7 @@ impl Strategy for MakerStrategyImpl {
 
         let no_gates_pass = snapshot.no_has_ask()
             && no_book_ok
+            && no_depth_ok
             && !taker_flow_blocks_no
             && !no_toxic_cooldown
             && !horizon_vetoes_no
@@ -1069,7 +1209,7 @@ impl Strategy for MakerStrategyImpl {
             let (yes_key, yes_detail) = match yes_streak {
                 Some(s) => ("gate_dwell", format!("gate_dwell {}s/{}s", s, config::MAKER_GATE_DWELL_SECS)),
                 None => side_reject_reason(
-                    snapshot.yes_has_ask(), yes_book_ok, taker_flow_blocks_yes, yes_toxic_cooldown,
+                    snapshot.yes_has_ask(), yes_book_ok, yes_thin_bid, taker_flow_blocks_yes, yes_toxic_cooldown,
                     yes_spread, yes_bid_price,
                     snapshot.yes_ask, no_bid, velocity_bias_strong_negative,
                     crate::venues::charged_fee_rate(market.yes_fee_bps), dc,
@@ -1078,7 +1218,7 @@ impl Strategy for MakerStrategyImpl {
             let (no_key, no_detail) = match no_streak {
                 Some(s) => ("gate_dwell", format!("gate_dwell {}s/{}s", s, config::MAKER_GATE_DWELL_SECS)),
                 None => side_reject_reason(
-                    snapshot.no_has_ask(), no_book_ok, taker_flow_blocks_no, no_toxic_cooldown,
+                    snapshot.no_has_ask(), no_book_ok, no_thin_bid, taker_flow_blocks_no, no_toxic_cooldown,
                     no_spread, no_bid_price,
                     snapshot.no_ask, yes_bid, velocity_bias_strong_positive,
                     crate::venues::charged_fee_rate(market.no_fee_bps), dc,
@@ -1272,6 +1412,8 @@ impl Strategy for MakerStrategyImpl {
         {
             let pos_map = ctx.positions.lock().await;
             let mut pull_tokens = Vec::new();
+            // [B143] The most strikes among this tick's pulls, for the log line.
+            let mut pull_strikes: u32 = 1;
             for token_id in [market.yes_token.clone(), market.no_token.clone()] {
                 let pos_key = PositionKey::new(&ctx.squadron_id, "MakerStrategy", token_id.clone());
                 let position = pos_map.get(&pos_key);
@@ -1297,6 +1439,7 @@ impl Strategy for MakerStrategyImpl {
                     clear_maker_quote_oracle_baseline(token_id.as_str());
                     clear_maker_toxic_obi_streak(token_id.as_str());
                     clear_maker_fill_adopted_under_pull(token_id.as_str());
+                    clear_maker_stop_streak(token_id.as_str());
                     continue;
                 }
 
@@ -1336,13 +1479,15 @@ impl Strategy for MakerStrategyImpl {
                             // YES bid: oracle falling is adverse. NO bid: oracle rising.
                             let adverse = maker_adverse_drift(drift, token_id == market.yes_token);
                             if adverse >= dc.maker_oracle_drift_pull_frac {
-                                arm_maker_toxic_cooldown(token_id.as_str());
+                                let strikes = arm_maker_toxic_cooldown(token_id.as_str(), dc.maker_toxic_reentry_cooldown_secs);
                                 clear_maker_quote_oracle_baseline(token_id.as_str());
                                 tracing::info!(
-                                    "⚡ Maker quote-pull (oracle drift): oracle moved {:.3}% adverse to resting {} quote (threshold {:.3}%) — cancelling before the book turns, re-entry locked {}s",
+                                    "⚡ Maker quote-pull (oracle drift): oracle moved {:.3}% adverse to resting {} quote (threshold {:.3}%) — canceling before the book turns, re-entry locked {}s ({}x)",
                                     adverse * dec!(100), if token_id == market.yes_token { "YES" } else { "NO" },
-                                    dc.maker_oracle_drift_pull_frac * dec!(100), dc.maker_toxic_reentry_cooldown_secs
+                                    dc.maker_oracle_drift_pull_frac * dec!(100),
+                                    escalated_lockout_secs(dc.maker_toxic_reentry_cooldown_secs, strikes), lockout_mult(strikes)
                                 );
+                                pull_strikes = pull_strikes.max(strikes);
                                 pull_tokens.push(token_id.clone());
                                 continue;
                             }
@@ -1358,10 +1503,16 @@ impl Strategy for MakerStrategyImpl {
                     // OBI — documented above as lagging by minutes — to save it.
                 }
 
+                // [B143] The same depth source as the entry gate: with
+                // `obi_use_whole_book` on, the touch alone (one resting order per
+                // side on Kalshi) used to decide the exit while the entry read the
+                // whole book, so the switch never reached this path.
                 let (bid_depth, ask_depth, bid) = if token_id == market.yes_token {
-                    (snapshot.yes_bid_depth, snapshot.yes_ask_depth, snapshot.yes_bid)
+                    let (b, a) = snapshot.yes_depths(dc.obi_use_whole_book);
+                    (b, a, snapshot.yes_bid)
                 } else {
-                    (snapshot.no_bid_depth, snapshot.no_ask_depth, snapshot.no_bid)
+                    let (b, a) = snapshot.no_depths(dc.obi_use_whole_book);
+                    (b, a, snapshot.no_bid)
                 };
 
                 let total_depth = bid_depth + ask_depth;
@@ -1377,7 +1528,7 @@ impl Strategy for MakerStrategyImpl {
                 // always been. Only the FILLED path below is gated.
                 if unfilled {
                     if breached {
-                        arm_maker_toxic_cooldown(token_id.as_str());
+                        pull_strikes = pull_strikes.max(arm_maker_toxic_cooldown(token_id.as_str(), dc.maker_toxic_reentry_cooldown_secs));
                         clear_maker_quote_oracle_baseline(token_id.as_str());
                         clear_maker_toxic_obi_streak(token_id.as_str());
                         pull_tokens.push(token_id.clone());
@@ -1454,16 +1605,17 @@ impl Strategy for MakerStrategyImpl {
                     continue;
                 }
 
-                arm_maker_toxic_cooldown(token_id.as_str());
+                let strikes = arm_maker_toxic_cooldown(token_id.as_str(), dc.maker_toxic_reentry_cooldown_secs);
                 clear_maker_quote_oracle_baseline(token_id.as_str());
                 clear_maker_toxic_obi_streak(token_id.as_str());
                 clear_maker_fill_adopted_under_pull(token_id.as_str());
                 if maker_toxic_log_permitted(token_id.as_str()) {
                     tracing::info!(
-                        "⚡ Maker ToxicFill exit triggered ({}): OBI={:.2} (threshold={:.2}, confirmed {} ticks) | drift={:.3}% | bid=${:.4} adverse={:.2}% held={}s | re-entry locked {}s",
+                        "⚡ Maker ToxicFill exit triggered ({}): OBI={:.2} (threshold={:.2}, confirmed {} ticks) | drift={:.3}% | bid=${:.4} adverse={:.2}% held={}s | re-entry locked {}s ({}x)",
                         if drift_breached { "oracle drift" } else { "OBI" },
                         obi, dc.maker_toxic_flow_exit_obi, obi_streak, drift_adverse * dec!(100), bid,
-                        adverse_pct * dec!(100), held_secs, dc.maker_toxic_reentry_cooldown_secs
+                        adverse_pct * dec!(100), held_secs,
+                        escalated_lockout_secs(dc.maker_toxic_reentry_cooldown_secs, strikes), lockout_mult(strikes)
                     );
                 }
                 return Ok(StrategySignal::Exit {
@@ -1488,8 +1640,9 @@ impl Strategy for MakerStrategyImpl {
             }
             if !pull_tokens.is_empty() {
                 tracing::info!(
-                    "⚡ Maker quote-pull: cancelling {} unfilled resting quote(s) — book turned toxic (OBI < {:.2}), re-entry locked {}s",
-                    pull_tokens.len(), dc.maker_toxic_flow_exit_obi, dc.maker_toxic_reentry_cooldown_secs
+                    "⚡ Maker quote-pull: canceling {} unfilled resting quote(s) — book turned toxic (OBI < {:.2}), re-entry locked {}s ({}x)",
+                    pull_tokens.len(), dc.maker_toxic_flow_exit_obi,
+                    escalated_lockout_secs(dc.maker_toxic_reentry_cooldown_secs, pull_strikes), lockout_mult(pull_strikes)
                 );
                 return Ok(StrategySignal::MakerCancel { tokens: pull_tokens });
             }
@@ -1526,12 +1679,56 @@ impl Strategy for MakerStrategyImpl {
             // so a fast adverse move during the stop's blind window (or on an adopted
             // position) is still cut. See MAKER_CATASTROPHIC_SL_MULT.
             let catastrophic_pct = effective_stop_pct * config::MAKER_CATASTROPHIC_SL_MULT;
-            if profit_pct <= -catastrophic_pct {
+
+            // ── [B141] Thin-book stop grace ──────────────────────────────────
+            // Both price stops read the bid alone. On a book whose best bid is
+            // one resting order, that bid leaving is a liquidity hole: the next
+            // level can be 14c lower with the oracle flat (2026-12-05 sol-open,
+            // -$2.62 sold into it). With a grace configured, a wanted stop waits
+            // while the touch holds fewer contracts than we would sell and the
+            // oracle, which has a baseline for this quote and a reading now,
+            // shows no adverse move. The moment it does, or when the grace has
+            // run, the stop fires as before. Not applied without an oracle
+            // (sports, politics, no price feed) and never to the near-expiry
+            // flatten above.
+            let is_yes = token_id == market.yes_token;
+            let stop_wanted = profit_pct <= -catastrophic_pct
+                || (fill_at.is_some()
+                    && secs_since_fill >= config::MAKER_MIN_HOLD_SECS_BEFORE_STOP
+                    && profit_pct <= -effective_stop_pct);
+            let deferred_for = maker_stop_streak_secs(token_id.as_str(), stop_wanted);
+            let touch_depth = if is_yes { snapshot.yes_bid_depth } else { snapshot.no_bid_depth };
+            let thin = touch_depth < position.shares;
+            let oracle_flat = ctx.has_price_feed
+                && ctx.market_class.as_deref() == Some("crypto")
+                && dc.maker_oracle_drift_exit_frac > dec!(0)
+                && maker_quote_oracle_drift(token_id.as_str(), snapshot.oracle_price)
+                    .map(|d| maker_adverse_drift(d, is_yes))
+                    .is_some_and(|adverse| !maker_drift_breached(adverse, dc.maker_oracle_drift_exit_frac));
+            let defer = stop_wanted && stop_deferred(thin, oracle_flat, dc.maker_thin_book_stop_grace_secs, deferred_for);
+            // The Trade Log shows when a stop was held first and fired at the end of the grace.
+            let grace_note = if dc.maker_thin_book_stop_grace_secs > 0
+                && deferred_for.is_some_and(|s| s >= dc.maker_thin_book_stop_grace_secs)
+            { " (thin-book grace run)" } else { "" };
+            if defer {
+                let waited = deferred_for.unwrap_or(0);
+                // Its own 5 s throttle key: the ToxicFill 'held' line runs earlier
+                // in the tick and would otherwise consume the window.
+                if maker_toxic_log_permitted(&format!("stop-grace:{}", token_id.as_str())) {
+                    tracing::info!(
+                        "⏸ Maker stop deferred ({}): bid ${:.4} is {:.0} deep for {:.0} sh, oracle flat — {}s/{}s of grace",
+                        if profit_pct <= -catastrophic_pct { "catastrophic" } else { "SL" },
+                        bid, touch_depth, position.shares, waited, dc.maker_thin_book_stop_grace_secs,
+                    );
+                }
+            }
+
+            if !defer && profit_pct <= -catastrophic_pct {
                 // Loss exits arm the same re-entry lockout as ToxicFill: without it the
                 // maker re-quotes the falling side within 1s of the stop (2026-08-02:
                 // 24-share NO re-quote placed 1s after a −15% SL, saved only by the
                 // oracle-drift pull 52s later).
-                arm_maker_toxic_cooldown(token_id.as_str());
+                arm_maker_toxic_cooldown(token_id.as_str(), dc.maker_toxic_reentry_cooldown_secs);
                 return Ok(StrategySignal::Exit {
                     params: OrderParams {
                         token_id: token_id.clone(),
@@ -1545,7 +1742,7 @@ impl Strategy for MakerStrategyImpl {
                         post_only: false,
                         ghost_mode: dc.ghost_mode,
                     },
-                    reason: format!("Maker Catastrophic: loss={:.2}% ({held_label} held)", profit_pct * dec!(100)),
+                    reason: format!("Maker Catastrophic: loss={:.2}% ({held_label} held){}", profit_pct * dec!(100), grace_note),
                     exit_pair: false,
                 });
             }
@@ -1608,12 +1805,13 @@ impl Strategy for MakerStrategyImpl {
                 });
             }
 
-            if fill_at.is_some()
+            if !defer
+                && fill_at.is_some()
                 && secs_since_fill >= config::MAKER_MIN_HOLD_SECS_BEFORE_STOP
                 && profit_pct <= -effective_stop_pct
             {
                 // Same re-entry lockout as the catastrophic stop above.
-                arm_maker_toxic_cooldown(token_id.as_str());
+                arm_maker_toxic_cooldown(token_id.as_str(), dc.maker_toxic_reentry_cooldown_secs);
                 return Ok(StrategySignal::Exit {
                     params: OrderParams {
                         token_id: token_id.clone(),                        price: bid,
@@ -1626,7 +1824,7 @@ impl Strategy for MakerStrategyImpl {
                         post_only: false,
                         ghost_mode: dc.ghost_mode,
                     },
-                    reason: format!("Maker SL: loss={:.2}% ({}s held)", profit_pct * dec!(100), secs_since_fill),
+                    reason: format!("Maker SL: loss={:.2}% ({}s held){}", profit_pct * dec!(100), secs_since_fill, grace_note),
                     exit_pair: false,
                 });
             }
@@ -1659,15 +1857,119 @@ impl Strategy for MakerStrategyImpl {
 }
 
 #[cfg(test)]
+mod bid_depth_gate_tests {
+    use super::bid_depth_ok;
+    use rust_decimal_macros::dec;
+
+    /// Production 2026-12-05 01:14 ET, sol-open: an $8 quote at 0.47 is 17.02
+    /// contracts, placed a tick above a bid holding about one. At 1.0 the side
+    /// does not qualify; it would with 17.02 resting, or with the gate off.
+    #[test]
+    fn the_sol_daily_quote_is_refused_above_a_one_contract_bid() {
+        assert!(!bid_depth_ok(dec!(1), dec!(1.0), dec!(8), dec!(0.47)));
+        assert!(bid_depth_ok(dec!(17.03), dec!(1.0), dec!(8), dec!(0.47)), "8 / 0.47 = 17.021 contracts");
+        assert!(!bid_depth_ok(dec!(17), dec!(1.0), dec!(8), dec!(0.47)), "17 is a hair short");
+        assert!(bid_depth_ok(dec!(1), dec!(0), dec!(8), dec!(0.47)), "0 is off");
+        assert!(bid_depth_ok(dec!(1), dec!(-1), dec!(8), dec!(0.47)), "negative is off too");
+    }
+
+    /// The multiplier scales the requirement; a half means half our size, two
+    /// means twice. A zero bid price can never be quoted, so it never passes.
+    #[test]
+    fn the_multiplier_scales_the_requirement() {
+        assert!(bid_depth_ok(dec!(9), dec!(0.5), dec!(8), dec!(0.47)));
+        assert!(!bid_depth_ok(dec!(8), dec!(0.5), dec!(8), dec!(0.47)));
+        assert!(!bid_depth_ok(dec!(30), dec!(2.0), dec!(8), dec!(0.47)));
+        assert!(bid_depth_ok(dec!(35), dec!(2.0), dec!(8), dec!(0.47)));
+        assert!(!bid_depth_ok(dec!(1000), dec!(1.0), dec!(8), dec!(0)));
+    }
+}
+
+#[cfg(test)]
+mod stop_grace_tests {
+    use super::stop_deferred;
+
+    /// Production 2026-12-05 01:43 ET: a stop wanted on a one-contract bid with
+    /// SOL unmoved. With a 120 s grace it waits from the first tick to the last
+    /// second of the grace, then fires; it never waits with the grace off, on a
+    /// deep bid, or once the oracle confirms the move.
+    #[test]
+    fn a_thin_bid_with_a_flat_oracle_waits_for_the_grace_and_no_longer() {
+        assert!(stop_deferred(true, true, 120, Some(0)));
+        assert!(stop_deferred(true, true, 120, Some(119)));
+        assert!(!stop_deferred(true, true, 120, Some(120)), "grace run: fire");
+        assert!(!stop_deferred(true, true, 0, Some(0)), "off");
+        assert!(!stop_deferred(true, true, -1, Some(0)));
+        assert!(!stop_deferred(false, true, 120, Some(0)), "deep bid: the stop is a price, fire");
+        assert!(!stop_deferred(true, false, 120, Some(0)), "oracle moved: information, fire");
+        assert!(!stop_deferred(true, true, 120, None), "not a stop tick");
+    }
+}
+
+#[cfg(test)]
 mod toxic_cooldown_tests {
-    use super::{arm_maker_toxic_cooldown, maker_toxic_cooldown_active};
+    use super::{arm_maker_toxic_cooldown, maker_toxic_cooldown_active, escalated_lockout_secs, lockout_mult, next_strikes};
 
     #[test]
     fn armed_token_is_locked_out() {
         let tok = "test_tok_armed_lockout";
         assert!(!maker_toxic_cooldown_active(tok, 180));
-        arm_maker_toxic_cooldown(tok);
+        assert_eq!(arm_maker_toxic_cooldown(tok, 180), 1);
         assert!(maker_toxic_cooldown_active(tok, 180));
+    }
+
+    /// [B143] The ladder: 1x, 2x, 4x, 8x of the base and no further; a
+    /// non-positive base is never a lockout.
+    #[test]
+    fn the_lockout_doubles_per_strike_and_caps_at_eight_times() {
+        assert_eq!(escalated_lockout_secs(180, 1), 180);
+        assert_eq!(escalated_lockout_secs(180, 2), 360);
+        assert_eq!(escalated_lockout_secs(180, 3), 720);
+        assert_eq!(escalated_lockout_secs(180, 4), 1440);
+        assert_eq!(escalated_lockout_secs(180, 9), 1440, "capped");
+        assert_eq!(escalated_lockout_secs(180, 0), 180, "zero strikes reads as one");
+        assert_eq!(escalated_lockout_secs(0, 3), 0);
+        assert_eq!(escalated_lockout_secs(-5, 3), 0);
+        assert_eq!((lockout_mult(1), lockout_mult(2), lockout_mult(3), lockout_mult(4), lockout_mult(7)), (1, 2, 4, 8, 8));
+    }
+
+    /// Production 2026-12-05 01:03-01:14 ET replayed on a 180 s base: the first
+    /// pull 3.5 min after the arm, later pulls 30 s after each longer lockout
+    /// lapsed. Each lands inside twice the previous lockout, so the strikes climb
+    /// 1, 2, 3, 4 and the fifth quote (which filled at 01:14 for a $2.62 loss)
+    /// would have waited behind a 24 min lockout. A re-fire inside the lockout
+    /// (an exit retrying its FAK) is the same event and keeps the count; a pull
+    /// after a quiet gap longer than twice the last lockout starts over.
+    #[test]
+    fn repeated_pulls_escalate_and_a_quiet_gap_resets() {
+        assert_eq!(next_strikes(None, 180), 1);
+        assert_eq!(next_strikes(Some((0, 2)), 180), 2, "re-fire during the lockout is the same event");
+        assert_eq!(next_strikes(Some((100, 1)), 180), 1, "still inside the first lockout: no strike");
+        assert_eq!(next_strikes(Some((0, 1)), 0), 1, "no lockout configured, no ladder");
+        assert_eq!(next_strikes(Some((210, 1)), 180), 2, "pulled 30 s after a 180 s lockout lapsed");
+        assert_eq!(next_strikes(Some((390, 2)), 180), 3, "pulled 30 s after a 360 s lockout");
+        assert_eq!(next_strikes(Some((750, 3)), 180), 4);
+        assert_eq!(next_strikes(Some((1470, 4)), 180), 4, "stays at the cap");
+        assert_eq!(next_strikes(Some((360, 1)), 180), 1, "quiet for twice the lockout: reset");
+        assert_eq!(next_strikes(Some((2900, 4)), 180), 1);
+        assert_eq!(next_strikes(Some((5, 1)), 0), 1, "no base, no ladder");
+    }
+
+    /// Arms that each come after the lockout lapsed but inside twice its length
+    /// climb the ladder through the live registry: with a 1 s base the third
+    /// arm carries a 4 s lockout, which still holds 1.1 s later where a single
+    /// arm's would have lapsed. Arms inside the same second are one event.
+    #[test]
+    fn a_third_strike_outlasts_a_single_lockout() {
+        let tok = "test_tok_three_strikes";
+        assert_eq!(arm_maker_toxic_cooldown(tok, 1), 1);
+        assert_eq!(arm_maker_toxic_cooldown(tok, 1), 1, "a re-fire inside the lockout does not count");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(arm_maker_toxic_cooldown(tok, 1), 2, "pulled again after the 1 s lockout: strike 2, 2 s");
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        assert_eq!(arm_maker_toxic_cooldown(tok, 1), 3, "and again after the 2 s lockout: strike 3, 4 s");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert!(maker_toxic_cooldown_active(tok, 1), "4 s lockout still holds after 1.1 s");
     }
 
     #[test]
@@ -1678,7 +1980,7 @@ mod toxic_cooldown_tests {
     #[test]
     fn zero_or_negative_cooldown_disables_gate() {
         let tok = "test_tok_disabled_gate";
-        arm_maker_toxic_cooldown(tok);
+        arm_maker_toxic_cooldown(tok, 180);
         assert!(!maker_toxic_cooldown_active(tok, 0));
         assert!(!maker_toxic_cooldown_active(tok, -5));
     }
@@ -1686,10 +1988,10 @@ mod toxic_cooldown_tests {
     #[test]
     fn expired_cooldown_allows_reentry() {
         let tok = "test_tok_expired";
-        arm_maker_toxic_cooldown(tok);
-        // Immediately after arming, a sub-second window has already elapsed
-        // (elapsed secs = 0 is NOT < 0), so the token reads as no-longer-locked
-        // and is pruned on read. Use cooldown_secs so small it is already expired.
+        arm_maker_toxic_cooldown(tok, 180);
+        // After 1.1 s a 1 s lockout has lapsed, so the token reads as
+        // no-longer-locked (it is pruned only after twice the lockout, so a pull
+        // right after the re-quote still counts as a strike).
         std::thread::sleep(std::time::Duration::from_millis(1100));
         assert!(!maker_toxic_cooldown_active(tok, 1));
     }
