@@ -934,6 +934,9 @@ pub fn classify_refusal(strategy: &str, normalized: &str) -> RefusalClass {
     if has(&["net_exposure", "exposure cap"]) {
         return RefusalClass::Guard(Some(key("max_exposure_usdc")));
     }
+    if has(&["thin_bid"]) {
+        return RefusalClass::Guard(Some("maker_min_bid_depth_mult".into()));
+    }
     if has(&["adverse obi", "obi adverse", "book_imbalance", "book stacked", "obi exhaust", "adverse book imbalance"]) {
         return RefusalClass::Guard(Some(match p {
             "maker" => "maker_max_book_imbalance_ratio".into(),
@@ -2891,6 +2894,10 @@ mod refusal_ledger_tests {
         assert_eq!(
             classify_refusal("MakerStrategy", "book_imbalance"),
             RefusalClass::Guard(Some("maker_max_book_imbalance_ratio".into())),
+        );
+        assert_eq!(
+            classify_refusal("MakerStrategy", "thin_bid (best bid holds # contracts, needs #: Min Bid Depth x the # this quote would add)"),
+            RefusalClass::Guard(Some("maker_min_bid_depth_mult".into())),
         );
         assert_eq!(
             classify_refusal("FairValueStrategy", "edge below required"),

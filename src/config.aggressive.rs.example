@@ -582,6 +582,22 @@ pub const MAKER_TOXIC_MIN_HOLD_SECS: i64 = 45;
 /// Aggressive: 3% — only a clearly adverse move justifies paying the spread.
 pub const MAKER_TOXIC_MIN_ADVERSE_PCT: Decimal = dec!(0.03);
 
+/// [E118] Minimum resting depth at the best bid of a side before the Maker
+/// quotes it, as a multiple of the contracts its own quote would add
+/// (quote size / bid price). 0 = off. On Kalshi the best price is often one
+/// resting order: 2026-12-05 sol-open quoted 17 contracts a tick above a
+/// one-contract bid, and when that order left the next bid was 14c lower.
+/// 1.0 = at least as many contracts as we would quote must already rest there.
+pub const MAKER_MIN_BID_DEPTH_MULT: Decimal = dec!(0.0);
+
+/// [B141] Seconds a Maker stop (SL or catastrophic) is deferred while the best
+/// bid holds fewer contracts than the position and the oracle shows no adverse
+/// move: a bid that vanished is a liquidity hole, not information, and a
+/// market sale into it pays the whole gap. 0 = off (stops fire on the bid as
+/// before). After the grace, or the moment the oracle confirms the move, the
+/// stop fires as today. Crypto with a price feed only.
+pub const MAKER_THIN_BOOK_STOP_GRACE_SECS: i64 = 0;
+
 /// Consecutive OBI breaches required before ToxicFill fires.
 /// Aggressive: 4 ticks — strongest flicker filtering, slowest to abandon a quote.
 pub const MAKER_TOXIC_OBI_CONFIRM_TICKS: u32 = 4;

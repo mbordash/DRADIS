@@ -522,6 +522,8 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
             "Highest price a resting bid will sit at.").range(0.0, 1.0).step(0.01));
         v.push(F::new(g, e, "maker_stop_loss_pct", "Stop Loss", "pct", false,
             "Entry-relative stop loss (0.05 = 5%).").range(0.0, 1.0).step(0.01));
+        v.push(F::new(g, e, "maker_thin_book_stop_grace_secs", "Thin-Book Stop Grace", "secs", true,
+            "Hold a stop (Stop Loss or the catastrophic floor) for up to this long while the best bid holds fewer contracts than the position AND the oracle shows no adverse move. A bid that vanished with the oracle flat is a liquidity hole, not information, and a market sale into it pays the whole gap (2026-12-05: a one-contract bid left, the next was 14c lower, SOL had not moved). The stop fires the moment the oracle confirms the move, or when the grace runs out. 0 = off. Crypto markets with a price feed only, and it needs Oracle Drift Exit above 0; a position adopted from the venue, or held across an engine restart, has no oracle baseline and is never held. The near-expiry flatten is never held.").min(0.0).step(10.0).unit("s"));
         v.push(F::new(g, e, "maker_target_profit_pct", "Take Profit", "pct", false,
             "Entry-relative take profit.").range(0.0, 1.0).step(0.01));
         v.push(F::new(g, e, "maker_tp_fee_margin_mult", "TP Fee Margin", "decimal", true,
@@ -561,6 +563,8 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
             "Max allowed price on the complementary leg before skipping.").range(0.0, 1.0).step(0.01));
         v.push(F::new(g, e, "maker_max_book_imbalance_ratio", "Max Book Imbalance", "decimal", true,
             "Skip when bid/ask depth ratio exceeds this (toxic imbalance).").range(1.0, 10.0).step(0.5));
+        v.push(F::new(g, e, "maker_min_bid_depth_mult", "Min Bid Depth (x our size)", "decimal", true,
+            "Quote a side only when at least this many times the contracts our own quote would add already rest at its best bid (0 = off; 1.0 = our size or more). The best price is often a single resting order; a stop sells into that depth, so when it leaves the next bid can be far lower. On 2026-12-05 the Maker quoted 17 contracts above a one-contract bid and lost $2.62 when it left.").range(0.0, 5.0).step(0.25));
         v.push(F::new(g, e, "maker_min_secs_to_expiry", "Min Secs to Expiry", "secs", true,
             "Don't quote with fewer than this many seconds left.").min(0.0).step(1.0).unit("s"));
         v.push(F::new(g, e, "maker_min_market_age_secs", "Market Maturation", "secs", true,
@@ -576,7 +580,7 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
         v.push(F::new(g, e, "maker_toxic_flow_exit_obi", "Toxic Flow Exit OBI", "decimal", true,
             "Exit a resting position when OBI turns adverse beyond this (negative).").range(-1.0, 0.0).step(0.05));
         v.push(F::new(g, e, "maker_toxic_reentry_cooldown_secs", "Toxic Re-entry Lockout", "secs", true,
-            "After a ToxicFill exit, block re-quoting that same token for this long.").min(0.0).step(30.0).unit("s"));
+            "After a quote pull, a ToxicFill exit or a stop, block re-quoting that same token for this long. Pulls that keep coming double it each time (2x, 4x, 8x, then capped), so a book that hovers at the toxic line is not re-quoted every three minutes; a quiet spell twice the last lockout long starts over at 1x.").min(0.0).step(30.0).unit("s"));
         // ToxicFill confirmation gates. These apply only once a quote has FILLED —
         // an unfilled quote is still pulled the instant OBI breaches. Raising them
         // makes the maker sit through more book noise to let the spread convert;
@@ -597,13 +601,13 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
             "Exit a FILLED position once the oracle moves this far against it since the quote was placed (0.0015 = 0.15%). Fires ahead of the OBI path, which lags by minutes. Set 0 to disable and rely on OBI alone.").range(0.0, 0.05).step(0.0005));
         // Resting maker exit — the spread-capture exit path.
         v.push(F::new(g, e, "maker_resting_exit_enabled", "Resting Exit", "bool", true,
-            "Exit filled positions with a resting post-only ask (captures the spread) instead of only crossing back to the bid. Stops and the near-expiry flatten still cross."));
+            "Exit filled positions with a resting post-only ask (captures the spread) instead of only crossing back to the bid. Stops and the near-expiry flatten still cross. Polymarket International only: on Kalshi and Polymarket US the take-profit sells at the bid once it reaches the target.").venues(VENUE_INTL));
         v.push(F::new(g, e, "maker_resting_exit_min_edge_pct", "Resting Exit Min Edge", "pct", true,
-            "Price floor for the resting ask, over avg entry (0.04 = 4%). Stops a collapsing spread from dragging the exit down to a scratch.").range(0.0, 0.5).step(0.005));
+            "Price floor for the resting ask, over avg entry (0.04 = 4%). Stops a collapsing spread from dragging the exit down to a scratch.").range(0.0, 0.5).step(0.005).venues(VENUE_INTL));
         v.push(F::new(g, e, "maker_resting_exit_ask_improvement_ticks", "Resting Exit Ask Improvement", "decimal", true,
-            "Ticks to undercut the best ask by. 1 = take queue priority; 0 = join the ask and earn the extra tick.").range(0.0, 5.0).step(1.0));
+            "Ticks to undercut the best ask by. 1 = take queue priority; 0 = join the ask and earn the extra tick.").range(0.0, 5.0).step(1.0).venues(VENUE_INTL));
         v.push(F::new(g, e, "maker_resting_exit_reprice_threshold", "Resting Exit Reprice Deadband", "price", true,
-            "Minimum price move before the resting ask is canceled and re-posted. Repricing surrenders queue priority, so keep this wider than normal book flicker.").range(0.0, 0.2).step(0.005));
+            "Minimum price move before the resting ask is canceled and re-posted. Repricing surrenders queue priority, so keep this wider than normal book flicker.").range(0.0, 0.2).step(0.005).venues(VENUE_INTL));
     }
 
     // ── Basis ─────────────────────────────────────────────────────────────────
@@ -1109,7 +1113,7 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
     {
         let g = "Order Book"; let e: Option<&'static str> = None;
         v.push(F::new(g, e, "obi_use_whole_book", "Use Whole-Book Depth", "bool", false,
-            "Measure order-book imbalance across every price level instead of only the best bid and ask. The best price alone is often one or two contracts, so a ratio built from it swings wildly on trades that move nothing real: measured on Kalshi, the two readings disagreed about which way the book leaned 41% of the time, and roughly three in four crypto entry vetoes fired on a top-of-book reading the rest of the book contradicted. Turning this on makes the gates steadier but noticeably less likely to veto, so treat it as loosening a safety check — try it on one squadron and compare before applying it everywhere. The GBoost model is not affected; it keeps using best-price depth, which is what it was trained on.")
+            "Measure order-book imbalance across every price level instead of only the best bid and ask, in the entry gates and in the Maker's filled-position toxic check alike. The best price alone is often one or two contracts, so a ratio built from it swings wildly on trades that move nothing real: measured on Kalshi, the two readings disagreed about which way the book leaned 41% of the time, and roughly three in four crypto entry vetoes fired on a top-of-book reading the rest of the book contradicted. Turning this on makes the gates steadier but noticeably less likely to veto, so treat it as loosening a safety check — try it on one squadron and compare before applying it everywhere. The GBoost model is not affected; it keeps using best-price depth, which is what it was trained on.")
             );
     }
 

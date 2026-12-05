@@ -162,6 +162,8 @@ export interface DynamicConfig {
   maker_toxic_reentry_cooldown_secs: number;
   maker_toxic_min_hold_secs:     number;
   maker_toxic_min_adverse_pct:   string;
+  maker_min_bid_depth_mult:      string;
+  maker_thin_book_stop_grace_secs: number;
   maker_toxic_obi_confirm_ticks: number;
   maker_oracle_drift_pull_frac:  string;
   maker_oracle_drift_exit_frac:  string;
