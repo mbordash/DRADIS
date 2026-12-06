@@ -1641,8 +1641,9 @@ pub struct ShadowTrade {
     pub entry_fee: f64,
 }
 
-/// One closed shadow row for the record: `(window_start, ret, entry_price, p, mid)`.
-pub type ShadowReturnRow = (i64, f64, f64, f64, Option<f64>);
+/// One closed shadow row for the record: `(window_start, ret, entry_price, p, mid, side)`;
+/// `side` is the stored label ("YES" or "NO" on every venue) the side entry margin reads ([E120]).
+pub type ShadowReturnRow = (i64, f64, f64, f64, Option<f64>, String);
 
 /// Open a simulated position. Returns false if the write failed, in which case
 /// the caller must not treat the entry as taken.
@@ -1747,13 +1748,13 @@ pub async fn gboost_shadow_close(pool: &SqlitePool, id: i64, exit_price: f64, re
 /// worth of evidence, not two, and resampling rows instead of markets would
 /// understate the interval exactly where the record is thinnest.
 ///
-/// Each row is `(window_start, ret, entry_price, p, mid)`. The ask, the calibrated
-/// probability and the scored mid ride along so the viper can re-score the row
+/// Each row is `(window_start, ret, entry_price, p, mid, side)`. The ask, the calibrated
+/// probability, the scored mid and the side ride along so the viper can re-score the row
 /// against the entry rule in force when it reads the record (`rows_under_rule`);
 /// `mid` is `None` on rows written before [B108].
 pub async fn gboost_shadow_returns(pool: &SqlitePool, asset: &str, model_version: &str) -> Vec<ShadowReturnRow> {
     sqlx::query_as(
-        "SELECT window_start, ret, entry_price, p, mid FROM gboost_shadow_trades
+        "SELECT window_start, ret, entry_price, p, mid, side FROM gboost_shadow_trades
           WHERE asset = ? AND model_version = ? AND closed_at IS NOT NULL AND ret IS NOT NULL
           ORDER BY id")
         .bind(asset).bind(model_version)

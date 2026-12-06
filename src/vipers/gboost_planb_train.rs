@@ -626,6 +626,17 @@ pub struct Plan {
     /// retrains ([B46], second half).
     #[serde(default)]
     pub hold: bool,
+    /// [E120] The side entry margin (`gboost_planb_side_margin`): positive, YES
+    /// must clear break-even plus the margin plus this; negative, NO must clear
+    /// |value| more. Part of the plan because the holdout gate measures the
+    /// rule mask under it, as it does under the margin: moving it retrains at
+    /// once, and an adopted candidate starts a fresh shadow record. Not in the
+    /// stamp, like the margin: it changes which rows the rule takes, not what
+    /// the labels mean. Absent on a report written before it existed, which
+    /// reads as 0 and matches a fresh instance's default, so no retrain fires on
+    /// the upgrade.
+    #[serde(default)]
+    pub side_margin: f64,
 }
 
 fn entry_rule_before_b47() -> EntryRule { EntryRule::LastBefore }
@@ -642,6 +653,7 @@ impl Plan {
             hi: f(dc.gboost_planb_max_ask),
             fee,
             margin: f(dc.gboost_planb_margin),
+            side_margin: f(dc.gboost_planb_side_margin),
             first_minute: dc.gboost_planb_first_minute,
             last_minute: dc.gboost_planb_last_minute,
             hold: crate::vipers::gboost_planb::ExitPosture::from_i64(dc.gboost_planb_exit_posture)
@@ -1156,7 +1168,7 @@ pub fn rule_stats(rows: &[&TrainingRow], p: &[f64], plan: &Plan) -> RuleStats {
         // own ask (venue history, or a recorder that keeps asks) trips exactly
         // where live does; an older recorded row's ask is the next sample plus
         // half a cent, which trips on a drop over half a cent, the conservative side.
-        p[i] >= plan.break_even(r.ask) + plan.margin
+        p[i] >= plan.break_even(r.ask) + plan.margin + crate::vipers::gboost_planb::side_margin(Some(r.side), plan.side_margin)
             && !crate::vipers::gboost_planb::ask_below_scored_mid(r.ask, r.features[MID_COLUMN])
     }).collect();
     order.sort_by_key(|&i| (rows[i].w + 60 * rows[i].k, rows[i].w, rows[i].side));
@@ -1985,6 +1997,7 @@ pub fn run_cycle_blocking(inputs: &CycleInputs) -> CycleReport {
         ("plan_max_ask", format!("{:?}", inputs.plan.hi)),
         ("plan_tp_ceiling", format!("{:?}", inputs.plan.tp_ceiling)),
         ("plan_margin", format!("{:?}", inputs.plan.margin)),
+        ("plan_side_margin", format!("{:?}", inputs.plan.side_margin)),
         ("fee_rate", format!("{:?}", inputs.plan.fee)),
         ("budget", format!("{:?}", inputs.budget)),
         ("iteration_limit", ITERATION_LIMIT.to_string()),
@@ -3430,6 +3443,7 @@ mod tests {
             // price before the minute; production trains on `FirstAfter` ([B47]).
             entry: EntryRule::LastBefore,
             hold: false,
+            side_margin: 0.0,
         }
     }
 
@@ -3563,7 +3577,7 @@ mod tests {
         let dir = DataDir { root: tmp.join("pipeline") };
         let serving = tmp.join("btc-gboost_planb_v1.json");
         let rows = synthetic_rows(60, 7);
-        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.43, hi: 0.75, fee: 0.07, margin: 0.10, first_minute: 5, last_minute: 45, hold: false };
+        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.43, hi: 0.75, fee: 0.07, margin: 0.10, first_minute: 5, last_minute: 45, hold: false, side_margin: 0.0 };
         let now = rows.last().unwrap().w + 3600 + 60;
         // Write the rows as a fake market store would not exercise the fetchers; call
         // the cycle on already-built rows through the same fit/stamp/write path.
@@ -3763,7 +3777,7 @@ mod tests {
             rows.push(TrainingRow { w: 1_780_000_000 + m * 3600, k: 5, side: 0, ask: f[2], features: f, y, ret: if y { 1.0 } else { -1.0 }, exit: ExitKind::Settle, exit_t: 0, elig: true });
         }
         let refs: Vec<&TrainingRow> = rows.iter().collect();
-        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.25, hi: 0.90, fee: 0.07, margin: 0.05, first_minute: 5, last_minute: 45, hold: true };
+        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.25, hi: 0.90, fee: 0.07, margin: 0.05, first_minute: 5, last_minute: 45, hold: true, side_margin: 0.0 };
         let base = refs.iter().filter(|r| r.y).count() as f64 / refs.len() as f64;
         let as_mid: Vec<f64> = refs.iter().map(|r| r.features[MID_COLUMN]).collect();
         let same = fold_stats(&refs, &as_mid, base, &plan);
@@ -3805,7 +3819,7 @@ mod tests {
             }
             rows
         }
-        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.25, hi: 0.90, fee: 0.07, margin: 0.05, first_minute: 5, last_minute: 45, hold: true };
+        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.25, hi: 0.90, fee: 0.07, margin: 0.05, first_minute: 5, last_minute: 45, hold: true, side_margin: 0.0 };
         // Fit on the oldest 60% of markets, shrink on the next 15%, judge on the newest 25%.
         let run = |rows: &[TrainingRow]| -> (f64, f64, f64, FoldStats) {
             let cut_fit = rows[rows.len() * 60 / 100].w;
@@ -3909,7 +3923,7 @@ mod tests {
     /// First qualifying minute per market and side, and only eligible rows count.
     #[test]
     fn the_rule_takes_the_first_qualifying_minute_per_market_and_side() {
-        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.43, hi: 0.75, fee: 0.07, margin: 0.10, first_minute: 5, last_minute: 45, hold: false };
+        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.43, hi: 0.75, fee: 0.07, margin: 0.10, first_minute: 5, last_minute: 45, hold: false, side_margin: 0.0 };
         let mk = |w, k, side, ret| TrainingRow { w, k, side, ask: 0.5, features: [0.0; N_FEATURES], y: ret > 0.0, ret, exit: ExitKind::Tp, exit_t: 0, elig: true };
         let rows = vec![mk(0, 10, 0, 0.1), mk(0, 5, 0, 0.3), mk(0, 7, 1, -0.1), mk(3600, 20, 0, 0.2)];
         let refs: Vec<&TrainingRow> = rows.iter().collect();
@@ -3921,13 +3935,22 @@ mod tests {
         assert!((s.mean_ret - 0.1).abs() < 1e-12, "minute 5's return and side 1's, not minute 10's: {}", s.mean_ret);
         assert!((s.win - 0.5).abs() < 1e-12);
         assert!(s.ci_lo <= s.mean_ret && s.mean_ret <= s.ci_hi);
+        // [E120] The side entry margin raises one side's bar in the gate's rule as
+        // it does live: +0.02 on YES refuses both YES rows (they clear by 0.01) and
+        // keeps side 1's; -0.02 refuses side 1's and keeps the first YES minute.
+        let s = rule_stats(&refs, &p, &Plan { side_margin: 0.02, ..plan });
+        assert_eq!(s.trades, 1);
+        assert!((s.mean_ret + 0.1).abs() < 1e-12, "only side 1's row: {}", s.mean_ret);
+        let s = rule_stats(&refs, &p, &Plan { side_margin: -0.02, ..plan });
+        assert_eq!(s.trades, 1);
+        assert!((s.mean_ret - 0.3).abs() < 1e-12, "only minute 5's YES row: {}", s.mean_ret);
     }
 
     /// [B108] The gate's rule skips a row whose ask is below its scored mid, as
     /// the live rule does, and takes the next qualifying minute instead.
     #[test]
     fn the_rule_skips_a_minute_whose_ask_is_below_its_mid() {
-        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.43, hi: 0.75, fee: 0.07, margin: 0.10, first_minute: 5, last_minute: 45, hold: false };
+        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.43, hi: 0.75, fee: 0.07, margin: 0.10, first_minute: 5, last_minute: 45, hold: false, side_margin: 0.0 };
         let mk = |k, mid: f64, ret| {
             let mut features = [0.0; N_FEATURES];
             features[MID_COLUMN] = mid;
@@ -3963,7 +3986,7 @@ mod tests {
             tape: vec![Print { ts: w + 1, side: "BUY".into(), o: 1, p: 0.50, s: 1.0 }],
             ..Default::default()
         };
-        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.40, hi: 0.75, fee: 0.0, margin: 0.10, first_minute: 5, last_minute: 5, hold: false };
+        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.40, hi: 0.75, fee: 0.0, margin: 0.10, first_minute: 5, last_minute: 5, hold: false, side_margin: 0.0 };
         let up_of = |rows: &[TrainingRow]| rows.iter().find(|r| r.side == 0).cloned().expect("a row for the Up side");
 
         // No print in the minute: the entry is the first sample AFTER it, plus half a spread.
@@ -4021,7 +4044,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let gates = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.40, hi: 0.75, fee: 0.07, margin: 0.10, first_minute: 5, last_minute: 5, hold: false };
+        let gates = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.40, hi: 0.75, fee: 0.07, margin: 0.10, first_minute: 5, last_minute: 5, hold: false, side_margin: 0.0 };
         let hold = Plan { hold: true, ..gates };
         let side = |rows: &[TrainingRow], s: usize| rows.iter().find(|r| r.side == s).cloned().expect("a row per side");
 
@@ -4049,6 +4072,11 @@ mod tests {
         let old: Plan = serde_json::from_str(&serde_json::to_string(&gates).unwrap().replace(",\"hold\":false", "")).unwrap();
         assert_eq!(old, gates);
         assert_ne!(old, hold);
+        // [E120] A report written before the side entry margin joined the plan
+        // reads as 0, which is a fresh instance's default: no retrain on upgrade.
+        let older: Plan = serde_json::from_str(&serde_json::to_string(&gates).unwrap().replace(",\"side_margin\":0.0", "")).unwrap();
+        assert_eq!(older, gates);
+        assert_ne!(older, Plan { side_margin: 0.05, ..gates });
     }
 
     /// The knob maps onto the plan: only the settlement posture holds; gates and
@@ -4070,7 +4098,7 @@ mod tests {
     /// the trade's return is the row's settlement return.
     #[test]
     fn the_holdout_rule_judges_a_held_plan_by_the_settlement_bar() {
-        let gates = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.25, hi: 0.90, fee: 0.07, margin: 0.05, first_minute: 5, last_minute: 45, hold: false };
+        let gates = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.25, hi: 0.90, fee: 0.07, margin: 0.05, first_minute: 5, last_minute: 45, hold: false, side_margin: 0.0 };
         let hold = Plan { hold: true, ..gates };
         let row = |w: i64, ask: f64, ret: f64| TrainingRow {
             w, k: 10, side: 0, ask, features: [0.0; N_FEATURES], y: ret > 0.0, ret, exit: ExitKind::Settle, exit_t: w + 3600, elig: true,
@@ -4092,7 +4120,7 @@ mod tests {
     /// is the ask plus the entry fee, and the gates arithmetic no longer applies.
     #[test]
     fn the_break_even_follows_the_plans_exit() {
-        let gates = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.25, hi: 0.90, fee: 0.07, margin: 0.05, first_minute: 5, last_minute: 45, hold: false };
+        let gates = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.25, hi: 0.90, fee: 0.07, margin: 0.05, first_minute: 5, last_minute: 45, hold: false, side_margin: 0.0 };
         let hold = Plan { hold: true, ..gates };
         assert!((gates.break_even(0.50) - break_even(0.50, 0.20, 0.11, 0.07, 0.90)).abs() < 1e-12);
         assert!((hold.break_even(0.50) - (0.50 + 0.07 * 0.50 * 0.50)).abs() < 1e-12);
@@ -4141,7 +4169,7 @@ mod tests {
         funding.sort_by_key(|x| x.0);
         write_json_atomically(&dir.funding(), &funding).unwrap();
         let serving = tmp.join("btc-gboost_planb_v1.json");
-        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.43, hi: 0.75, fee: 0.07, margin: 0.10, first_minute: 5, last_minute: 45, hold: false };
+        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.43, hi: 0.75, fee: 0.07, margin: 0.10, first_minute: 5, last_minute: 45, hold: false, side_margin: 0.0 };
         let inputs = CycleInputs {
             asset: "btc".into(), dir: dir.clone(), serving_path: serving.clone(), plan, now: last_w + 3600 + 1800,
             window_days: 120, holdout_days: 14, min_trades: 30, min_win: 0.53, budget: 2.0, auto_adopt: true, threads: fit_threads(), fit_memory_limit_gb: 8.0,
@@ -4188,7 +4216,7 @@ mod tests {
             Err(e) => { println!("funding unavailable here ({e}); rows will carry none"); Vec::new() }
         };
         let bars: Vec<Bar> = bars_from_day(&prev).chain(bars_from_day(&day)).collect();
-        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.43, hi: 0.75, fee: 0.07, margin: 0.10, first_minute: 5, last_minute: 45, hold: false };
+        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.43, hi: 0.75, fee: 0.07, margin: 0.10, first_minute: 5, last_minute: 45, hold: false, side_margin: 0.0 };
         let rows = build_market_rows(w, &rec, &bars, &funding, (&[], &[]), &plan);
         println!("rows: {} ({} eligible); first: ask {:.3} y {} exit {:?}", rows.len(), rows.iter().filter(|r| r.elig).count(), rows[0].ask, rows[0].y, rows[0].exit);
         assert!(rows.len() >= 60);
@@ -4439,7 +4467,7 @@ mod tests {
 
         let plan = Plan {
             entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90,
-            lo: 0.0, hi: 1.0, fee: 0.07, margin: 0.0, first_minute: 5, last_minute: 45, hold: false,
+            lo: 0.0, hi: 1.0, fee: 0.07, margin: 0.0, first_minute: 5, last_minute: 45, hold: false, side_margin: 0.0,
         };
         let inputs = CycleInputs {
             asset: "btc".into(), dir: DataDir::at(std::path::PathBuf::from(&dir)),
@@ -4537,7 +4565,7 @@ mod tests {
         let now: i64 = std::env::var("DRADIS_PLANB_REPRO_NOW").ok().and_then(|v| v.parse().ok()).unwrap_or(1_792_033_816);
         let dir = DataDir::at(PathBuf::from(root));
         let serving = dir.root.join("repro-serving-model.json");
-        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.25, hi: 0.90, fee: 0.07, margin: 0.05, first_minute: 5, last_minute: 45, hold: true };
+        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.25, hi: 0.90, fee: 0.07, margin: 0.05, first_minute: 5, last_minute: 45, hold: true, side_margin: 0.0 };
         let threads: usize = std::env::var("DRADIS_PLANB_REPRO_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
         // The engine's bound unless `DRADIS_PLANB_REPRO_LIMIT_GB` says otherwise, which is
         // how the bound was calibrated against the model file it yields.

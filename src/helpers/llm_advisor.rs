@@ -934,6 +934,11 @@ pub fn classify_refusal(strategy: &str, normalized: &str) -> RefusalClass {
     if has(&["net_exposure", "exposure cap"]) {
         return RefusalClass::Guard(Some(key("max_exposure_usdc")));
     }
+    // [E120] The side entry margin is the operator's own bar on one side, so the
+    // refusal names it; the plain break-even refusal below stays a model verdict.
+    if has(&["after the side entry margin"]) {
+        return RefusalClass::Guard(Some("gboost_planb_side_margin".into()));
+    }
     if has(&["thin_bid"]) {
         return RefusalClass::Guard(Some("maker_min_bid_depth_mult".into()));
     }
@@ -1373,8 +1378,9 @@ fn build_user_prompt_for(
         dyn_cfg.maker_max_exposure_usdc,
     ));
     lines.push(format!(
-        "GBoost: gboost_planb_margin={}, gboost_planb_trade_size_usdc=${}, gboost_max_exposure_usdc=${}, gboost_planb_take_profit_pct={:.0}%, gboost_planb_stop_loss_pct={:.0}%",
+        "GBoost: gboost_planb_margin={}, gboost_planb_side_margin={}, gboost_planb_trade_size_usdc=${}, gboost_max_exposure_usdc=${}, gboost_planb_take_profit_pct={:.0}%, gboost_planb_stop_loss_pct={:.0}%",
         dyn_cfg.gboost_planb_margin,
+        dyn_cfg.gboost_planb_side_margin,
         dyn_cfg.gboost_planb_trade_size_usdc,
         dyn_cfg.gboost_max_exposure_usdc,
         dyn_cfg.gboost_planb_take_profit_pct * rust_decimal::Decimal::ONE_HUNDRED,
@@ -2907,6 +2913,11 @@ mod refusal_ledger_tests {
         assert_eq!(
             classify_refusal("GboostStrategy", "below break-even plus margin"),
             RefusalClass::Market,
+        );
+        // [E120] ...except the side entry margin, which is the operator's own bar.
+        assert_eq!(
+            classify_refusal("GboostStrategy", "below break-even plus margin after the side entry margin"),
+            RefusalClass::Guard(Some("gboost_planb_side_margin".into())),
         );
     }
 

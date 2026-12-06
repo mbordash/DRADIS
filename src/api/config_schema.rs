@@ -669,6 +669,17 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
              at a $0.75 ask and 0.53 at $0.43, and above $0.75 the Take-Profit Ceiling caps the target so it \
              rises steeply (0.56 at $0.80, 0.74 at $0.85). An ask the ceiling leaves no profit on never \
              qualifies.").range(0.0, 0.5).step(0.01));
+        v.push(F::new(g, e, "gboost_planb_side_margin", "Side Entry Margin", "decimal", false,
+            "Extra points one side must clear on top of Entry Margin (0.05 = 5 points): positive applies to YES, \
+             negative to NO (by its size), 0 is off. For a market whose YES price runs rich at the money: on production Kalshi \
+             the YES mid between 0.40 and 0.70 overstated the YES outcome by 3 to 8 points over 1,750 hours, and \
+             the model, a residual over that mid, inherited it ($122 of the $127 the shadow lane lost was YES). \
+             The viper card reads 'below break-even plus margin after the side entry margin' when this margin \
+             is what kept a side out. Setting it retrains at once, like Entry Margin; a candidate adopted from that cycle starts a \
+             fresh shadow record. The existing record is re-scored under the new bar on every read, and that \
+             re-scored record is in-sample for this setting: judge the knob on rows opened after it was set, and \
+             check that the re-score alone did not carry the record over the promotion bar."
+        ).range(-0.2, 0.2).step(0.01));
         v.push(F::new(g, e, "gboost_planb_take_profit_pct", "Plan Take Profit", "pct", true,
             "Take-profit target, entry-relative. The model's labels were built with 20%, so a different \
              target changes what its probabilities mean, which is why this is operator-only.").range(0.0, 1.0).step(0.01));

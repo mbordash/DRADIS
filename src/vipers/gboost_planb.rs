@@ -470,7 +470,7 @@ pub fn live_stake(rec: &ShadowStats, full: Decimal, probation: Decimal) -> (Deci
 /// The closed shadow rows the CONFIGURED entry rule would have taken, as
 /// `(window_start, ret)` for `shadow_stats`.
 ///
-/// A row is `(window_start, ret, entry ask, calibrated p, scored mid)`. The record is
+/// A row is `(window_start, ret, entry ask, calibrated p, scored mid, side)`. The record is
 /// evidence about the rule that would trade, so it is re-scored against that
 /// rule on every read rather than against the rule that opened the row: when
 /// the rule changes (the 2026-09-29 `break_even` correction, or an operator
@@ -481,18 +481,32 @@ pub fn live_stake(rec: &ShadowStats, full: Decimal, probation: Decimal) -> (Deci
 /// [B108] A row whose ask was below its scored mid is refused like any other;
 /// a row with no stored mid (written before [B108]) is refused too, since the
 /// rule that took it could not tell, and with the production shrink nearly all
-/// of them were taken on that gap.
+/// of them were taken on that gap. [E120] The stored side carries the side entry
+/// margin; the row keeps the model's own calibrated `p`, so moving that knob
+/// re-scores the record the way moving the margin does.
 pub fn rows_under_rule(rows: &[crate::helpers::db::ShadowReturnRow], plan: &crate::vipers::gboost_planb_train::Plan) -> Vec<(i64, f64)> {
     rows.iter()
-        .filter(|(_, _, ask, p, mid)| {
+        .filter(|(_, _, ask, p, mid, side)| {
             let Some(mid) = mid else { return false };
+            let extra = side_margin(side_index(side), plan.side_margin);
             refuse_stale_mid(
-                decide_side(*ask, *p, plan.fee, plan.tp, plan.sl, plan.tp_ceiling, plan.margin, plan.lo, plan.hi, plan.hold),
+                decide_side(*ask, *p, plan.fee, plan.tp, plan.sl, plan.tp_ceiling, plan.margin + extra, plan.lo, plan.hi, plan.hold),
                 *ask, *mid,
             ).qualifies
         })
-        .map(|(w, ret, _, _, _)| (*w, *ret))
+        .map(|(w, ret, _, _, _, _)| (*w, *ret))
         .collect()
+}
+
+/// The side index a shadow row's stored label names: the lane writes "YES" and
+/// "NO" on every venue (an Up or Down market's Up is its YES). Anything else is
+/// `None`, which carries no side margin.
+pub fn side_index(label: &str) -> Option<usize> {
+    match label {
+        "YES" => Some(0),
+        "NO" => Some(1),
+        _ => None,
+    }
 }
 
 /// Everything one decision minute needs.
@@ -761,6 +775,50 @@ pub fn decide_side(ask: f64, p: f64, fee_rate: f64, tp: f64, sl: f64, ceiling: f
         SideDecision { qualifies: true, break_even: be, required, reason: "clears break-even plus margin" }
     } else {
         SideDecision { qualifies: false, break_even: be, required, reason: "below break-even plus margin" }
+    }
+}
+
+/// [E120] The extra entry margin one side carries. `knob` is the operator's
+/// `gboost_planb_side_margin`: positive, the YES side (0) must clear break-even
+/// plus the margin plus this; negative, the NO side (1) must clear |knob| more.
+/// The other side is never given a bonus, and a side the record cannot name
+/// (`None`) carries nothing, so a stored label this code does not know reads as
+/// today's rule.
+///
+/// Why a side carries its own margin: on production 2026-12-05, 220 settled
+/// shadow trades across six retrains lost $122 of their $127 on YES (120
+/// trades, 42.5% won at a mean ask of 0.51) while NO was flat (100 trades,
+/// 54% at 0.53, -$5), and 1,750 recorded Kalshi "or above" hourlies showed the YES
+/// mid in the 0.40-0.70 band overstating the YES outcome by 3 to 8 points at
+/// every decision minute. The model is a residual over that mid, so a YES entry
+/// inherits the premium. Across the whole band the knob also refuses the model's
+/// own low-ask YES entries, which lose on their own, so it is a margin, not a
+/// calibration: the proper fix for those is a side-aware baseline in the trainer.
+pub fn side_margin(side: Option<usize>, knob: f64) -> f64 {
+    match side {
+        Some(0) if knob > 0.0 => knob,
+        Some(1) if knob < 0.0 => -knob,
+        _ => 0.0,
+    }
+}
+
+/// The refusal reason a side gets when it clears break-even plus the margin
+/// but not its own extra margin ([`side_margin`]); also the card's idle reason
+/// when it is why no side qualified.
+pub const SIDE_MARGIN_REASON: &str = "below break-even plus margin after the side entry margin";
+
+/// [`decide_side`] for a named side under the side entry margin. `required`
+/// is the whole bar the side had to clear, so a logged `p` below `need` reads
+/// as refused; when the side would have qualified without its extra margin the
+/// reason says so.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_side_for(side: usize, side_margin_knob: f64, ask: f64, p: f64, fee_rate: f64, tp: f64, sl: f64, ceiling: f64, margin: f64, min_ask: f64, max_ask: f64, hold: bool) -> SideDecision {
+    let extra = side_margin(Some(side), side_margin_knob);
+    let d = decide_side(ask, p, fee_rate, tp, sl, ceiling, margin + extra, min_ask, max_ask, hold);
+    if extra > 0.0 && !d.qualifies && d.reason == "below break-even plus margin" && p >= d.break_even + margin {
+        SideDecision { reason: SIDE_MARGIN_REASON, ..d }
+    } else {
+        d
     }
 }
 
@@ -2242,8 +2300,10 @@ impl Strategy for GboostPlanBStrategy {
             }
         };
         let preds = model.predict(&features);
+        let side_margin_knob = f(dc.gboost_planb_side_margin);
         let decisions: Vec<SideDecision> = (0..2)
-            .map(|side| refuse_stale_mid(decide_side(
+            .map(|side| refuse_stale_mid(decide_side_for(
+                side, side_margin_knob,
                 ask[side], preds[side].1, f(crate::venues::taker_fee_rate()), f(dc.gboost_planb_take_profit_pct),
                 f(dc.gboost_planb_stop_loss_pct), f(dc.gboost_planb_tp_ceiling), f(dc.gboost_planb_margin),
                 f(dc.gboost_planb_min_ask), f(dc.gboost_planb_max_ask),
@@ -2251,11 +2311,21 @@ impl Strategy for GboostPlanBStrategy {
             ), ask[side], features[side][MID_COLUMN]))
             .collect();
         let label = ["YES", "NO"];
+        // [E120] `need` already carries the side's extra margin; name it so the line
+        // explains why one side's bar is higher than the other's.
+        let side_note = if side_margin_knob > 0.0 {
+            format!(" | side margin +{:.2} on YES", side_margin_knob)
+        } else if side_margin_knob < 0.0 {
+            format!(" | side margin +{:.2} on NO", -side_margin_knob)
+        } else {
+            String::new()
+        };
         info!(
-            "GBoost plan-B [{}] t={} k={} model={} | YES ask={:.3} raw={:.4} p={:.4} need={:.4} ({}) | NO ask={:.3} raw={:.4} p={:.4} need={:.4} ({}) | features YES={} NO={}",
+            "GBoost plan-B [{}] t={} k={} model={} | YES ask={:.3} raw={:.4} p={:.4} need={:.4} ({}) | NO ask={:.3} raw={:.4} p={:.4} need={:.4} ({}){} | features YES={} NO={}",
             market.market_name, t, k, model.version,
             ask[0], preds[0].0, preds[0].1, decisions[0].required, decisions[0].reason,
             ask[1], preds[1].0, preds[1].1, decisions[1].required, decisions[1].reason,
+            side_note,
             fmt_features(&features[0]), fmt_features(&features[1]),
         );
 
@@ -2266,8 +2336,13 @@ impl Strategy for GboostPlanBStrategy {
                 .max_by(|&a, &b| (preds[a].1 - decisions[a].required).total_cmp(&(preds[b].1 - decisions[b].required)))
         };
         let Some(side) = best else {
+            // Stale-mid keeps precedence: it is the minute's data, and a side the
+            // market moved under is not scored at all; the side margin is named
+            // next, since an operator who set it will look for it on the card.
             idle(if decisions.iter().any(|d| d.reason == STALE_MID_REASON) {
                 STALE_MID_REASON
+            } else if decisions.iter().any(|d| d.reason == SIDE_MARGIN_REASON) {
+                SIDE_MARGIN_REASON
             } else {
                 "no side clears break-even plus margin"
             });
@@ -2759,7 +2834,7 @@ mod tests {
     #[test]
     fn a_refused_or_stranded_serving_model_is_not_an_incumbent() {
         use crate::vipers::gboost_planb_train::{expected_kline_denomination, incumbent_defect, EntryRule, IncumbentDefect, Plan};
-                let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.43, hi: 0.75, fee: 0.07, margin: 0.10, first_minute: 5, last_minute: 45, hold: false };
+                let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.43, hi: 0.75, fee: 0.07, margin: 0.10, first_minute: 5, last_minute: 45, hold: false, side_margin: 0.0 };
         let model = |entry_rule: &str, venue: Option<&str>, denomination: Option<&str>| {
             // A booster is needed only to construct the struct; the smallest fit will do.
             let data = vec![0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0];
@@ -2834,7 +2909,7 @@ mod tests {
         use crate::vipers::gboost_planb_train::{incumbent_usable, EntryRule, Plan};
         let plan = Plan {
             entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90,
-            lo: 0.43, hi: 0.75, fee: 0.07, margin: 0.10, first_minute: 5, last_minute: 45, hold: false,
+            lo: 0.43, hi: 0.75, fee: 0.07, margin: 0.10, first_minute: 5, last_minute: 45, hold: false, side_margin: 0.0,
         };
         assert!(incumbent_usable(&m(Some(REFERENCE_PLAN)), &plan),
                 "a model stamped for the configured plan is worth keeping");
@@ -2903,6 +2978,41 @@ mod tests {
         assert_eq!(be(0.60), break_even(0.60, 0.20, 0.11, 0.07, 1.0));
         assert_eq!(effective_target(0.80, 0.20, 0.90), 0.90);
         assert!((effective_target(0.43, 0.20, 0.90) - 0.52).abs() < 1e-9);
+    }
+
+    /// [E120] The side entry margin is one more margin on the named side only: no
+    /// bonus for the other side, nothing for an unnamed side, and the refusal
+    /// reason says when the extra margin alone made the difference.
+    #[test]
+    fn the_side_entry_margin_raises_one_sides_bar() {
+        use super::{decide_side_for, side_margin, SIDE_MARGIN_REASON};
+        assert_eq!(side_margin(Some(0), 0.05), 0.05);
+        assert_eq!(side_margin(Some(1), 0.05), 0.0);
+        assert_eq!(side_margin(Some(0), -0.05), 0.0);
+        assert_eq!(side_margin(Some(1), -0.05), 0.05);
+        assert_eq!(side_margin(None, 0.05), 0.0);
+        assert_eq!(side_margin(Some(0), 0.0), 0.0);
+        let d = |side: usize, knob: f64, p: f64| decide_side_for(side, knob, 0.50, p, 0.07, 0.20, 0.11, 0.90, 0.05, 0.25, 0.90, true);
+        let be = super::settlement_break_even(0.50, 0.07);
+        // Off: both sides need be + 0.05.
+        assert!(d(0, 0.0, be + 0.06).qualifies);
+        assert!((d(0, 0.0, be + 0.06).required - (be + 0.05)).abs() < 1e-12);
+        // +0.05 on YES: YES needs be + 0.10 and says why; NO is untouched.
+        let y = d(0, 0.05, be + 0.06);
+        assert!(!y.qualifies);
+        assert_eq!(y.reason, SIDE_MARGIN_REASON);
+        assert!((y.required - (be + 0.10)).abs() < 1e-12, "need carries the side margin: {}", y.required);
+        assert!(d(0, 0.05, be + 0.11).qualifies);
+        assert!(d(1, 0.05, be + 0.06).qualifies);
+        // A p below the plain bar is refused for the plain reason, not the side margin.
+        assert_eq!(d(0, 0.05, be + 0.04).reason, "below break-even plus margin");
+        // The band and the ceiling still speak first.
+        assert_eq!(decide_side_for(0, 0.05, 0.20, 0.99, 0.07, 0.20, 0.11, 0.90, 0.05, 0.25, 0.90, true).reason, "ask outside the trained band");
+        // Negative: the NO side carries it.
+        let n = d(1, -0.05, be + 0.06);
+        assert!(!n.qualifies);
+        assert_eq!(n.reason, SIDE_MARGIN_REASON);
+        assert!(d(0, -0.05, be + 0.06).qualifies);
     }
 
     /// The same rule, asked through `decide_side` with the production band, at
@@ -3212,12 +3322,12 @@ mod shadow_promotion_tests {
     #[test]
     fn the_record_counts_only_the_rows_the_configured_rule_would_take() {
         use crate::vipers::gboost_planb_train::{EntryRule, Plan};
-        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.25, hi: 0.90, fee: 0.07, margin: 0.05, first_minute: 5, last_minute: 45, hold: false };
+        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.25, hi: 0.90, fee: 0.07, margin: 0.05, first_minute: 5, last_minute: 45, hold: false, side_margin: 0.0 };
         let rows = vec![
-            (0, 0.14, 0.50, 0.60, Some(0.0)),      // $0.50 at p 0.60: below the knee, qualifies under both rules
-            (3600, -0.15, 0.79, 0.55, Some(0.0)),  // $0.79 at p 0.55: the old rule took it at need 0.49; the corrected rule needs 0.61
-            (7200, 0.13, 0.79, 0.65, Some(0.0)),   // $0.79 at p 0.65: qualifies under both
-            (10800, -0.16, 0.90, 0.70, Some(0.0)), // $0.90: no target under the ceiling, refused
+            (0, 0.14, 0.50, 0.60, Some(0.0), "YES".into()),      // $0.50 at p 0.60: below the knee, qualifies under both rules
+            (3600, -0.15, 0.79, 0.55, Some(0.0), "YES".into()),  // $0.79 at p 0.55: the old rule took it at need 0.49; the corrected rule needs 0.61
+            (7200, 0.13, 0.79, 0.65, Some(0.0), "YES".into()),   // $0.79 at p 0.65: qualifies under both
+            (10800, -0.16, 0.90, 0.70, Some(0.0), "YES".into()), // $0.90: no target under the ceiling, refused
         ];
         let kept = rows_under_rule(&rows, &plan);
         assert_eq!(kept, vec![(0, 0.14), (7200, 0.13)]);
@@ -3231,9 +3341,34 @@ mod shadow_promotion_tests {
         assert_eq!(rows_under_rule(&[], &plan), vec![]);
         // [B108] The same qualifying row is refused when its ask was below the
         // scored mid, and when no mid was stored (a row written before [B108]).
-        assert_eq!(rows_under_rule(&[(0, 0.14, 0.50, 0.60, Some(0.56))], &plan), vec![]);
-        assert_eq!(rows_under_rule(&[(0, 0.14, 0.50, 0.60, None)], &plan), vec![]);
-        assert_eq!(rows_under_rule(&[(0, 0.14, 0.50, 0.60, Some(0.50))], &plan), vec![(0, 0.14)], "an ask equal to the mid is kept");
+        assert_eq!(rows_under_rule(&[(0, 0.14, 0.50, 0.60, Some(0.56), "YES".into())], &plan), vec![]);
+        assert_eq!(rows_under_rule(&[(0, 0.14, 0.50, 0.60, None, "YES".into())], &plan), vec![]);
+        assert_eq!(rows_under_rule(&[(0, 0.14, 0.50, 0.60, Some(0.50), "YES".into())], &plan), vec![(0, 0.14)], "an ask equal to the mid is kept");
+    }
+
+    /// [E120] The side entry margin re-scores the record like the margin does: a
+    /// YES row that cleared the bar by less than the knob stops counting, its NO
+    /// twin keeps counting, a negative knob turns that around, and a row whose
+    /// stored side this code cannot name carries no extra margin.
+    #[test]
+    fn the_record_applies_the_side_entry_margin_to_the_named_side() {
+        use crate::vipers::gboost_planb_train::{EntryRule, Plan};
+        let plan = Plan { entry: EntryRule::FirstAfter, tp: 0.20, sl: 0.11, tp_ceiling: 0.90, lo: 0.25, hi: 0.90, fee: 0.07, margin: 0.05, first_minute: 5, last_minute: 45, hold: true, side_margin: 0.0 };
+        // Held at $0.50: need = 0.50 + 0.0175 + 0.05 = 0.5675; p 0.60 clears it by 0.0325.
+        let yes = (0, 0.96, 0.50, 0.60, Some(0.50), "YES".to_string());
+        let no = (0, 0.96, 0.50, 0.60, Some(0.50), "NO".to_string());
+        let odd = (0, 0.96, 0.50, 0.60, Some(0.50), "UP".to_string());
+        assert_eq!(rows_under_rule(&[yes.clone(), no.clone(), odd.clone()], &plan).len(), 3);
+        let yes_margin = Plan { side_margin: 0.05, ..plan };
+        assert_eq!(rows_under_rule(&[yes.clone(), no.clone(), odd.clone()], &yes_margin).len(), 2, "the YES row needs 0.6175 now");
+        assert_eq!(rows_under_rule(&[yes.clone()], &yes_margin), vec![]);
+        assert_eq!(rows_under_rule(&[no.clone()], &yes_margin), vec![(0, 0.96)]);
+        let no_margin = Plan { side_margin: -0.05, ..plan };
+        assert_eq!(rows_under_rule(&[yes.clone()], &no_margin), vec![(0, 0.96)]);
+        assert_eq!(rows_under_rule(&[no], &no_margin), vec![]);
+        assert_eq!(rows_under_rule(&[odd], &no_margin), vec![(0, 0.96)], "an unknown label carries no side margin");
+        let small = Plan { side_margin: 0.03, ..plan };
+        assert_eq!(rows_under_rule(&[yes], &small), vec![(0, 0.96)], "p 0.60 still clears 0.5975");
     }
 
     /// The plan's exit rule, which the shadow record is only evidence about if
@@ -3453,6 +3588,7 @@ mod shadow_promotion_tests {
         assert!((rows[0].1 - ret).abs() < 1e-12);
         assert!((rows[0].2 - 0.60).abs() < 1e-12, "the ask rides along so the row can be re-scored");
         assert_eq!(rows[0].4, Some(0.595), "and so does the scored mid ([B108])");
+        assert_eq!(rows[0].5, "YES", "the stored side rides along so the row can carry the side entry margin ([E120])");
 
         let rec = shadow_stats(&rows.iter().map(|r| (r.0, r.1)).collect::<Vec<_>>());
         assert_eq!(rec.trades, 1);

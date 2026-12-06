@@ -461,6 +461,7 @@ fn default_time_decay_max_net_theta()              -> Decimal { config::TIME_DEC
 
 fn default_gboost_planb_trade_size_usdc()   -> Decimal { config::GBOOST_PLANB_TRADE_SIZE_USDC           }
 fn default_gboost_planb_margin()            -> Decimal { config::GBOOST_PLANB_MARGIN                    }
+fn default_gboost_planb_side_margin()       -> Decimal { config::GBOOST_PLANB_SIDE_MARGIN               }
 fn default_gboost_planb_take_profit_pct()    -> Decimal { config::GBOOST_PLANB_TAKE_PROFIT_PCT           }
 fn default_gboost_planb_stop_loss_pct()      -> Decimal { config::GBOOST_PLANB_STOP_LOSS_PCT             }
 fn default_gboost_planb_tp_ceiling()         -> Decimal { config::GBOOST_PLANB_TP_CEILING                }
@@ -1206,6 +1207,10 @@ pub struct DynamicConfig {
     /// Calibrated P(win) must clear the plan's break-even win rate by this much.
     #[serde(default = "default_gboost_planb_margin")]
     pub gboost_planb_margin: Decimal,
+    /// [E120] Extra margin one side must clear on top of `gboost_planb_margin`:
+    /// positive on YES, negative on NO (by its absolute value). 0 = off.
+    #[serde(default = "default_gboost_planb_side_margin")]
+    pub gboost_planb_side_margin: Decimal,
     /// Resting take-profit target, entry-relative (the model's label used 20%).
     #[serde(default = "default_gboost_planb_take_profit_pct")]
     pub gboost_planb_take_profit_pct: Decimal,
@@ -1969,6 +1974,7 @@ impl Default for DynamicConfig {
             gboost_max_exposure_usdc: config::GBOOST_MAX_EXPOSURE_USDC,
             gboost_planb_trade_size_usdc: config::GBOOST_PLANB_TRADE_SIZE_USDC,
             gboost_planb_margin:          config::GBOOST_PLANB_MARGIN,
+            gboost_planb_side_margin:     config::GBOOST_PLANB_SIDE_MARGIN,
             gboost_planb_take_profit_pct: config::GBOOST_PLANB_TAKE_PROFIT_PCT,
             gboost_planb_stop_loss_pct:   config::GBOOST_PLANB_STOP_LOSS_PCT,
             gboost_planb_tp_ceiling:      config::GBOOST_PLANB_TP_CEILING,
@@ -3874,7 +3880,7 @@ mod tests {
             "fairvalue_bail_secs", "fairvalue_bail_prob", "fairvalue_min_exit_bid",
             "fairvalue_stop_counterfactual_record",
             "convergence_max_fee_to_target_ratio", "convergence_tp_fee_margin_mult", "convergence_resting_tp_enabled",
-            "gboost_planb_trade_size_usdc", "gboost_planb_margin", "gboost_planb_take_profit_pct", "gboost_planb_stop_loss_pct", "gboost_planb_tp_ceiling",
+            "gboost_planb_trade_size_usdc", "gboost_planb_margin", "gboost_planb_side_margin", "gboost_planb_take_profit_pct", "gboost_planb_stop_loss_pct", "gboost_planb_tp_ceiling",
             "gboost_planb_min_ask", "gboost_planb_max_ask", "gboost_planb_first_minute", "gboost_planb_last_minute",
             "gboost_resting_tp_enabled",
             "gboost_planb_training_enabled", "gboost_planb_auto_adopt", "gboost_planb_train_window_days", "gboost_planb_holdout_days",

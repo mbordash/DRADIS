@@ -70,8 +70,8 @@ impl StrategyRegistry {
             config::BASIS_STOP_LOSS_PERCENT * dec!(100),
         );
         info!(
-            "   Gboost      | plan B: margin={} | trade_size=${} | TP={}% SL={}% (startup defaults)",
-            config::GBOOST_PLANB_MARGIN, config::GBOOST_PLANB_TRADE_SIZE_USDC,
+            "   Gboost      | plan B: margin={} side_margin={} | trade_size=${} | TP={}% SL={}% (startup defaults)",
+            config::GBOOST_PLANB_MARGIN, config::GBOOST_PLANB_SIDE_MARGIN, config::GBOOST_PLANB_TRADE_SIZE_USDC,
             config::GBOOST_PLANB_TAKE_PROFIT_PCT * dec!(100),
             config::GBOOST_PLANB_STOP_LOSS_PCT * dec!(100),
         );

@@ -1276,6 +1276,15 @@ pub const GBOOST_PLANB_TRADE_SIZE_USDC: Decimal = dec!(4.0);
 /// what the lane is for; picking a setting on one fold's return would be
 /// fitting noise and calling it a plan.
 pub const GBOOST_PLANB_MARGIN: Decimal = dec!(0.05);
+/// [E120] Extra entry margin one side carries on top of `GBOOST_PLANB_MARGIN`:
+/// positive, the YES side must clear that much more; negative, the NO side must
+/// clear the absolute value more. 0 = off, the rule as it was. Seeds the
+/// `gboost_planb_side_margin` Control Tower setting; set it from evidence (on
+/// production Kalshi 2026-12-05 the YES side at the money was priced 3 to 8
+/// points rich over 1,750 hours, and $122 of the $127 the shadow lane lost was
+/// YES). Moving it retrains at once, like the margin, and an adopted candidate
+/// starts a fresh shadow record.
+pub const GBOOST_PLANB_SIDE_MARGIN: Decimal = dec!(0.0);
 pub const GBOOST_PLANB_TAKE_PROFIT_PCT: Decimal = dec!(0.20);
 pub const GBOOST_PLANB_STOP_LOSS_PCT: Decimal = dec!(0.11);
 pub const GBOOST_PLANB_TP_CEILING: Decimal = dec!(0.90);
