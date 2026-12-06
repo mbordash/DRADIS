@@ -942,6 +942,11 @@ pub fn classify_refusal(strategy: &str, normalized: &str) -> RefusalClass {
     if has(&["thin_bid"]) {
         return RefusalClass::Guard(Some("maker_min_bid_depth_mult".into()));
     }
+    // [E119] The entry dwell is the operator's own wait on a clear book: every
+    // market gate has passed, so the knob is what is holding the pair.
+    if has(&["waiting out the entry dwell"]) {
+        return RefusalClass::Guard(Some("time_decay_gate_dwell_secs".into()));
+    }
     if has(&["adverse obi", "obi adverse", "book_imbalance", "book stacked", "obi exhaust", "adverse book imbalance"]) {
         return RefusalClass::Guard(Some(match p {
             "maker" => "maker_max_book_imbalance_ratio".into(),
@@ -1393,11 +1398,13 @@ fn build_user_prompt_for(
         dyn_cfg.basis_max_exposure_usdc,
     ));
     lines.push(format!(
-        "TimeDecay: time_decay_position_size_usdc=${}, time_decay_stop_loss_pct={:.0}%, time_decay_max_entry_price=${}, time_decay_max_exposure_usdc=${}",
+        "TimeDecay: time_decay_position_size_usdc=${}, time_decay_stop_loss_pct={:.0}%, time_decay_max_entry_price=${}, time_decay_max_exposure_usdc=${}, time_decay_gate_dwell_secs={}, time_decay_lone_leg_stop_spread_mult={}",
         dyn_cfg.time_decay_position_size_usdc,
         dyn_cfg.time_decay_stop_loss_pct * rust_decimal::Decimal::ONE_HUNDRED,
         dyn_cfg.time_decay_max_entry_price,
         dyn_cfg.time_decay_max_exposure_usdc,
+        dyn_cfg.time_decay_gate_dwell_secs,
+        dyn_cfg.time_decay_lone_leg_stop_spread_mult,
     ));
     lines.push(format!(
         "TrendCapture: trendcapture_stop_loss_pct={:.0}%, trendcapture_target_profit_pct={:.0}%, trendcapture_min_trade_size_usdc=${}, trendcapture_max_trade_size_usdc=${}, trendcapture_max_entry_price=${}, trendcapture_max_exposure_usdc=${}",
@@ -2918,6 +2925,12 @@ mod refusal_ledger_tests {
         assert_eq!(
             classify_refusal("GboostStrategy", "below break-even plus margin after the side entry margin"),
             RefusalClass::Guard(Some("gboost_planb_side_margin".into())),
+        );
+        // [E119] The Time Decay entry dwell names its knob; the numbers in the
+        // reason are normalized away before the match.
+        assert_eq!(
+            classify_refusal("TimeDecayStrategy", &normalize_reason("gates clear: waiting out the entry dwell (20 s)")),
+            RefusalClass::Guard(Some("time_decay_gate_dwell_secs".into())),
         );
     }
 

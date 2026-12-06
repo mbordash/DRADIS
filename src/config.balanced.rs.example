@@ -1759,6 +1759,33 @@ pub const TIME_DECAY_STOP_LOSS_PERCENT: Decimal = dec!(0.05);
 /// its own, so it gets a wider bar or it would churn taker exits. The leg is
 /// otherwise held to settlement (zero exit fee) while the partner bid rests.
 pub const TIME_DECAY_LONE_LEG_STOP_LOSS_PERCENT: Decimal = dec!(0.10);
+
+/// [E119] Spread floor for the lone-leg stop: the stop never sits closer to the
+/// leg's entry than this multiple of the leg's own displayed spread (ask − bid
+/// on its side, read on the tick). A passive fill is adverse by construction,
+/// so the first tick after one usually shows the bid a spread under the entry;
+/// a stop inside the spread sells into that tick and pays the taker fee for a
+/// move the book has not made (five of twelve production lone-leg stops,
+/// 2026-12-04 to 12-06, closed 3 to 4 cents down, a third of it fee). Read as
+/// a reference price, since the spread is measured from the current bid: the
+/// stop needs the bid through the percentage stop AND `(1 - m) * bid + m * ask`
+/// under the entry, so 0 is the bid alone (the floor off), 0.5 the mid, 1.0 the
+/// ask. On Kalshi a side's ask is the complement of the other side's best bid,
+/// so 1.0 asks the opposite side to bid through the complement of the entry;
+/// and since the entry gates bound the spread to the pair's net theta, the IV-
+/// tightened percentage stop is dominated by this floor at every entry there.
+/// An ask of 0 or 1.00 is not a quote (every venue fills an empty ask side with
+/// 1.00): that tick reads the bid alone.
+pub const TIME_DECAY_LONE_LEG_STOP_SPREAD_MULT: Decimal = dec!(1.0);
+/// [E119] Entry dwell: every market gate (oracle velocity and drift, snapshot
+/// age, OBI, price band, book-settled, convergence, theta, exposure) must pass
+/// on every evaluation for this many consecutive seconds on a market before a
+/// pair is placed there; any failure restarts the count. The gates are read on
+/// one tick, and in a volatile minute the first tick on which they all happen
+/// to pass is what admits the pair (2026-12-06 00:43 ET: one clear tick in
+/// three minutes of tripping gates, as BTC crossed the strike; the leg filled
+/// five seconds later and was stopped one second after that). 0 is off.
+pub const TIME_DECAY_GATE_DWELL_SECS: i64 = 20;
 /// Ceiling for `time_decay_stop_loss_pct` on this build, identical across the
 /// profile templates and above the aggressive default; see
 /// `MOMENTUM_STOP_LOSS_CEILING` for why a ceiling is not the profile's default.

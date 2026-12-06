@@ -325,6 +325,27 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
             "Entry-relative stop loss (0.05 = 5%).").range(0.0, 1.0).step(0.01));
         v.push(F::new(g, e, "time_decay_lone_leg_stop_pct", "Lone Leg Stop", "pct", false,
             "When a leg whose partner bid has not filled is sold: exit when its bid is this far below its own entry (0.10 = 10%, never less than 2 cents, and not delayed by Min Hold Secs); otherwise it is held toward settlement while the partner bid keeps resting. This does not cap the loss: a lone leg can lose its full notional at any setting, so this chooses when a partial loss is realized (each stop pays a taker fee), not how large it can get. Floor 0.05 is about one taker fee at a 0.45 entry; below it the stop fires on noise.").range(0.05, 0.25).step(0.01));
+        v.push(F::new(g, e, "time_decay_lone_leg_stop_spread_mult", "Lone Leg Stop Spread Floor", "decimal", false,
+            "Multiple of the lone leg's own spread (ask minus bid) the stop must also clear under the entry, besides the \
+             bid being through Lone Leg Stop; read as which price of the leg's book must be under its entry: 0 the bid \
+             alone, 0.5 the mid, 1.0 the ask (from 1.0 the stop never sits inside the displayed spread; 1.5 is half a \
+             spread past the ask). A resting bid fills because the price moved through it, so the first tick after a \
+             fill usually shows the bid a spread under the entry; a stop read off the bid alone sells into that tick \
+             and pays the taker fee for a move the book has not made (five of twelve production lone-leg stops, \
+             2026-12-04 to 12-06, closed 3 to 4 cents down, a third of it fee; on 12-06 the bid was back at the entry \
+             20 seconds later). At 1.0 a bid swept away under a standing ask is not a stop and a book that has moved \
+             down is. On Kalshi a side's ask is the complement of the other side's best bid, so 1.0 asks the opposite \
+             side to bid through the complement of the entry. A leg whose ask is not quoted is read off the bid alone."
+        ).range(0.0, 1.5).step(0.1));
+        v.push(F::new(g, e, "time_decay_gate_dwell_secs", "Entry Dwell", "secs", false,
+            "Seconds every entry gate (velocity, drift, book age, OBI, price band, settled book, convergence, theta, \
+             exposure) must hold clear on a market, on every evaluation, before a pair is placed there; any refusal, \
+             or a gap of more than 5 seconds between evaluations, restarts the count; 0 is off. The gates are read one tick at a time, and in a volatile minute the first tick on \
+             which they all happen to pass is what admits the pair, which tends to be a strike cross (2026-12-06 \
+             00:43 ET: one clear tick in three minutes of tripping gates, the leg filled five seconds later and was \
+             stopped one second after that). The viper card reads 'gates clear: waiting out the entry dwell' while \
+             the count runs."
+        ).range(0.0, 300.0).step(1.0).unit("s"));
         v.push(F::new(g, e, "time_decay_max_entry_price", "Max Entry", "price", false,
             "Highest price the strategy will pay to enter.").range(0.0, 1.0).step(0.01));
         v.push(F::new(g, e, "time_decay_max_net_theta", "Max Implied Theta", "price", false,

@@ -50,8 +50,9 @@
 ///   buffer (its sync task cancels it then), and the held leg is managed here:
 ///   5. Lone-leg stop: sell the leg (FAK) when its bid falls
 ///      TIME_DECAY_LONE_LEG_STOP_LOSS_PERCENT below its own entry (never less
-///      than LONE_LEG_STOP_FLOOR), on any tick: the min hold does not apply to
-///      a lone leg [B139]. The partner's resting bid is pulled with it on every venue
+///      than LONE_LEG_STOP_FLOOR, and never inside the leg's own displayed
+///      spread times TIME_DECAY_LONE_LEG_STOP_SPREAD_MULT [E119]), on any tick:
+///      the min hold does not apply to a lone leg [B139]. The partner's resting bid is pulled with it on every venue
 ///      (Polymarket International before the sale, Kalshi and Polymarket US
 ///      once the sale confirms [B138]): with the held leg gone there is no
 ///      pair left for it to complete. The market then takes no new pair until
@@ -76,6 +77,18 @@
 ///   strike, the book flipped 15 cents a minute, one tick read 0.42 / 0.44 (14
 ///   cents of "theta"), the YES leg filled as the book swung through it, the NO
 ///   bid never could, and the lone-leg stop sold at 0.37.
+///
+/// ── Entry Dwell [E119] ───────────────────────────────────────────────────────
+///   Every gate below is read on one tick. In a volatile minute they fail on
+///   different ticks, and the first tick on which they all happen to pass is
+///   what admits the pair; that tick tends to be a strike cross. 2026-12-06
+///   00:43 ET on production: the four gates tripped on nearly every tick for
+///   three minutes, one tick at 00:43:50 passed them all as BTC crossed the
+///   strike, the NO leg filled at 00:43:55 and was stopped at 00:43:56 with the
+///   velocity gate tripping again. So a pair is placed only once every market
+///   gate (oracle, staleness, OBI, band, book-settled, convergence, theta,
+///   exposure) has passed on every evaluation for `time_decay_gate_dwell_secs`
+///   in a row on this market; any gate failure restarts the count. 0 is off.
 ///
 /// ── Oracle Volatility Gate ───────────────────────────────────────────────────
 ///   Blocks entry when oracle signals active repricing or sustained trend:
@@ -160,16 +173,73 @@ pub fn lone_leg_decision(
     iv_elevated: bool,
     tighten_mult: Decimal,
 ) -> LoneLegDecision {
+    lone_leg_decision_on_book(entry, bid, Decimal::ZERO, stop_pct, iv_elevated, tighten_mult, Decimal::ZERO)
+}
+
+/// [E119] The lone-leg stop read against the leg's own book: `lone_leg_decision`
+/// with the stop also floored at `spread_mult` times the displayed spread
+/// (`ask - bid` on the leg's side, this tick). A passive fill is adverse by
+/// construction: the price moved through the bid to fill it, so the first tick
+/// after a fill usually shows the bid a spread under the entry, and a stop
+/// inside the spread sells into that tick and pays the taker fee for a move the
+/// book has not made. Five of the twelve lone-leg stops on production between
+/// 2026-12-04 and 2026-12-06 closed 3 to 4 cents down, a spread's width, each
+/// about a third fee.
+///
+/// Because the spread is read from the current bid, the floor is a reference
+/// price: `bid < entry - mult * (ask - bid)` is `(1 - mult) * bid + mult * ask
+/// < entry`. So the stop fires when the bid is through the percentage stop AND
+/// that reference price is under the entry: at 0 the bid alone (as before), at
+/// 0.5 the mid, at 1.0 the ask. A bid swept away under a standing ask (the
+/// Maker's 2026-12-05 book, B141) is then not a stop; a book that has moved
+/// down is. On Kalshi a side's ask is the complement of the other side's best
+/// bid, so at 1.0 the stop asks the opposite side to bid through the complement
+/// of the entry: the better sensor on a one-sided book, where no resting ask
+/// exists to go stale. An ask of 0 or 1.00 is not a quote (every venue fills an
+/// empty ask side with 1.00; B43), so the floor is simply not applied on that
+/// tick and the stop reads the bid alone. A ghost quote fills only once the ask
+/// has crossed its bid, so in ghost mode the floor is already satisfied on the
+/// fill tick and ghost stop counts understate what the floor does live.
+/// `spread_mult` 0 turns the floor off.
+pub fn lone_leg_decision_on_book(
+    entry: Decimal,
+    bid: Decimal,
+    ask: Decimal,
+    stop_pct: Decimal,
+    iv_elevated: bool,
+    tighten_mult: Decimal,
+    spread_mult: Decimal,
+) -> LoneLegDecision {
     if bid <= Decimal::ZERO {
         return LoneLegDecision::Hold;
     }
-    let pct = if iv_elevated { stop_pct * tighten_mult } else { stop_pct };
-    let distance = (entry * pct).max(LONE_LEG_STOP_FLOOR);
+    let ask_quoted = ask > Decimal::ZERO && ask < Decimal::ONE;
+    let distance = lone_leg_stop_distance(entry, ask - bid, stop_pct, iv_elevated, tighten_mult, spread_mult, ask_quoted);
     if bid < entry - distance {
         LoneLegDecision::Stop
     } else {
         LoneLegDecision::Hold
     }
+}
+
+/// [E119] How far under its entry a lone leg's stop sits: the percentage stop
+/// (tightened while velocity is elevated), never under [`LONE_LEG_STOP_FLOOR`],
+/// and never under `spread * spread_mult` while the leg's ask is quoted.
+pub fn lone_leg_stop_distance(
+    entry: Decimal,
+    spread: Decimal,
+    stop_pct: Decimal,
+    iv_elevated: bool,
+    tighten_mult: Decimal,
+    spread_mult: Decimal,
+    ask_quoted: bool,
+) -> Decimal {
+    let pct = if iv_elevated { stop_pct * tighten_mult } else { stop_pct };
+    let mut distance = (entry * pct).max(LONE_LEG_STOP_FLOOR);
+    if ask_quoted && spread > Decimal::ZERO && spread_mult > Decimal::ZERO {
+        distance = distance.max(spread * spread_mult);
+    }
+    distance
 }
 
 /// Throttle for the gate-rejection log line: `asset → (last reason, logged at)`.
@@ -274,6 +344,60 @@ fn time_decay_stop_locked(yes_token: &str, now: DateTime<Utc>) -> bool {
     reg.contains_key(yes_token)
 }
 
+/// [E119] Entry dwell: `squadron|yes_token -> when this market's gates were
+/// first seen all clear, on this squadron, with no failure since`. Process-global
+/// like the stop locks, because the strategy object is rebuilt on every
+/// rotation. Keyed per squadron because the gates read each squadron's own
+/// settings (band, cap, thresholds), so one squadron's failure says nothing
+/// about another's book. An engine restart clears it, costing one dwell.
+fn time_decay_dwell_registry() -> &'static std::sync::Mutex<std::collections::HashMap<String, (DateTime<Utc>, DateTime<Utc>)>> {
+    static REG: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (DateTime<Utc>, DateTime<Utc>)>>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// A run of clear evaluations is continuous only while they keep arriving: a
+/// gap longer than this (a tick skipped on the per-strategy timeout, a loop
+/// that `continue`d on a not-ready book, a venue pause) restarts it, or the
+/// first clear tick after the gap would place the pair with no dwell at all,
+/// which is the one-clear-tick case the dwell exists for. Ticks are 500 ms on
+/// Kalshi and Polymarket US and 50 ms on Polymarket International.
+const DWELL_GAP_SECS: i64 = 5;
+
+fn time_decay_dwell_key(squadron_id: &str, yes_token: &str) -> String {
+    format!("{squadron_id}|{yes_token}")
+}
+
+/// A gate failed on this evaluation: the dwell count starts over. Returns when
+/// the broken run began, if there was one, so the caller can say what broke it.
+fn time_decay_dwell_reset(key: &str) -> Option<DateTime<Utc>> {
+    let mut reg = time_decay_dwell_registry().lock().unwrap_or_else(|p| p.into_inner());
+    reg.remove(key).map(|(since, _)| since)
+}
+
+/// Every gate passed on this evaluation: returns when the run of clear
+/// evaluations began (`now` if this is its first, or if the last clear
+/// evaluation was more than [`DWELL_GAP_SECS`] ago). Entries not seen for
+/// three hours are pruned on the way; a market lives one.
+fn time_decay_dwell_clear_since(key: &str, now: DateTime<Utc>) -> DateTime<Utc> {
+    let mut reg = time_decay_dwell_registry().lock().unwrap_or_else(|p| p.into_inner());
+    let horizon = now - chrono::Duration::hours(3);
+    reg.retain(|_, (_, last_seen)| *last_seen > horizon);
+    let run = reg.entry(key.to_string()).or_insert((now, now));
+    if (now - run.1).num_seconds() > DWELL_GAP_SECS {
+        *run = (now, now);
+    } else {
+        run.1 = now;
+    }
+    run.0
+}
+
+/// [E119] Has the run of clear evaluations that began at `since` lasted
+/// `dwell_secs`? A dwell of 0 or less is off: the first clear tick places the pair.
+pub fn dwell_satisfied(since: DateTime<Utc>, now: DateTime<Utc>, dwell_secs: i64) -> bool {
+    dwell_secs <= 0 || (now - since).num_seconds() >= dwell_secs
+}
+
 pub struct TimeDecayStrategyImpl;
 
 #[async_trait]
@@ -284,11 +408,25 @@ impl Strategy for TimeDecayStrategyImpl {
         // "Why no trades?" registry feed (GET /api/vipers/status) plus a throttled
         // log line so the blocking gate is recoverable from history, not just from
         // a live snapshot — see `time_decay_gate_log_permitted`.
-        let idle = |r: &str| {
+        let report = |r: &str| {
             crate::helpers::viper_status::report_reason(&ctx.crypto_filter, &self.name(), r);
             if time_decay_gate_log_permitted(&ctx.crypto_filter, r) {
                 tracing::info!("🔒 TimeDecay gate: {}", r);
             }
+        };
+        // [E119] Any refusal on this market restarts its entry dwell; only the
+        // dwell's own wait (reported through `report` directly) does not.
+        let dwell_key = time_decay_dwell_key(&ctx.squadron_id, ctx.market.yes_token.as_str());
+        let idle = |r: &str| {
+            // A broken run is logged with its length and what broke it, so the
+            // log says whether the dwell is reachable on this book at all.
+            if let Some(since) = time_decay_dwell_reset(&dwell_key) {
+                let secs = (Utc::now() - since).num_seconds();
+                if secs >= 1 {
+                    tracing::info!("⏳ TimeDecay dwell reset at {}s by: {}", secs, r);
+                }
+            }
+            report(r);
         };
         if !dc.enable_time_decay {
             idle("disabled in config");
@@ -451,6 +589,16 @@ impl Strategy for TimeDecayStrategyImpl {
                 return Ok(StrategySignal::NoSignal);
             }
 
+            // ── [E119] Entry dwell ───────────────────────────────────────────
+            // Every gate above passed on this tick. The pair goes out only once
+            // they have passed on every tick for the dwell; see the header.
+            let now = Utc::now();
+            let since = time_decay_dwell_clear_since(&dwell_key, now);
+            if !dwell_satisfied(since, now, dc.time_decay_gate_dwell_secs) {
+                report(&format!("gates clear: waiting out the entry dwell ({} s)", dc.time_decay_gate_dwell_secs));
+                return Ok(StrategySignal::NoSignal);
+            }
+
             let pair_shares = trade_size / combined_bid;
 
             // Viper Backtrace: persist the gate/decision state for this entry
@@ -466,6 +614,8 @@ impl Strategy for TimeDecayStrategyImpl {
                 "net_theta": net.to_string(),
                 "pair_shares": pair_shares.to_string(),
                 "trade_size": trade_size.to_string(),
+                "gate_dwell_secs": dc.time_decay_gate_dwell_secs,
+                "gates_clear_since": since.to_rfc3339(),
             }));
 
             return Ok(StrategySignal::Entry {
@@ -523,18 +673,19 @@ impl Strategy for TimeDecayStrategyImpl {
             PairState::Pair => {}
             PairState::LoneYes { partner_resting } | PairState::LoneNo { partner_resting } => {
                 let lone_yes = matches!(state, PairState::LoneYes { .. });
-                let (leg, token, bid, fee_bps, side) = if lone_yes {
-                    (yes_pos.expect("lone YES leg is present"), market.yes_token.clone(), snap.yes_bid, market.yes_fee_bps as u16, "YES")
+                let (leg, token, bid, ask, fee_bps, side) = if lone_yes {
+                    (yes_pos.expect("lone YES leg is present"), market.yes_token.clone(), snap.yes_bid, snap.yes_ask, market.yes_fee_bps as u16, "YES")
                 } else {
-                    (no_pos.expect("lone NO leg is present"), market.no_token.clone(), snap.no_bid, market.no_fee_bps as u16, "NO")
+                    (no_pos.expect("lone NO leg is present"), market.no_token.clone(), snap.no_bid, snap.no_ask, market.no_fee_bps as u16, "NO")
                 };
                 let (max_fast_vel, _) = TimeDecayStrategy::iv_thresholds(snap.oracle_price, dc.time_decay_max_fast_velocity_pct, dc.time_decay_max_slow_drift_pct);
                 let iv_elevated = snap.oracle_price > dec!(0) && snap.velocity.abs() > max_fast_vel; // [B96] no price, no IV read
                 let held_secs = (Utc::now() - leg.fill_effective_at(ghost).unwrap_or(leg.opened_at)).num_seconds();
-                // [B139] No min hold here: see `lone_leg_decision`.
-                let decision = lone_leg_decision(
-                    leg.avg_entry, bid, dc.time_decay_lone_leg_stop_pct, iv_elevated,
-                    dc.time_decay_iv_stop_tighten_multiplier,
+                // [B139] No min hold here: see `lone_leg_decision`. [E119] The
+                // stop never sits inside the leg's own displayed spread.
+                let decision = lone_leg_decision_on_book(
+                    leg.avg_entry, bid, ask, dc.time_decay_lone_leg_stop_pct, iv_elevated,
+                    dc.time_decay_iv_stop_tighten_multiplier, dc.time_decay_lone_leg_stop_spread_mult,
                 );
                 let partner = if partner_resting { "partner bid resting" } else { "partner bid gone" };
                 if matches!(decision, LoneLegDecision::Stop) {
@@ -561,8 +712,8 @@ impl Strategy for TimeDecayStrategyImpl {
                     },
                     LoneLegDecision::Hold => {
                         tracing::debug!(
-                            "⏳ TimeDecay lone {} leg held: bid=${:.4} entry=${:.4} held={}s ({}) — toward settlement",
-                            side, bid, leg.avg_entry, held_secs, partner,
+                            "⏳ TimeDecay lone {} leg held: bid=${:.4} ask=${:.4} entry=${:.4} held={}s ({}) — toward settlement",
+                            side, bid, ask, leg.avg_entry, held_secs, partner,
                         );
                         StrategySignal::NoSignal
                     }
@@ -735,7 +886,7 @@ mod gate_log_throttle_tests {
 
 #[cfg(test)]
 mod lone_leg_tests {
-    use super::{lone_leg_decision, pair_state, LoneLegDecision, PairState};
+    use super::{lone_leg_decision, lone_leg_decision_on_book, lone_leg_stop_distance, pair_state, LoneLegDecision, PairState};
     use rust_decimal_macros::dec;
 
     /// Production, 2026-10-01 06:37 ET: YES filled and confirmed at 17s, the NO bid
@@ -807,6 +958,57 @@ mod lone_leg_tests {
     /// conservative profile's 8% x 0.35 of 0.49 is 1.4c, so a one-cent wobble to
     /// 0.48 or 0.47 holds, and only a bid under 0.47 (2c down) stops. A wide
     /// percentage is not floored down.
+    /// Production 2026-12-06 00:43:56 ET: NO filled at 0.46, one second later
+    /// the bid read 0.43 and the IV-tightened stop (2.3c) sold. With the ask
+    /// still at 0.48 the stop never sits inside the 5c spread, so the leg is
+    /// held: at 1.0 the stop also needs the ask under the entry, so a bid swept
+    /// away under a standing ask is not a stop and a book that has moved down
+    /// is. At 0.5 it is the mid that must be under the entry. With the floor
+    /// off, or with no ask on record, the stop reads exactly as before.
+    #[test]
+    fn the_stop_never_sits_inside_the_displayed_spread() {
+        let td = |bid, ask, mult| lone_leg_decision_on_book(dec!(0.46), bid, ask, dec!(0.10), true, dec!(0.5), mult);
+        assert_eq!(td(dec!(0.43), dec!(0.48), dec!(1.0)), LoneLegDecision::Hold, "3c down inside a 5c spread");
+        assert_eq!(td(dec!(0.40), dec!(0.48), dec!(1.0)), LoneLegDecision::Hold, "the bid swept to 0.40 under a standing 0.48 ask: not a repricing");
+        assert_eq!(td(dec!(0.40), dec!(0.46), dec!(1.0)), LoneLegDecision::Hold, "the ask exactly at the entry is not under it");
+        assert_eq!(td(dec!(0.40), dec!(0.45), dec!(1.0)), LoneLegDecision::Stop, "the book moved down: ask under the entry, bid through the stop");
+        assert_eq!(td(dec!(0.43), dec!(0.45), dec!(1.0)), LoneLegDecision::Stop, "a 2c spread does not widen a 2.3c stop");
+        assert_eq!(td(dec!(0.45), dec!(0.45), dec!(1.0)), LoneLegDecision::Hold, "ask under the entry but the bid is inside the percentage stop");
+        assert_eq!(td(dec!(0.43), dec!(0.48), dec!(0.5)), LoneLegDecision::Stop, "at 0.5 the mid (0.455) is under the entry: the production tick stops");
+        assert_eq!(td(dec!(0.43), dec!(0.50), dec!(0.5)), LoneLegDecision::Hold, "at 0.5 a mid of 0.465 holds");
+        assert_eq!(td(dec!(0.43), dec!(0.48), dec!(0)), LoneLegDecision::Stop, "floor off: the 2.3c stop fires");
+        assert_eq!(td(dec!(0.43), dec!(0), dec!(1.0)), LoneLegDecision::Stop, "no ask on record: not spread-checked");
+        assert_eq!(td(dec!(0.43), dec!(1), dec!(1.0)), LoneLegDecision::Stop, "empty ask side (every venue fills it with 1.00): not spread-checked");
+        assert_eq!(td(dec!(0.43), dec!(0.99), dec!(1.0)), LoneLegDecision::Hold, "a quoted 0.99 ask is a quote");
+        assert_eq!(td(dec!(0.36), dec!(0.40), dec!(1.0)), LoneLegDecision::Stop, "the Dec 4 ETH leg, 13c down with the ask at 0.40");
+        assert_eq!(td(dec!(0), dec!(0.48), dec!(1.0)), LoneLegDecision::Hold, "an empty book still holds");
+    }
+
+    /// The pure distance: the widest of the percentage stop, the 2c floor and
+    /// the spread floor; an inverted or absent ask contributes nothing.
+    #[test]
+    fn the_stop_distance_is_the_widest_of_its_three_floors() {
+        let d = |spread, mult, quoted| lone_leg_stop_distance(dec!(0.46), spread, dec!(0.10), true, dec!(0.5), mult, quoted);
+        assert_eq!(d(dec!(0.05), dec!(1.0), true), dec!(0.05));
+        assert_eq!(d(dec!(0.02), dec!(1.0), true), dec!(0.023), "the percentage stop when it is the widest");
+        assert_eq!(d(dec!(0.01), dec!(1.0), true), dec!(0.023));
+        assert_eq!(d(dec!(0.05), dec!(0), true), dec!(0.023), "mult 0 is off");
+        assert_eq!(d(dec!(0.05), dec!(1.0), false), dec!(0.023), "ask not quoted");
+        assert_eq!(d(dec!(-0.02), dec!(1.0), true), dec!(0.023), "an inverted book is not a spread");
+        assert_eq!(lone_leg_stop_distance(dec!(0.30), dec!(0.01), dec!(0.05), true, dec!(0.5), dec!(1.0), true), dec!(0.02), "the 2c floor");
+    }
+
+    /// `lone_leg_decision` is the book-blind reading, floor off.
+    #[test]
+    fn the_book_blind_reading_is_unchanged() {
+        for (bid, iv) in [(dec!(0.44), false), (dec!(0.40), false), (dec!(0.42), true), (dec!(0), false)] {
+            assert_eq!(
+                lone_leg_decision(dec!(0.45), bid, dec!(0.10), iv, dec!(0.5)),
+                lone_leg_decision_on_book(dec!(0.45), bid, dec!(0.99), dec!(0.10), iv, dec!(0.5), dec!(0)),
+            );
+        }
+    }
+
     #[test]
     fn the_stop_distance_is_floored_at_two_cents() {
         assert_eq!(lone_leg_decision(dec!(0.49), dec!(0.48), dec!(0.08), true, dec!(0.35)), LoneLegDecision::Hold);
@@ -820,6 +1022,79 @@ mod lone_leg_tests {
         // 1.75c, floored to 2c, so 0.33 holds and 0.329 stops.
         assert_eq!(lone_leg_decision(dec!(0.35), dec!(0.33), dec!(0.05), false, dec!(0.5)), LoneLegDecision::Hold);
         assert_eq!(lone_leg_decision(dec!(0.35), dec!(0.329), dec!(0.05), false, dec!(0.5)), LoneLegDecision::Stop);
+    }
+}
+
+#[cfg(test)]
+mod dwell_tests {
+    //! The invariant that the dwell wait does not reset itself is structural:
+    //! `evaluate_entry` reports the wait through `report`, and only `idle`
+    //! calls `time_decay_dwell_reset`. Keep it that way; it has no unit test.
+    use super::{dwell_satisfied, time_decay_dwell_clear_since, time_decay_dwell_key, time_decay_dwell_reset, DWELL_GAP_SECS};
+    use chrono::{Duration, Utc};
+
+    /// Production 2026-12-06 00:43 ET: gates tripping for three minutes, one
+    /// clear tick at 00:43:50 placed the pair, the leg filled at 00:43:55 and
+    /// was stopped at 00:43:56. Under a 20 s dwell that tick waits; the pair
+    /// goes out only once the gates have held for the whole dwell; 0 is off.
+    #[test]
+    fn one_clear_tick_waits_out_the_dwell_and_zero_is_off() {
+        let since = Utc::now();
+        assert!(!dwell_satisfied(since, since, 20), "the first clear tick places nothing");
+        assert!(!dwell_satisfied(since, since + Duration::seconds(19), 20));
+        assert!(dwell_satisfied(since, since + Duration::seconds(20), 20), "the dwell is inclusive");
+        assert!(dwell_satisfied(since, since, 0), "0 is off: the first clear tick places the pair");
+        assert!(dwell_satisfied(since, since, -5));
+    }
+
+    /// The registry remembers when the clear run began, a gate failure
+    /// restarts it, and squadrons and markets do not share a run.
+    #[test]
+    fn a_gate_failure_restarts_the_run_and_runs_are_per_squadron_and_market() {
+        let now = Utc::now();
+        let a = time_decay_dwell_key("e119-sq-a", "KXBTCD-E119-A#yes");
+        let b = time_decay_dwell_key("e119-sq-b", "KXBTCD-E119-A#yes");
+        let c = time_decay_dwell_key("e119-sq-a", "KXBTCD-E119-C#yes");
+        assert_eq!(time_decay_dwell_clear_since(&a, now), now, "the first clear tick starts the run");
+        let later = now + Duration::seconds(3);
+        assert_eq!(time_decay_dwell_clear_since(&a, later), now, "a later clear tick keeps the start");
+        assert_eq!(time_decay_dwell_clear_since(&b, later), later, "another squadron on the same market has its own run");
+        assert_eq!(time_decay_dwell_clear_since(&c, later), later, "another market on the same squadron has its own run");
+        assert_eq!(time_decay_dwell_reset(&a), Some(now), "the reset reports the broken run's start");
+        let again = now + Duration::seconds(5);
+        assert_eq!(time_decay_dwell_clear_since(&a, again), again, "a gate failure restarted the run");
+        assert_eq!(time_decay_dwell_clear_since(&b, again), later, "the reset touched one key");
+        assert_eq!(time_decay_dwell_reset(&a), Some(again));
+        assert_eq!(time_decay_dwell_reset(&a), None, "nothing to break");
+        time_decay_dwell_reset(&b); time_decay_dwell_reset(&c);
+    }
+
+    /// Clear ticks that stop arriving are not a run: a gap longer than
+    /// `DWELL_GAP_SECS` (a skipped tick, a paused loop) restarts the count, so
+    /// the first clear tick after the gap does not place the pair on its own.
+    #[test]
+    fn a_gap_in_evaluations_restarts_the_run() {
+        let now = Utc::now();
+        let k = time_decay_dwell_key("e119-sq-gap", "KXBTCD-E119-G#yes");
+        assert_eq!(time_decay_dwell_clear_since(&k, now), now);
+        let t1 = now + Duration::seconds(DWELL_GAP_SECS);
+        assert_eq!(time_decay_dwell_clear_since(&k, t1), now, "a gap exactly at the limit continues the run");
+        let t2 = t1 + Duration::seconds(DWELL_GAP_SECS + 1);
+        assert_eq!(time_decay_dwell_clear_since(&k, t2), t2, "a longer gap restarts it");
+        let t3 = t2 + Duration::seconds(1);
+        assert_eq!(time_decay_dwell_clear_since(&k, t3), t2, "and the new run continues from the restart");
+        time_decay_dwell_reset(&k);
+    }
+
+    /// A run older than the prune horizon is dropped and simply restarts.
+    #[test]
+    fn a_stale_run_is_pruned() {
+        let old = Utc::now() - Duration::hours(4);
+        let k = time_decay_dwell_key("e119-sq-prune", "KXBTCD-E119-P#yes");
+        assert_eq!(time_decay_dwell_clear_since(&k, old), old);
+        let now = Utc::now();
+        assert_eq!(time_decay_dwell_clear_since(&k, now), now, "a four-hour-old run is pruned, not continued");
+        time_decay_dwell_reset(&k);
     }
 }
 

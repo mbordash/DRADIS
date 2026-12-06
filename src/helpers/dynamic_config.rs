@@ -457,6 +457,8 @@ fn default_time_decay_max_slow_drift_pct()         -> Decimal { config::TIME_DEC
 fn default_time_decay_iv_stop_tighten_multiplier() -> Decimal { config::TIME_DECAY_IV_STOP_TIGHTEN_MULTIPLIER }
 fn default_time_decay_min_hold_secs()              -> i64     { config::TIME_DECAY_MIN_HOLD_SECS              }
 fn default_time_decay_lone_leg_stop_pct()          -> Decimal { config::TIME_DECAY_LONE_LEG_STOP_LOSS_PERCENT }
+fn default_time_decay_lone_leg_stop_spread_mult()  -> Decimal { config::TIME_DECAY_LONE_LEG_STOP_SPREAD_MULT }
+fn default_time_decay_gate_dwell_secs()            -> i64     { config::TIME_DECAY_GATE_DWELL_SECS }
 fn default_time_decay_max_net_theta()              -> Decimal { config::TIME_DECAY_MAX_NET_THETA              }
 
 fn default_gboost_planb_trade_size_usdc()   -> Decimal { config::GBOOST_PLANB_TRADE_SIZE_USDC           }
@@ -845,6 +847,15 @@ pub struct DynamicConfig {
     /// is not range-checked, as with every knob.
     #[serde(default = "default_time_decay_lone_leg_stop_pct")]
     pub time_decay_lone_leg_stop_pct:          Decimal,
+    /// [E119] The lone-leg stop never sits inside this multiple of the leg's
+    /// displayed spread: 0 reads the bid alone (off), 0.5 also needs the mid
+    /// under the entry, 1.0 the ask. See `config::TIME_DECAY_LONE_LEG_STOP_SPREAD_MULT`.
+    #[serde(default = "default_time_decay_lone_leg_stop_spread_mult")]
+    pub time_decay_lone_leg_stop_spread_mult:  Decimal,
+    /// [E119] Seconds every entry gate must hold clear on a market before a
+    /// pair is placed there; 0 is off. See `config::TIME_DECAY_GATE_DWELL_SECS`.
+    #[serde(default = "default_time_decay_gate_dwell_secs")]
+    pub time_decay_gate_dwell_secs:            i64,
     /// Book-settled gate: the most implied theta (and per-leg spread) an
     /// entry will believe; see `config::TIME_DECAY_MAX_NET_THETA`.
     #[serde(default = "default_time_decay_max_net_theta")]
@@ -1859,6 +1870,8 @@ impl Default for DynamicConfig {
             time_decay_iv_stop_tighten_multiplier: config::TIME_DECAY_IV_STOP_TIGHTEN_MULTIPLIER,
             time_decay_min_hold_secs:              config::TIME_DECAY_MIN_HOLD_SECS,
             time_decay_lone_leg_stop_pct:          config::TIME_DECAY_LONE_LEG_STOP_LOSS_PERCENT,
+            time_decay_lone_leg_stop_spread_mult:  config::TIME_DECAY_LONE_LEG_STOP_SPREAD_MULT,
+            time_decay_gate_dwell_secs:            config::TIME_DECAY_GATE_DWELL_SECS,
             time_decay_max_net_theta:              config::TIME_DECAY_MAX_NET_THETA,
 
             momentum_min_trade_size_usdc:  config::MOMENTUM_MIN_TRADE_SIZE_USDC,
@@ -3883,6 +3896,7 @@ mod tests {
             "gboost_planb_trade_size_usdc", "gboost_planb_margin", "gboost_planb_side_margin", "gboost_planb_take_profit_pct", "gboost_planb_stop_loss_pct", "gboost_planb_tp_ceiling",
             "gboost_planb_min_ask", "gboost_planb_max_ask", "gboost_planb_first_minute", "gboost_planb_last_minute",
             "gboost_resting_tp_enabled",
+            "time_decay_lone_leg_stop_spread_mult", "time_decay_gate_dwell_secs",
             "gboost_planb_training_enabled", "gboost_planb_auto_adopt", "gboost_planb_train_window_days", "gboost_planb_holdout_days",
             "gboost_planb_retrain_hours", "gboost_planb_gate_min_trades", "gboost_planb_gate_min_win_rate", "gboost_planb_budget",
             "momentum_catastrophic_persist_secs", "momentum_scaled_sizing_enabled",
