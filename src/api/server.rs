@@ -1076,13 +1076,13 @@ async fn export_trades(Query(q): Query<AssetQuery>) -> Response {
     }
 
     let mut csv = String::with_capacity(trades.len() * 96 + 128);
-    csv.push_str("timestamp,strategy,market,side,entry_price,exit_price,shares,pnl_usdc,exit_reason\n");
+    csv.push_str("timestamp,strategy,market,side,entry_price,exit_price,shares,pnl_usdc,exit_reason,entry_reason\n");
     for t in &trades {
         csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{}\n",
             esc(&t.ts), esc(&t.strategy), esc(&t.market), esc(&t.side),
             esc(&t.entry_price), esc(&t.exit_price), esc(&t.shares),
-            esc(&t.pnl), esc(&t.reason),
+            esc(&t.pnl), esc(&t.reason), esc(t.entry_reason.as_deref().unwrap_or("")),
         ));
     }
 

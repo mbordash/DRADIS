@@ -481,6 +481,12 @@ export interface TradeRow {
    * having been entered at all.
    */
   intent_id?:    number | null;
+  /**
+   * The viper's own reason for entering, kept from the fill (for a script
+   * viper, its `reason` string at the order). Null on rows whose entry predates
+   * the column or whose viper gave none.
+   */
+  entry_reason?: string | null;
 }
 
 /** A position that has been entered but not yet exited (all strategies, ghost+live). */

@@ -2318,6 +2318,16 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) {
     let _ = sqlx::query("ALTER TABLE entries ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
         .execute(pool).await;
 
+    // [E124] The viper's own reason for the entry, drained from
+    // `metrics::stash_entry_reason` when the fill is recorded; NULL on rows
+    // written before the column existed and on entries whose viper stashed
+    // nothing. Trade rows read it back through `TRADE_ROW_COLUMNS`, which
+    // needs the (strategy, token_id) index on a ledger that had none.
+    let _ = sqlx::query("ALTER TABLE entries ADD COLUMN reason TEXT")
+        .execute(pool).await;
+    let _ = sqlx::query("CREATE INDEX IF NOT EXISTS idx_entries_strategy_token ON entries(strategy, token_id)")
+        .execute(pool).await;
+
     // Index for fast session-scoped queries
     let _ = sqlx::query("CREATE INDEX IF NOT EXISTS idx_trades_session ON trades(session_id)")
         .execute(pool).await;
@@ -2813,10 +2823,12 @@ pub async fn record_entry_db(
     let ts = Utc::now().to_rfc3339();
     let sid = current_session_id();
     let venue = resolved_venue_for(scope, pool);
+    // [E124] Whatever the viper said about this entry when it signaled it.
+    let reason = crate::helpers::metrics::take_entry_reason(strategy, token_id);
     if let Err(e) = sqlx::query(
         "INSERT INTO entries (ts, strategy, token_id, market, side, entry_price, shares, session_id,
-                              venue, market_class, underlying)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                              venue, market_class, underlying, reason)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
     .bind(&ts)
     .bind(strategy)
@@ -2829,6 +2841,7 @@ pub async fn record_entry_db(
     .bind(venue)
     .bind(scope.market_class.clone())
     .bind(scope.underlying.clone())
+    .bind(reason)
     .execute(pool)
     .await {
         error!("❌ DB entry write failed: {}", e);
@@ -4043,31 +4056,14 @@ pub async fn market_activity(pool: &SqlitePool, market_name: &str, tokens: &[&st
         shares: r.try_get::<String, _>(6).ok()?,
     })).collect())
     .unwrap_or_default();
-    let trades = match sqlx::query(
-        "SELECT ts, strategy, market, side, entry_price, exit_price, shares, pnl, reason,
-                venue, market_class, underlying, fees, ghost, intent_id
+    let trades = match sqlx::query(&format!(
+        "SELECT {TRADE_ROW_COLUMNS}
          FROM trades WHERE market = ? ORDER BY ts DESC LIMIT 50"
-    )
+    ))
     .bind(market_name)
     .fetch_all(pool)
     .await {
-        Ok(rows) => rows.into_iter().filter_map(|r| Some(TradeRow {
-            ts:          r.try_get::<String, _>(0).ok()?,
-            strategy:    r.try_get::<String, _>(1).ok()?,
-            market:      r.try_get::<String, _>(2).ok()?,
-            side:        r.try_get::<String, _>(3).ok()?,
-            entry_price: r.try_get::<String, _>(4).ok()?,
-            exit_price:  r.try_get::<String, _>(5).ok()?,
-            shares:      r.try_get::<String, _>(6).ok()?,
-            pnl:         r.try_get::<String, _>(7).ok()?,
-            reason:      r.try_get::<String, _>(8).ok()?,
-            venue:        r.try_get::<Option<String>, _>(9).ok().flatten(),
-            market_class: r.try_get::<Option<String>, _>(10).ok().flatten(),
-            underlying:   r.try_get::<Option<String>, _>(11).ok().flatten(),
-            fees:         r.try_get::<Option<String>, _>(12).ok().flatten(),
-            ghost:        r.try_get::<i64, _>(13).map(|v| v != 0).unwrap_or(false),
-            intent_id:    r.try_get::<Option<i64>, _>(14).ok().flatten(),
-        })).collect(),
+        Ok(rows) => rows.iter().filter_map(trade_row_from).collect(),
         Err(e) => { error!("❌ DB market_activity trades failed: {}", e); vec![] }
     };
     let open_positions = get_open_positions(pool).await.into_iter()
@@ -7890,6 +7886,14 @@ pub struct TradeRow {
     /// Total venue fees for the round trip. `pnl` is already net of this;
     /// `pnl + fees` recovers the gross figure. `None` on pre-fee rows.
     pub fees: Option<String>,
+    /// [E124] The viper's own reason for entering, read off the `entries` row
+    /// the fill wrote (`entries.reason`), so a closed trade keeps both ends of
+    /// its story: `reason` says how it left, this says why it was opened. For
+    /// a scripted viper it is the script's `reason` string at the order.
+    /// `None` on rows whose entry predates the column, whose viper gave no
+    /// reason, or whose entry row cannot be matched (no token on the trade
+    /// and no entry on the same market and side before it).
+    pub entry_reason: Option<String>,
     /// The Helm intent this trade belongs to, for the Tradelog's link into the
     /// Helm view. `None` for every other viper: the log says what executed,
     /// and only a Helm trade has a recorded reason for being entered at all.
@@ -8150,8 +8154,32 @@ pub async fn get_trade_stats_filtered(
 }
 
 /// The columns every trade-list read selects, in the order [`trade_row_from`] expects.
+// [E124] `entry_reason` is the latest `entries.reason` the same viper wrote
+// on this trade's token before the trade was booked, or, for a trade row
+// without a token (the exit paths that funnel through `record_trade_db`), on
+// the same market and side. Two subqueries under COALESCE rather than one
+// with an OR: the OR kept SQLite from using the token column of
+// `idx_entries_strategy_token`, so every trade row scanned and sorted its
+// whole strategy's entries; split, the token match is an index seek and the
+// unindexed market+side scan runs only for the token-less minority. Known
+// limits: `entries` has no squadron or ghost column, so one strategy holding
+// one token from two squadrons, or in a ghost and a live lane at once, shares
+// the latest reason; a token-less exit on a market whose question text the
+// venue reuses (Kalshi hourlies) takes the latest same-name entry; a position
+// adopted or relabeled after the fact has no entry of its own and reads NULL.
+// Every reader selects `FROM trades` unaliased.
 const TRADE_ROW_COLUMNS: &str = "ts, strategy, market, side, entry_price, exit_price, shares, pnl, reason, \
-                                venue, market_class, underlying, fees, ghost, intent_id";
+                                venue, market_class, underlying, fees, ghost, intent_id, \
+                                COALESCE( \
+                                  (SELECT e.reason FROM entries e \
+                                    WHERE e.strategy = trades.strategy AND e.token_id = trades.token_id \
+                                      AND e.reason IS NOT NULL AND e.ts <= trades.ts \
+                                    ORDER BY e.id DESC LIMIT 1), \
+                                  (SELECT e.reason FROM entries e \
+                                    WHERE trades.token_id IS NULL \
+                                      AND e.strategy = trades.strategy AND e.market = trades.market AND e.side = trades.side \
+                                      AND e.reason IS NOT NULL AND e.ts <= trades.ts \
+                                    ORDER BY e.id DESC LIMIT 1)) AS entry_reason";
 
 /// One `trades` row selected with [`TRADE_ROW_COLUMNS`]; `None` when a required
 /// column is missing or malformed, which the list readers skip rather than fail.
@@ -8172,6 +8200,7 @@ fn trade_row_from(r: &sqlx::sqlite::SqliteRow) -> Option<TradeRow> {
         fees:         r.try_get::<Option<String>, _>(12).ok().flatten(),
         ghost:        r.try_get::<i64, _>(13).map(|v| v != 0).unwrap_or(false),
         intent_id:    r.try_get::<Option<i64>, _>(14).ok().flatten(),
+        entry_reason: r.try_get::<Option<String>, _>(15).ok().flatten(),
     })
 }
 
@@ -8330,30 +8359,13 @@ pub async fn get_trade_stats_window_filtered(
 /// (tax reporting / offline review). No LIMIT: this table grows by a few
 /// hundred rows a day at most, so a full scan stays trivially cheap.
 pub async fn get_all_trades(pool: &SqlitePool) -> Vec<TradeRow> {
-    match sqlx::query(
-        "SELECT ts, strategy, market, side, entry_price, exit_price, shares, pnl, reason,
-                venue, market_class, underlying, fees, ghost, intent_id
+    match sqlx::query(&format!(
+        "SELECT {TRADE_ROW_COLUMNS}
          FROM trades ORDER BY ts ASC"
-    )
+    ))
     .fetch_all(pool)
     .await {
-        Ok(rows) => rows.into_iter().filter_map(|r| Some(TradeRow {
-            ts:          r.try_get::<String, _>(0).ok()?,
-            strategy:    r.try_get::<String, _>(1).ok()?,
-            market:      r.try_get::<String, _>(2).ok()?,
-            side:        r.try_get::<String, _>(3).ok()?,
-            entry_price: r.try_get::<String, _>(4).ok()?,
-            exit_price:  r.try_get::<String, _>(5).ok()?,
-            shares:      r.try_get::<String, _>(6).ok()?,
-            pnl:         r.try_get::<String, _>(7).ok()?,
-            reason:      r.try_get::<String, _>(8).ok()?,
-            venue:        r.try_get::<Option<String>, _>(9).ok().flatten(),
-            market_class: r.try_get::<Option<String>, _>(10).ok().flatten(),
-            underlying:   r.try_get::<Option<String>, _>(11).ok().flatten(),
-            fees:         r.try_get::<Option<String>, _>(12).ok().flatten(),
-            ghost:        r.try_get::<i64, _>(13).map(|v| v != 0).unwrap_or(false),
-            intent_id:    r.try_get::<Option<i64>, _>(14).ok().flatten(),
-        })).collect(),
+        Ok(rows) => rows.iter().filter_map(trade_row_from).collect(),
         Err(e) => { error!("❌ DB get_all_trades failed: {}", e); vec![] }
     }
 }
@@ -8467,31 +8479,14 @@ pub async fn get_confirmed_positions(pool: &SqlitePool) -> Vec<OpenPositionRow> 
 /// market conditions, config snapshot, and starting collateral.
 pub async fn get_session_trades(pool: &SqlitePool) -> Vec<TradeRow> {
     let sid = current_session_id();
-    match sqlx::query(
-        "SELECT ts, strategy, market, side, entry_price, exit_price, shares, pnl, reason,
-                venue, market_class, underlying, fees, ghost, intent_id
+    match sqlx::query(&format!(
+        "SELECT {TRADE_ROW_COLUMNS}
          FROM trades WHERE session_id = ? ORDER BY ts DESC"
-    )
+    ))
     .bind(sid)
     .fetch_all(pool)
     .await {
-        Ok(rows) => rows.into_iter().filter_map(|r| Some(TradeRow {
-            ts:          r.try_get::<String, _>(0).ok()?,
-            strategy:    r.try_get::<String, _>(1).ok()?,
-            market:      r.try_get::<String, _>(2).ok()?,
-            side:        r.try_get::<String, _>(3).ok()?,
-            entry_price: r.try_get::<String, _>(4).ok()?,
-            exit_price:  r.try_get::<String, _>(5).ok()?,
-            shares:      r.try_get::<String, _>(6).ok()?,
-            pnl:         r.try_get::<String, _>(7).ok()?,
-            reason:      r.try_get::<String, _>(8).ok()?,
-            venue:        r.try_get::<Option<String>, _>(9).ok().flatten(),
-            market_class: r.try_get::<Option<String>, _>(10).ok().flatten(),
-            underlying:   r.try_get::<Option<String>, _>(11).ok().flatten(),
-            fees:         r.try_get::<Option<String>, _>(12).ok().flatten(),
-            ghost:        r.try_get::<i64, _>(13).map(|v| v != 0).unwrap_or(false),
-            intent_id:    r.try_get::<Option<i64>, _>(14).ok().flatten(),
-        })).collect(),
+        Ok(rows) => rows.iter().filter_map(trade_row_from).collect(),
         Err(e) => { error!("❌ DB get_session_trades failed: {}", e); vec![] }
     }
 }
@@ -8507,35 +8502,18 @@ pub async fn get_session_trades(pool: &SqlitePool) -> Vec<TradeRow> {
 /// advisor's thin-data supplement for one squadron [B100]).
 pub async fn get_previous_session_trades(pool: &SqlitePool, market_class: &str, limit: i64) -> Vec<TradeRow> {
     let sid = current_session_id();
-    match sqlx::query(
-        "SELECT ts, strategy, market, side, entry_price, exit_price, shares, pnl, reason,
-                venue, market_class, underlying, fees, ghost, intent_id
+    match sqlx::query(&format!(
+        "SELECT {TRADE_ROW_COLUMNS}
          FROM trades
          WHERE (session_id IS NULL OR session_id != ?) AND market_class = ?
          ORDER BY ts DESC LIMIT ?"
-    )
+    ))
     .bind(sid)
     .bind(market_class)
     .bind(limit)
     .fetch_all(pool)
     .await {
-        Ok(rows) => rows.into_iter().filter_map(|r| Some(TradeRow {
-            ts:          r.try_get::<String, _>(0).ok()?,
-            strategy:    r.try_get::<String, _>(1).ok()?,
-            market:      r.try_get::<String, _>(2).ok()?,
-            side:        r.try_get::<String, _>(3).ok()?,
-            entry_price: r.try_get::<String, _>(4).ok()?,
-            exit_price:  r.try_get::<String, _>(5).ok()?,
-            shares:      r.try_get::<String, _>(6).ok()?,
-            pnl:         r.try_get::<String, _>(7).ok()?,
-            reason:      r.try_get::<String, _>(8).ok()?,
-            venue:        r.try_get::<Option<String>, _>(9).ok().flatten(),
-            market_class: r.try_get::<Option<String>, _>(10).ok().flatten(),
-            underlying:   r.try_get::<Option<String>, _>(11).ok().flatten(),
-            fees:         r.try_get::<Option<String>, _>(12).ok().flatten(),
-            ghost:        r.try_get::<i64, _>(13).map(|v| v != 0).unwrap_or(false),
-            intent_id:    r.try_get::<Option<i64>, _>(14).ok().flatten(),
-        })).collect(),
+        Ok(rows) => rows.iter().filter_map(trade_row_from).collect(),
         Err(e) => { error!("❌ DB get_previous_session_trades failed: {}", e); vec![] }
     }
 }
@@ -9249,6 +9227,74 @@ mod reconcile_tests {
         assert_eq!(t.as_deref(), Some("kalshi"), "trade row takes the pool's venue");
         assert_eq!(e.as_deref(), Some("kalshi"), "entry row takes the pool's venue");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// [E124] The reason a viper stashed for its entry lands on the entries row
+    /// and is read back on the trade that closes it: by token when the trade
+    /// row carries one, by market and side when it does not, and never from a
+    /// later entry or another viper's.
+    #[tokio::test]
+    async fn an_entry_reason_survives_to_the_closed_trade() {
+        let pool = mem_pool().await;
+        let scope = TradeScope::crypto("kalshi", "kalshi", "sol");
+        crate::helpers::metrics::stash_entry_reason("Script:s", "KXSOL-1#no", "no favorite at 0.984, 282s to close, cushion 25bp");
+        record_entry_db(&pool, &scope, "Script:s", "KXSOL-1#no", "SOL up?", "NO", dec_of("0.984"), dec_of("13")).await;
+        // The same viper on another market, with nothing stashed: no reason.
+        record_entry_db(&pool, &scope, "Script:s", "KXSOL-2#yes", "SOL up later?", "YES", dec_of("0.98"), dec_of("13")).await;
+        let stored: Vec<Option<String>> = sqlx::query_scalar("SELECT reason FROM entries ORDER BY id").fetch_all(&pool).await.unwrap();
+        assert_eq!(stored[0].as_deref(), Some("no favorite at 0.984, 282s to close, cushion 25bp"));
+        assert_eq!(stored[1], None, "nothing stashed, nothing invented");
+        assert!(crate::helpers::metrics::take_entry_reason("Script:s", "KXSOL-1#no").is_none(), "drained once");
+
+        // A settlement row carries the token.
+        sqlx::query("INSERT INTO trades (ts, strategy, market, side, entry_price, exit_price, shares, pnl, reason, token_id)
+                     VALUES (?, 'Script:s', 'SOL up?', 'NO', '0.984', '0', '13', '-12.81', 'Settlement (lost)', 'KXSOL-1#no')")
+            .bind(Utc::now().to_rfc3339()).execute(&pool).await.unwrap();
+        // A stop exit through record_trade_db carries none: matched by market and side.
+        record_trade_db(&pool, &scope, Decimal::ZERO, "Script:s", "SOL up?", "NO", dec_of("0.984"), dec_of("0.64"), dec_of("13"), dec_of("-4.5"), "stop", None).await;
+        // Another viper on the same market: its own (absent) entry, not ours.
+        record_trade_db(&pool, &scope, Decimal::ZERO, "Script:t", "SOL up?", "NO", dec_of("0.98"), dec_of("1"), dec_of("1"), dec_of("0.02"), "Settlement (won)", None).await;
+        let rows = get_recent_trades(&pool, 10).await;
+        let by = |s: &str, r: &str| rows.iter().find(|t| t.strategy == s && t.reason == r).unwrap().entry_reason.clone();
+        assert_eq!(by("Script:s", "Settlement (lost)").as_deref(), Some("no favorite at 0.984, 282s to close, cushion 25bp"), "by token");
+        assert_eq!(by("Script:s", "stop").as_deref(), Some("no favorite at 0.984, 282s to close, cushion 25bp"), "by market and side");
+        assert_eq!(by("Script:t", "Settlement (won)"), None, "another viper's trade does not borrow it");
+    }
+
+    /// [E124] A viper that leaves a market on a take-profit and re-enters it:
+    /// the take-profit row (no token) reads the first entry, the settlement row
+    /// (with the token) the second, each the latest entry before its own time.
+    #[tokio::test]
+    async fn a_re_entered_market_gives_each_exit_its_own_entry() {
+        let pool = mem_pool().await;
+        let scope = TradeScope::crypto("kalshi", "kalshi", "btc");
+        crate::helpers::metrics::stash_entry_reason("Script:s", "KXBTC-1#yes", "first: edge 0.03");
+        record_entry_db(&pool, &scope, "Script:s", "KXBTC-1#yes", "BTC up?", "YES", dec_of("0.40"), dec_of("5")).await;
+        record_trade_db(&pool, &scope, Decimal::ZERO, "Script:s", "BTC up?", "YES", dec_of("0.40"), dec_of("0.50"), dec_of("5"), dec_of("0.50"), "take-profit", None).await;
+        crate::helpers::metrics::stash_entry_reason("Script:s", "KXBTC-1#yes", "second: edge 0.02");
+        record_entry_db(&pool, &scope, "Script:s", "KXBTC-1#yes", "BTC up?", "YES", dec_of("0.45"), dec_of("5")).await;
+        sqlx::query("INSERT INTO trades (ts, strategy, market, side, entry_price, exit_price, shares, pnl, reason, token_id)
+                     VALUES (?, 'Script:s', 'BTC up?', 'YES', '0.45', '1', '5', '2.75', 'Settlement (won)', 'KXBTC-1#yes')")
+            .bind(Utc::now().to_rfc3339()).execute(&pool).await.unwrap();
+        let rows = get_recent_trades(&pool, 10).await;
+        let by = |r: &str| rows.iter().find(|t| t.reason == r).unwrap().entry_reason.clone();
+        assert_eq!(by("take-profit").as_deref(), Some("first: edge 0.03"));
+        assert_eq!(by("Settlement (won)").as_deref(), Some("second: edge 0.02"));
+    }
+
+    /// [E124] The entries migration is idempotent: a database that already has
+    /// the column and the index opens again without error and keeps its data.
+    #[tokio::test]
+    async fn the_entries_reason_migration_runs_twice() {
+        let pool = mem_pool().await;
+        let scope = TradeScope::crypto("kalshi", "kalshi", "btc");
+        crate::helpers::metrics::stash_entry_reason("Script:m", "tok-m", "kept");
+        record_entry_db(&pool, &scope, "Script:m", "tok-m", "M?", "YES", dec_of("0.5"), dec_of("1")).await;
+        init_schema(&pool).await.expect("second init on a migrated database");
+        let r: Option<String> = sqlx::query_scalar("SELECT reason FROM entries WHERE token_id = 'tok-m'").fetch_one(&pool).await.unwrap();
+        assert_eq!(r.as_deref(), Some("kept"));
+        let idx: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_entries_strategy_token'").fetch_one(&pool).await.unwrap();
+        assert_eq!(idx, 1);
     }
 
     /// An upper-case underlying left by an older GBoost shadow row is folded to

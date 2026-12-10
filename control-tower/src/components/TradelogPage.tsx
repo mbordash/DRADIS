@@ -73,6 +73,8 @@ interface LogEntry {
   paper:     boolean;
   /** Set only on Helm trades; links the row to the conviction behind it. */
   intentId?: number | null;
+  /** Why the viper entered, in its own words at the order; null when it gave none. */
+  entryReason?: string | null;
   chainAdopted: boolean;
   tokenId?:  string;        // for RTB on open positions
   rawPosition?: OpenPositionRow; // kept for RTB modal
@@ -216,6 +218,7 @@ function assetToEntries(
       ghost:      t.ghost ?? false,
       paper:      false,
       intentId:   t.intent_id ?? null,
+      entryReason: t.entry_reason ?? null,
       chainAdopted: false,
     });
   }
@@ -308,6 +311,7 @@ function paperToEntries(shard: string, rows: PaperTradeRow[]): LogEntry[] {
       reason:      closed ? (r.exit_reason ?? '') : '',
       ghost:       false,
       paper:       true,
+      entryReason: r.entry_reason ?? null,
       chainAdopted: false,
     } satisfies LogEntry;
   });
@@ -1218,6 +1222,13 @@ export default function TradelogPage({ availableAssets }: Props) {
                           <TipCell full={e.reason} maxChars={28} />
                         ) : (e.paper || e.ghost) ? null : (
                           <span className="text-green-400 opacity-70">⚡ live</span>
+                        )}
+                        {/* [E124] The entry's own account of itself, kept from
+                            the fill; the line above says how the trade left. */}
+                        {e.entryReason && (
+                          <div className="text-[10px] text-slate-400/80">
+                            <TipCell full={`entered: ${e.entryReason}`} maxChars={34} />
+                          </div>
                         )}
                         {/* The log says what executed; the intent says why it was
                             entered. Only Helm records that, so only Helm rows link. */}

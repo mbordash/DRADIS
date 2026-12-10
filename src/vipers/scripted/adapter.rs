@@ -674,7 +674,10 @@ impl ScriptedStrategy {
                 // the few ticks a buy is ready and would otherwise sit under
                 // the ledger's top kinds while `last_signal_at` stays empty.
                 viper_status::report_buy_refused(&ctx.crypto_filter, &self.name, &r);
-                if throttle_ok(&format!("{}#buy-refused", self.script), 300) {
+                // [E124] Throttled per market: one key per script hid every
+                // other squadron's refusal for five minutes, so a cap that
+                // turned away three coins in one window logged one line.
+                if throttle_ok(&format!("{}#buy-refused#{}", self.script, token.as_str()), 300) {
                     warn!("📜 [{}] {} buy refused on {}: {r}{}", self.name, side.as_str().to_uppercase(),
                           ctx.market.market_name, cap_hint(&r, &live));
                 }
@@ -696,7 +699,7 @@ impl ScriptedStrategy {
         };
         if let Err(r) = fits {
             viper_status::report_buy_refused(&ctx.crypto_filter, &self.name, &r);
-            if throttle_ok(&format!("{}#buy-refused", self.script), 300) {
+            if throttle_ok(&format!("{}#buy-refused#{}", self.script, token.as_str()), 300) {
                 warn!("📜 [{}] {} buy refused on {}: {r}{}", self.name, side.as_str().to_uppercase(),
                       ctx.market.market_name, cap_hint(&r, &live));
             }
@@ -737,6 +740,10 @@ impl ScriptedStrategy {
         info!("📜 [{}] {label} {} @ ${:.2} limit on {}{} — {why} [v{}]{}", self.name, b.shares, b.price,
               ctx.market.market_name, b.take_profit.map_or(String::new(), |t| format!(", take-profit ${}", fmt_px(t))),
               live.script.hash, if ghost { " (simulated)" } else { "" });
+        // [E124] The script's own account of this entry rides to the entries
+        // ledger with the fill, so the closed trade keeps it; the paper ledger
+        // has carried `entry_reason` from the start.
+        crate::helpers::metrics::stash_entry_reason(&self.name, token.as_str(), &why);
         StrategySignal::Entry {
             params: Self::order(ctx, token, b.price, b.shares, fee_bps, ghost),
             pair_params: None,
@@ -1339,6 +1346,15 @@ mod tests {
             live: true, schedule: vec![ScheduleWindow { days: (1..=7).collect(), start: "00:00".into(), end: "24:00".into() }], ..Default::default()
         });
         assert!(matches!(strat.evaluate_entry(&ctx(asset, dc)).await.unwrap(), StrategySignal::Entry { .. }), "inside the schedule");
+    }
+
+    /// [E124] A refusal's log throttle is per market: two coins turned away in
+    /// the same window both log, and the same coin logs once per window.
+    #[test]
+    fn refusal_throttles_are_per_market() {
+        assert!(throttle_ok("e124-script#buy-refused#tok-a", 300));
+        assert!(throttle_ok("e124-script#buy-refused#tok-b", 300), "another market is not throttled by the first");
+        assert!(!throttle_ok("e124-script#buy-refused#tok-a", 300), "the same market is");
     }
 
     fn buy(price: Decimal, shares: Decimal, ask: Decimal, depth: Decimal, paper: bool, exposure: Decimal) -> Result<CheckedBuy, String> {

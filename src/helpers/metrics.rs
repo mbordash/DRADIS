@@ -78,6 +78,55 @@ fn take_entry_signals_json(strategy: &str, token_id: &str) -> Option<String> {
     reg.remove(&scoped_stash_key(strategy, token_id)).or_else(|| reg.remove(token_id))
 }
 
+/// [E124] The reason a viper gave for an entry it is about to send, keyed by
+/// strategy and token, drained onto the `entries` row when the fill is
+/// recorded (`db::record_entry_db`, which every venue loop reaches through
+/// [`record_entry`]). The trade row written at exit carries only the exit
+/// reason, so until now the entry's own account of itself (for a scripted
+/// viper its `reason` string: the prices it saw, how long a bid had held,
+/// seconds to close) was lost the moment the position closed, and questions
+/// about entry quality could only be asked of the last day of logs.
+/// Each record carries the sequence number of its stash, so the bound can
+/// evict the oldest signal rather than every signal: clearing the map could
+/// drop the reason of an entry whose order is in flight at that moment.
+fn entry_reason_stash() -> &'static std::sync::Mutex<(u64, std::collections::HashMap<String, (u64, String)>)> {
+    static REG: std::sync::OnceLock<std::sync::Mutex<(u64, std::collections::HashMap<String, (u64, String)>)>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new((0, std::collections::HashMap::new())))
+}
+
+const ENTRY_REASON_STASH_CAP: usize = 256;
+
+/// Stash `reason` for `strategy`'s next entry on `token_id`. An entry that is
+/// refused or never fills leaves its record here until the next signal on the
+/// token overwrites it; the map is bounded so a viper that signals on many
+/// tokens without filling cannot grow it without limit, and the oldest record
+/// goes first when it is full.
+pub fn stash_entry_reason(strategy: &str, token_id: &str, reason: &str) {
+    let mut g = match entry_reason_stash().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let (seq, reg) = &mut *g;
+    let key = scoped_stash_key(strategy, token_id);
+    if reg.len() >= ENTRY_REASON_STASH_CAP && !reg.contains_key(&key) {
+        if let Some(oldest) = reg.iter().min_by_key(|(_, (s, _))| *s).map(|(k, _)| k.clone()) {
+            reg.remove(&oldest);
+        }
+    }
+    *seq += 1;
+    reg.insert(key, (*seq, reason.to_string()));
+}
+
+/// Take (and remove) the stashed reason for `strategy`'s entry on `token_id`.
+pub(crate) fn take_entry_reason(strategy: &str, token_id: &str) -> Option<String> {
+    let mut g = match entry_reason_stash().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    g.1.remove(&scoped_stash_key(strategy, token_id)).map(|(_, r)| r)
+}
+
 /// Records a completed trade to the SQLite database.
 ///
 /// `asset` — lowercase crypto symbol, e.g. `"btc"`.  Drives the SQLite pool selection.
@@ -272,6 +321,36 @@ pub async fn lookup_entry_price_from_csv(token_id_str: &str) -> Option<Decimal> 
     lookup_entry_from_csv(token_id_str).await.map(|(price, _)| price)
 }
 
+
+#[cfg(test)]
+mod entry_reason_stash_tests {
+    use super::{stash_entry_reason, take_entry_reason, ENTRY_REASON_STASH_CAP};
+
+    /// One test, sequenced: the stash is a process global shared with every
+    /// other test that stashes, so the keys here are its own and the phases
+    /// run in order. A second stash on a key replaces the first; a take drains
+    /// once; another strategy's key is not touched; at the bound the oldest
+    /// record is evicted and the newest kept.
+    #[test]
+    fn a_reason_is_replaced_drained_once_and_the_oldest_goes_first() {
+        stash_entry_reason("Script:ers", "tok-1", "first");
+        stash_entry_reason("Script:ers", "tok-1", "second");
+        stash_entry_reason("Script:ers-other", "tok-1", "theirs");
+        assert_eq!(take_entry_reason("Script:ers", "tok-1").as_deref(), Some("second"));
+        assert_eq!(take_entry_reason("Script:ers", "tok-1"), None, "drained once");
+        assert_eq!(take_entry_reason("Script:ers-other", "tok-1").as_deref(), Some("theirs"));
+
+        stash_entry_reason("Script:ers", "oldest", "goes first");
+        for i in 0..ENTRY_REASON_STASH_CAP + 8 {
+            stash_entry_reason("Script:ers", &format!("fill-{i}"), "filler");
+        }
+        assert_eq!(take_entry_reason("Script:ers", "oldest"), None, "evicted at the bound");
+        assert_eq!(take_entry_reason("Script:ers", &format!("fill-{}", ENTRY_REASON_STASH_CAP + 7)).as_deref(), Some("filler"), "the newest survives");
+        for i in 0..ENTRY_REASON_STASH_CAP + 7 {
+            take_entry_reason("Script:ers", &format!("fill-{i}"));
+        }
+    }
+}
 
 #[cfg(test)]
 mod realised_pnl_tests {

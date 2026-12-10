@@ -3121,6 +3121,7 @@ mod refusal_ledger_tests {
             ghost,
             fees: None,
             intent_id: None,
+            entry_reason: None,
         }
     }
 

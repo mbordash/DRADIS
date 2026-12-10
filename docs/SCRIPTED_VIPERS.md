@@ -185,6 +185,8 @@ fn exit(ctx, pos) {
 | `()` or `#{ hold: "why" }` | Sit out this tick. The reason shows on the viper card. |
 | `#{ buy: "yes" \| "no", price, shares, take_profit?, reason? }` | A taker buy. Paper fills at the ask, up to the size shown there. |
 
+The buy's `reason` is kept: a paper trade carries it as `entry_reason`, and a live fill writes it to the entries ledger, from where the closed trade shows it in the Tradelog under its exit reason and in the CSV export. Put the numbers you will want to ask about later in it (the price you saw, how long a condition had held, seconds to close), since the trade row otherwise records only how the position left.
+
 **What `exit(ctx, pos)` may return**
 
 | Return | Meaning |
