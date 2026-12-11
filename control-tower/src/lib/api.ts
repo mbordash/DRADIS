@@ -264,11 +264,15 @@ export async function getVipersStatus(asset?: string): Promise<ViperStatusRow[]>
  * DB per asset, so fetch each asset's export and merge them client-side
  * with a leading `asset` column (prepending to each line is quote-safe).
  */
-export async function downloadTradelogCsv(assets: string[]): Promise<void> {
+/** [E125] `simulated` adds the script vipers' closed paper rows (the engine
+ *  labels every row in the file's last column: empty, `ghost` or `paper`). */
+export async function downloadTradelogCsv(assets: string[], simulated = false): Promise<void> {
   const list = assets.length > 0 ? assets : ['btc'];
   const merged: string[] = [];
   for (const asset of list) {
-    const res = await fetch(withAsset(`${BASE}/api/trades/export`, asset), { cache: 'no-store' });
+    const base = withAsset(`${BASE}/api/trades/export`, asset);
+    const url = simulated ? `${base}${base.includes('?') ? '&' : '?'}simulated=1` : base;
+    const res = await fetch(url, { cache: 'no-store' });
     if (!res.ok) throw new Error(`GET /api/trades/export (${asset}) → ${res.status}`);
     const lines = (await res.text()).split('\n').filter(l => l.length > 0);
     if (merged.length === 0 && lines.length > 0) merged.push(`asset,${lines[0]}`);
@@ -278,7 +282,7 @@ export async function downloadTradelogCsv(assets: string[]): Promise<void> {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `dradis-tradelog-${new Date().toISOString().slice(0, 10)}.csv`;
+  a.download = `dradis-tradelog-${new Date().toISOString().slice(0, 10)}${simulated ? '-with-simulated' : ''}.csv`;
   a.click();
   URL.revokeObjectURL(url);
 }

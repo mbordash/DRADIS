@@ -173,6 +173,22 @@ pub async fn recent_where(pool: &SqlitePool, script: Option<&str>, asset: Option
         .fetch_all(pool).await.unwrap_or_default().iter().map(row).collect()
 }
 
+/// [E125] Every closed paper row, oldest first, for the Trade Log's CSV export.
+/// Not windowed: the export is the whole record, the way the real-trade export
+/// is, so a quiet script's rows are never pushed out by a busy one (B126 is
+/// about the live page, not the file). `asset` narrows to one coin of a shared
+/// database exactly as `recent_where` does; None is every row in the file.
+/// Each row comes with the ledger's `asset` column, the coin it is filed under.
+pub async fn closed_all(pool: &SqlitePool, asset: Option<&str>) -> Vec<(String, PaperRow)> {
+    sqlx::query(
+        "SELECT * FROM script_paper WHERE closed_at IS NOT NULL AND (?1 IS NULL OR asset = ?1)
+          ORDER BY closed_at ASC, id ASC"
+    )
+        .bind(asset)
+        .fetch_all(pool).await.unwrap_or_default()
+        .iter().map(|r| (r.get::<String, _>("asset"), row(r))).collect()
+}
+
 /// [E112] What the Trade Log's windowed read narrows the paper ledger to. A
 /// row's instant is when it closed, or when it opened while it is still open,
 /// the same instant the Trade Log files it under.
@@ -471,5 +487,33 @@ mod tests {
         assert!(holds_open("b103-c", now));
         assert!(!holds_open("b103-c", now + chrono::Duration::hours(24)));
         cache_remove("b103-c", "holdtest", 2);
+    }
+
+    /// [E125] The export reader returns every closed row, oldest first, with
+    /// the coin it is filed under, and leaves open rows and other coins out.
+    #[tokio::test]
+    async fn the_export_reader_returns_every_closed_row_oldest_first() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        crate::helpers::db::init_schema(&pool).await.expect("schema");
+        crate::helpers::db::run_migrations(&pool).await; // script_paper is a migration, not base schema
+        let now = Utc::now();
+        let mut a = row(0, "btc-open", Some(600), now); a.script = "exp".into(); a.market = "first".into();
+        let mut b = row(0, "btc-open", Some(600), now); b.script = "exp".into(); b.market = "second".into();
+        let mut c = row(0, "eth-open", Some(600), now); c.script = "exp".into(); c.market = "other coin".into();
+        let mut o = row(0, "btc-open", Some(600), now); o.script = "exp".into(); o.market = "still open".into();
+        let ida = insert(&pool, "btc", &a).await.unwrap();
+        let idb = insert(&pool, "btc", &b).await.unwrap();
+        let idc = insert(&pool, "eth", &c).await.unwrap();
+        insert(&pool, "btc", &o).await.unwrap();
+        // b closes before a: the file is in closing order, not insertion order.
+        assert!(close(&pool, idb, dec!(1), dec!(0), "settled", "h", Some(dec!(2.17))).await);
+        assert!(close(&pool, ida, dec!(0), dec!(0), "settled", "h", Some(dec!(-2.83))).await);
+        assert!(close(&pool, idc, dec!(1), dec!(0), "settled", "h", Some(dec!(2.17))).await);
+        let all = closed_all(&pool, None).await;
+        assert_eq!(all.iter().map(|(_, r)| r.market.as_str()).collect::<Vec<_>>(), ["second", "first", "other coin"]);
+        assert_eq!(all.iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>(), ["btc", "btc", "eth"]);
+        let btc = closed_all(&pool, Some("btc")).await;
+        assert_eq!(btc.len(), 2, "one coin of the shared file");
+        assert!(btc.iter().all(|(_, r)| r.closed_at.is_some()), "open rows are not exported");
     }
 }

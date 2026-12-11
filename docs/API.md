@@ -15,6 +15,7 @@ The engine serves a REST API on `:9000`; the Control Tower, OpenClaw and the MCP
 | `/api/pnl/history` | GET | P&L snapshots, `?hours=` window (default 24), `?limit=` points spread across it |
 | `/api/pnl/span` | GET | Oldest P&L snapshot timestamp, bounds the chart's range control |
 | `/api/trades` | GET | Recent completed trades |
+| `/api/trades/export` | GET | The complete trade record as CSV: the trade ledger's rows then the paper rows, each block oldest first (`?asset=` as `/api/trades`). Last column `simulated`: empty for a real trade, `ghost` for a ghost-mode or shadow-lane row, `paper` for a script viper's closed paper row; paper rows are added only with `?simulated=1` |
 | `/api/trades/stats` | GET | Trade count, wins, losses, realized P&L and fees; `?hours=` limits it to trades booked in that window (default lifetime) |
 | `/api/positions` | GET | Current open positions |
 | `/api/squadrons` | GET | List all active squadrons |

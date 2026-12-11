@@ -1057,41 +1057,98 @@ async fn get_gboost_planb_status(Query(q): Query<AssetQuery>) -> Response {
 
 /// GET /api/trades/export?asset=btc
 ///
+#[derive(Deserialize)]
+struct ExportQuery {
+    asset: Option<String>,
+    /// [E125] `1`/`true` adds the script vipers' closed paper rows, labeled
+    /// `paper` in the `simulated` column. Off, the file is the trade ledger
+    /// alone, as it always was.
+    #[serde(default, deserialize_with = "flag")]
+    simulated: Option<bool>,
+}
+
+/// A query flag written as `1`, `true`, `0`, `false` or left out.
+fn flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    let s: Option<String> = Option::deserialize(d)?;
+    Ok(s.map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")))
+}
+
+/// [E125] The export file: the trade ledger's rows (real and ghost, oldest
+/// first) then the paper rows (oldest first), one header, `simulated` last so
+/// a reader who knew the old columns finds them where they were.
+fn tradelog_csv(trades: &[db::TradeRow], paper: &[(String, crate::vipers::scripted::paper::PaperRow)]) -> String {
+    // Minimal CSV escaping: quote any field containing a comma or a quote.
+    // A line break inside a field is folded to a space first: a script's
+    // reason string is the author's to write and nothing sanitizes it, and the
+    // Control Tower prefixes every LINE of the file with an asset column, which
+    // would split a quoted multi-line field in two.
+    fn esc(s: &str) -> String {
+        let s = s.replace("\r\n", " ").replace(['\r', '\n'], " ");
+        if s.contains([',', '"']) {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        } else {
+            s
+        }
+    }
+    let mut csv = String::with_capacity((trades.len() + paper.len()) * 112 + 128);
+    csv.push_str("timestamp,strategy,market,side,entry_price,exit_price,shares,pnl_usdc,exit_reason,entry_reason,simulated\n");
+    for t in trades {
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{}\n",
+            esc(&t.ts), esc(&t.strategy), esc(&t.market), esc(&t.side),
+            esc(&t.entry_price), esc(&t.exit_price), esc(&t.shares),
+            esc(&t.pnl), esc(&t.reason), esc(t.entry_reason.as_deref().unwrap_or("")),
+            if t.ghost { "ghost" } else { "" },
+        ));
+    }
+    for (_, r) in paper {
+        let Some(closed) = r.closed_at else { continue };
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},paper\n",
+            esc(&closed.to_rfc3339()), esc(&format!("{}{}", crate::vipers::scripted::store::NAME_PREFIX, r.script)),
+            esc(&r.market), esc(&r.side), r.entry_price,
+            r.exit_price.map(|p| p.to_string()).unwrap_or_default(), r.shares,
+            r.pnl.map(|p| p.to_string()).unwrap_or_default(),
+            esc(r.exit_reason.as_deref().unwrap_or("")), esc(&r.entry_reason),
+        ));
+    }
+    csv
+}
+
 /// Full tradelog as a CSV download (oldest first) for tax reporting or
 /// offline review. Same per-asset DB selection as /api/trades.
-async fn export_trades(Query(q): Query<AssetQuery>) -> Response {
+///
+/// [E125] The last column, `simulated`, says what each row is: empty for a
+/// real trade, `ghost` for a ghost-mode or shadow-lane row of the trade ledger
+/// (always exported, as before, now labeled), `paper` for a script viper's
+/// paper trade. Paper rows come only with `?simulated=1`, the Trade Log's own
+/// Simulated choice, so a file pulled for tax prep without it holds no paper
+/// rows and the ledgers never mix unasked. A paper row's timestamp is when it
+/// closed, its strategy the script's ledger name (`Script:<name>`), and its
+/// reasons are the script's own, whole: a customer's long loss reason that the
+/// page truncates is why the column exists.
+async fn export_trades(Query(q): Query<ExportQuery>) -> Response {
     let Some(pool) = db::pool_for_opt_retry(q.asset.as_deref()).await else {
         log_pool_unavailable("GET /api/trades/export", q.asset.as_deref());
         return (StatusCode::SERVICE_UNAVAILABLE, "database not ready").into_response();
     };
     let trades = db::get_all_trades(&pool).await;
+    let paper = if q.simulated.unwrap_or(false) {
+        // A coin aliased into a shared database (Kalshi, US) narrows to its own
+        // rows; a database named directly exports every script's rows in it.
+        let scope = q.asset.as_deref().map(|a| a.trim().to_ascii_lowercase()).filter(|a| db::is_pool_alias(a));
+        crate::vipers::scripted::paper::closed_all(&pool, scope.as_deref()).await
+    } else {
+        Vec::new()
+    };
 
-    // Minimal CSV escaping: quote any field containing comma/quote/newline.
-    fn esc(s: &str) -> String {
-        if s.contains([',', '"', '\n', '\r']) {
-            format!("\"{}\"", s.replace('"', "\"\""))
-        } else {
-            s.to_string()
-        }
-    }
-
-    let mut csv = String::with_capacity(trades.len() * 96 + 128);
-    csv.push_str("timestamp,strategy,market,side,entry_price,exit_price,shares,pnl_usdc,exit_reason,entry_reason\n");
-    for t in &trades {
-        csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{}\n",
-            esc(&t.ts), esc(&t.strategy), esc(&t.market), esc(&t.side),
-            esc(&t.entry_price), esc(&t.exit_price), esc(&t.shares),
-            esc(&t.pnl), esc(&t.reason), esc(t.entry_reason.as_deref().unwrap_or("")),
-        ));
-    }
-
+    let csv = tradelog_csv(&trades, &paper);
     let filename = format!(
         "dradis-tradelog-{}{}.csv",
         q.asset.as_deref().map(|a| format!("{a}-")).unwrap_or_default(),
         chrono::Utc::now().format("%Y%m%d"),
     );
-    info!("📄 Tradelog export: {} trades → {}", trades.len(), filename);
+    info!("📄 Tradelog export: {} trades + {} paper rows → {}", trades.len(), paper.len(), filename);
     (
         [
             ("content-type", "text/csv; charset=utf-8".to_string()),
@@ -3539,6 +3596,88 @@ async fn patch_squadron_config(
             error!("Error applying patch for squadron {}: {}", id, e);
             (StatusCode::BAD_REQUEST, e.to_string()).into_response()
         },
+    }
+}
+
+#[cfg(test)]
+mod export_csv_tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    fn trade(reason: &str, ghost: bool) -> db::TradeRow {
+        db::TradeRow {
+            ts: "2026-12-10T06:45:15+00:00".into(), strategy: "Script:my_closing_sniper".into(),
+            market: "BTC price up in next 15 mins? — Target Price: $48,689.35".into(), side: "NO".into(),
+            entry_price: "0.9810".into(), exit_price: "0".into(), shares: "11.00".into(), pnl: "-10.805300".into(),
+            reason: reason.into(), venue: Some("kalshi".into()), market_class: Some("crypto".into()),
+            underlying: Some("btc".into()), ghost, fees: Some("0.0143".into()),
+            intent_id: None, entry_reason: Some("no favorite at 0.9810, bid held above 0.94 for 147s, 127s to close".into()),
+        }
+    }
+
+    fn paper(exit_reason: &str, closed: bool) -> (String, crate::vipers::scripted::paper::PaperRow) {
+        let now = chrono::Utc::now();
+        ("btc".into(), crate::vipers::scripted::paper::PaperRow {
+            id: 7, script: "sniper_stop_oracle".into(), squadron_id: "btc-open".into(), condition_id: "KX".into(),
+            token_id: "KX#no".into(), market: "BTC price up in next 15 mins? — Target Price: $48,689.35".into(), side: "NO".into(),
+            opened_at: now, close_time: Some(now), entry_price: dec!(0.981), shares: dec!(5), entry_fee: dec!(0.0065),
+            take_profit: None, entry_reason: "no favorite at 0.9810, bid held above 0.94 for 147s, 127s to close".into(),
+            script_hash: "543f581c".into(), closed_at: closed.then_some(now), exit_price: Some(dec!(0)), exit_fee: Some(dec!(0)),
+            exit_reason: Some(exit_reason.into()), close_hash: Some("543f581c".into()), pnl: Some(dec!(-4.91152365)),
+        })
+    }
+
+    /// [E125] One header, the old columns where they were, `simulated` last;
+    /// a real row leaves it empty, a ghost row says so, a paper row is labeled
+    /// and carries the script's whole reason, quoted when it holds a comma.
+    #[test]
+    fn the_file_labels_each_row_and_keeps_long_reasons_whole() {
+        let long = "stop: bid 0.5000 depth 656.35 oracle-strike -0.005943 vel 0.01000000 158s left, held 127s, \"quoted\" and long enough that the page would have cut it";
+        let csv = tradelog_csv(&[trade("Settlement (lost — cash settled)", false), trade("Settlement (lost — cash settled)", true)], &[paper(long, true), paper("never written", false)]);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines[0], "timestamp,strategy,market,side,entry_price,exit_price,shares,pnl_usdc,exit_reason,entry_reason,simulated");
+        assert_eq!(lines.len(), 4, "two ledger rows and one closed paper row; the open paper row is not a trade yet");
+        // The entry reason holds commas, so it is quoted; the real row's last column is empty after it.
+        assert!(lines[1].ends_with("127s to close\","), "real row: simulated column empty\n{}", lines[1]);
+        assert!(lines[2].ends_with(",ghost"), "ghost row labeled\n{}", lines[2]);
+        assert!(lines[3].starts_with("20") && lines[3].contains(",Script:sniper_stop_oracle,"), "paper row at its close time under the ledger name\n{}", lines[3]);
+        assert!(lines[3].ends_with(",paper"));
+        // The quoted reason survives whole: a comma and quotes inside, doubled quotes outside.
+        let expect = format!("\"{}\"", long.replace('"', "\"\""));
+        assert!(lines[3].contains(&expect), "{}", lines[3]);
+    }
+
+    /// [E125] A reason with a line break stays on one line of the file: the
+    /// Control Tower prefixes every line with an asset column, so a quoted
+    /// multi-line field would come apart there.
+    #[test]
+    fn a_line_break_in_a_reason_does_not_break_the_row() {
+        let csv = tradelog_csv(&[trade("stop\nsecond line\r\nthird", false)], &[paper("exit\nwith a break", true)]);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 3, "header, one ledger row, one paper row\n{csv}");
+        assert!(lines[1].contains(",stop second line third,"), "{}", lines[1]);
+        assert!(lines[2].contains(",exit with a break,"), "{}", lines[2]);
+    }
+
+    /// [E125] Without paper rows the file is the old one plus the label column.
+    #[test]
+    fn without_paper_rows_every_row_has_the_eleven_columns() {
+        let csv = tradelog_csv(&[trade("Settlement (won — cash settled)", false)], &[]);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 2);
+        // The reason fields are quoted (commas inside), so count columns outside quotes.
+        let cols = |l: &str| { let mut n = 1; let mut q = false; for c in l.chars() { match c { '"' => q = !q, ',' if !q => n += 1, _ => {} } } n };
+        assert_eq!(cols(lines[0]), 11);
+        assert_eq!(cols(lines[1]), 11, "{}", lines[1]);
+    }
+
+    #[test]
+    fn the_simulated_flag_reads_the_usual_spellings() {
+        for (q, want) in [("simulated=1", Some(true)), ("simulated=true", Some(true)), ("simulated=0", Some(false)), ("simulated=no", Some(false)), ("", None), ("asset=btc", None)] {
+            let uri: axum::http::Uri = format!("http://x/api/trades/export?{q}").parse().unwrap();
+            let p: axum::extract::Query<ExportQuery> = axum::extract::Query::try_from_uri(&uri).unwrap();
+            assert_eq!(p.simulated, want, "{q}");
+        }
     }
 }
 

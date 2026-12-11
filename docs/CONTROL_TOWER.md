@@ -16,7 +16,7 @@ DRADIS ships with a real-time web dashboard called **Control Tower** built on Ne
 | **Open Positions** | In-flight positions with entry time, side (YES/NO/UP/DOWN in correct color), entry price, shares |
 | **Telemetry**      | Live Raptor macro cards — **Tide** (ETF premium, institutional pulse), **Horizon** (TradFi velocity, VIX proxy), greyed outside US market hours |
 | **Markets**        | Browse the venue's live markets, open one and see its book beside the engine's own read of it: every Viper's verdict, the FairValue model reading, the bookmaker line. **Take the Helm** from there |
-| **Trade Log**      | Last N completed trades with strategy, side, entry/exit prices, shares, P&L, exit reason         |
+| **Trade Log**      | Last N completed trades with strategy, side, entry/exit prices, shares, P&L, exit and entry reasons; long cells copy whole on a click. Export CSV downloads the complete record; with Simulated shown it includes the script vipers' paper rows, labeled in the file's last column |
 | **CAG Registry**   | Active squadrons with market, state, deployed time, and **+ Deploy** button                      |
 | **Console**        | The engine's recent log, filtered by level, with **Copy visible** and a **Support bundle** button that saves one text file (version, venue, squadrons, every Viper's holding reason and refusal ledger, the live risk knobs, the log) to attach to a support request. It reads no credentials |
 | **AI Actions**     | Full audit trail of LLM-proposed config changes — status lifecycle, delta %, tier, outcome score — with inline apply/reject for pending proposals |

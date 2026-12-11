@@ -162,15 +162,60 @@ function truncate(s: string, n: number) {
   return s.length > n ? s.slice(0, n) + '…' : s;
 }
 
+/** A cell that shows the start of a long text and the whole of it on hover.
+ *
+ *  [E125] One click copies the whole text. The tooltip cannot be selected (it
+ *  would flicker under the pointer), so a customer whose script writes a long
+ *  loss reason had no way to lift it off the page: a copy of the cell gave the
+ *  truncated start and nothing more. The cell says "copied" for a moment so the
+ *  click is seen to have done something. */
+/** Put `text` on the clipboard; true when something took it. The async
+ *  clipboard needs a secure context (the AMI serves https; a LAN box on plain
+ *  http has no `navigator.clipboard`), so a hidden textarea and the legacy
+ *  copy command stand in before giving up. */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); return true; }
+  } catch { /* fall through to the legacy path */ }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 function TipCell({ full, maxChars, className = '' }: { full: string; maxChars: number; className?: string }) {
+  const [copied, setCopied] = useState(false);
   if (full.length <= maxChars) return <span className={className}>{full}</span>;
+  const [failed, setFailed] = useState(false);
+  const flash = (set: (v: boolean) => void) => { set(true); setTimeout(() => set(false), 1200); };
+  const copy = async () => {
+    if (await copyText(full)) flash(setCopied); else flash(setFailed);
+  };
   return (
     <span className="relative group inline-block">
-      <span className={`border-b border-dotted border-gray-600 cursor-help ${className}`}>
-        {truncate(full, maxChars)}
-      </span>
+      <button
+        type="button"
+        onClick={copy}
+        aria-label={`Copy: ${full}`}
+        className={`border-b border-dotted border-gray-600 cursor-copy text-left ${className}`}
+      >
+        {copied ? <span className="text-teal-300">copied</span>
+          : failed ? <span className="text-amber-400">copy unavailable</span>
+          : truncate(full, maxChars)}
+      </button>
       <span className="pointer-events-none select-none absolute z-50 bottom-full left-0 mb-1.5 w-max max-w-xs rounded-md px-2.5 py-1.5 bg-[#1e1e35] border border-[#2e2e4e] text-gray-200 text-[11px] font-mono leading-snug shadow-lg shadow-black/60 opacity-0 group-hover:opacity-100 transition-opacity duration-100 whitespace-pre-wrap break-words">
         {full}
+        <span className="block mt-1 text-[10px] text-gray-500">click the cell to copy</span>
       </span>
     </span>
   );
@@ -483,15 +528,20 @@ interface Props {
 }
 
 /** Download the complete trade history (all assets) as one CSV — tax
- *  reporting / offline review. A trade record, not a tax document. */
-function ExportCsvButton({ assets }: { assets: string[] }) {
+ *  reporting / offline review. A trade record, not a tax document.
+ *
+ *  [E125] The file follows the Simulated choice: shown, the script vipers'
+ *  closed paper rows ride along, labeled `paper` in the last column with their
+ *  whole entry and exit reasons; hidden, the file is the trade ledger alone,
+ *  as before. Ghost rows were always in the file and are now labeled. */
+function ExportCsvButton({ assets, simulated }: { assets: string[]; simulated: boolean }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(false);
 
   const run = async () => {
     setBusy(true);
     setErr(false);
-    try { await downloadTradelogCsv(assets); }
+    try { await downloadTradelogCsv(assets, simulated); }
     catch { setErr(true); }
     finally { setBusy(false); }
   };
@@ -500,10 +550,12 @@ function ExportCsvButton({ assets }: { assets: string[] }) {
     <button
       onClick={run}
       disabled={busy}
-      title="Download the complete trade history (all assets, all filters ignored) as CSV. A trade record for tax prep or review — not a tax document; cost-basis treatment is your accountant's call."
+      title={simulated
+        ? "Download the complete trade history (all assets, all filters ignored) as CSV, with every script's closed paper rows labeled 'paper' in the last column and their whole reasons. Hide Simulated to export the money ledger alone. Not a tax document; cost-basis treatment is your accountant's call."
+        : "Download the complete trade history (all assets, all filters ignored) as CSV: the money ledger, ghost rows labeled. Show Simulated to add the script vipers' paper rows. A trade record for tax prep or review — not a tax document; cost-basis treatment is your accountant's call."}
       className="px-2.5 py-1 rounded-lg text-xs font-mono border border-[#1e1e32] text-gray-500 hover:text-gray-300 hover:border-indigo-500/40 transition-colors disabled:opacity-40"
     >
-      {busy ? 'Exporting…' : err ? '⚠ Export failed — retry' : '⬇ Export CSV'}
+      {busy ? 'Exporting…' : err ? '⚠ Export failed — retry' : simulated ? '⬇ Export CSV (+ simulated)' : '⬇ Export CSV'}
     </button>
   );
 }
@@ -987,7 +1039,7 @@ export default function TradelogPage({ availableAssets }: Props) {
               <span className={refreshing ? 'inline-block animate-spin' : 'inline-block'}>⟳</span>
               <span className="ml-1">{refreshing ? 'Refreshing…' : 'Refresh quotes'}</span>
             </button>
-            <ExportCsvButton assets={assets} />
+            <ExportCsvButton assets={assets} simulated={showSim} />
             <span className="text-xs font-mono text-gray-600" title="Rows on this page: one page of the window's completed rows, plus every open position.">
               {isLoading ? 'Loading…' : `${filtered.length} rows on page ${pageIndex}`}
               {windowRows !== null && !isLoading && ` · ${windowRows} in the window`}
