@@ -542,7 +542,7 @@ pub fn operator_exit_reason(kind: OperatorExit, price: Decimal, sold: Decimal, o
 /// [B145] The filing scope for a Close Now booking: the shard the request
 /// names, with the market class and underlying recovered from the ledger (the
 /// open_positions row being closed first, then this market's entries and
-/// trades rows; see `db::filing_scope_for_market`). Until 2.0.1 the row was
+/// trades rows; see `db::filing_scope_for_market`). Before 2.0.0 the row was
 /// filed under the shard alone with class and underlying NULL, so the E91
 /// auto-scaler, which reads only classified rows, never saw an operator exit:
 /// on production nine Anchor wins closed by hand were missing from its record
