@@ -560,12 +560,11 @@ impl KalshiVenue {
     }
 }
 
-/// Random v4-style UUID for client_order_id idempotency (no new dep — derived
-/// from two `getrandom`-backed u64s via the `rsa` crate's rand_core).
+/// Random v4-style UUID for client_order_id idempotency, from two OS-random
+/// u64s (`getrandom`, already in the tree under `rsa`).
 fn uuid_v4() -> String {
-    use rsa::rand_core::RngCore;
-    let mut rng = rsa::rand_core::OsRng;
-    let (a, b) = (rng.next_u64(), rng.next_u64());
+    let word = || getrandom::u64().expect("OS randomness unavailable");
+    let (a, b) = (word(), word());
     let bytes = [a.to_be_bytes(), b.to_be_bytes()].concat();
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-4{:01x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",

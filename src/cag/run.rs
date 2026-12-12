@@ -422,7 +422,7 @@ where
             yes_fee_bps:       hourly_yes_fee_rate,
             no_fee_bps:        hourly_no_fee_rate,
         };
-        let mut squadron_raptors = SquadronRaptors::full(
+        let squadron_raptors = SquadronRaptors::full(
             raptor_signals.oracle.clone(),
             raptor_signals.velocity.clone(),
             raptor_signals.drift.clone(),

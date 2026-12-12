@@ -37,8 +37,8 @@ use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::pss::SigningKey;
 use rsa::sha2::Sha256;
-use rsa::signature::{RandomizedSigner, SignatureEncoding};
-use rsa::RsaPrivateKey;
+use rsa::signature::{SignatureEncoding, Signer};
+use rsa::PrivateKey;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -64,8 +64,8 @@ impl KalshiAuth {
     /// Accepts both PKCS#8 (`-----BEGIN PRIVATE KEY-----`, what Kalshi's key
     /// generator downloads) and PKCS#1 (`-----BEGIN RSA PRIVATE KEY-----`).
     pub fn new(key_id: String, private_key_pem: &str) -> Result<Self> {
-        let key = RsaPrivateKey::from_pkcs8_pem(private_key_pem)
-            .or_else(|_| RsaPrivateKey::from_pkcs1_pem(private_key_pem))
+        let key = PrivateKey::from_pkcs8_pem(private_key_pem)
+            .or_else(|_| PrivateKey::from_pkcs1_pem(private_key_pem))
             .context("Kalshi private key: not valid PKCS#8 or PKCS#1 PEM")?;
         Ok(Self {
             key_id,
@@ -133,9 +133,8 @@ impl KalshiAuth {
     ) -> [(String, String); 3] {
         let path_no_query = path.split('?').next().unwrap_or(path);
         let msg = format!("{ts_ms}{}{path_no_query}", method.to_uppercase());
-        let sig = self
-            .signing_key
-            .sign_with_rng(&mut rsa::rand_core::OsRng, msg.as_bytes());
+        // PSS salt from the OS RNG inside the crate (rsa 0.10 `getrandom` feature).
+        let sig = self.signing_key.sign(msg.as_bytes());
         [
             ("KALSHI-ACCESS-KEY".to_string(), self.key_id.clone()),
             ("KALSHI-ACCESS-TIMESTAMP".to_string(), ts_ms.to_string()),
@@ -156,9 +155,9 @@ mod tests {
     use rsa::pss::VerifyingKey;
     use rsa::signature::Verifier;
 
-    fn test_auth() -> (KalshiAuth, RsaPrivateKey) {
+    fn test_auth() -> (KalshiAuth, PrivateKey) {
         // 2048-bit keygen is slow in debug builds but fine for a unit test.
-        let key = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        let key = PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
         let pem = key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).unwrap();
         (KalshiAuth::new("test-key-id".into(), &pem).unwrap(), key)
     }
