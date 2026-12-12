@@ -45,7 +45,7 @@ function NeedsLine({ name }: { name: string }) {
     const [raptor, field] = entry.split('.');
     const r = raptors?.raptors.find((x) => x.name === raptor);
     const s = r?.status;
-    const provided = !!s && s.healthy && !s.stale && !s.over_budget && (!field || field in s.fields);
+    const provided = !!s && !s.paused && s.healthy && !s.stale && !s.over_budget && (!field || field in s.fields);
     const label = r?.manifest.display_name ?? raptor;
     const why = !r ? 'no such raptor on this instance' : raptorWhy(s, field);
     return { entry, label: field ? `${label}.${field}` : label, provided, why };

@@ -539,6 +539,20 @@ pub fn operator_exit_reason(kind: OperatorExit, price: Decimal, sold: Decimal, o
     }
 }
 
+/// [B145] The filing scope for a Close Now booking: the shard the request
+/// names, with the market class and underlying recovered from the ledger (the
+/// open_positions row being closed first, then this market's entries and
+/// trades rows; see `db::filing_scope_for_market`). Until 2.0.1 the row was
+/// filed under the shard alone with class and underlying NULL, so the E91
+/// auto-scaler, which reads only classified rows, never saw an operator exit:
+/// on production nine Anchor wins closed by hand were missing from its record
+/// and from every per-underlying figure (2026-12-12).
+async fn close_now_scope(pool: &sqlx::SqlitePool, req: &ManualExitRequest) -> crate::state::TradeScope {
+    let mut scope = db::filing_scope_for_market(pool, &req.market).await;
+    scope.shard = req.asset.clone();
+    scope
+}
+
 /// Request body for manual "Return to Base" exit.
 ///
 /// POST /api/positions/manual-exit
@@ -2122,7 +2136,7 @@ async fn manual_exit(
         info!("👻 Close Now (ghost): {} shares | entry ${:.4} → bid ${:.4} | simulated P&L ${:.4} (net of ${:.4} fees)",
               shares, entry_price, bid, booking.pnl, booking.fees);
 
-        let mut scope = crate::state::TradeScope::shard_only(&req.asset);
+        let mut scope = close_now_scope(&pool, &req).await;
         scope.ghost = true;
         metrics::record_trade(
             &scope, booking.fees, req.strategy.clone(), req.market.clone(), req.side.clone(),
@@ -2218,10 +2232,10 @@ async fn manual_exit(
           if partial { "PARTIAL" } else { "closed" },
           fill.filled, shares, entry_price, fill.price, booking.pnl, booking.fees);
 
-    // A manual exit knows which book to write to but nothing about the market's
-    // taxonomy: file it under the shard and leave the rest NULL.
+    // [B145] Filed with the class and underlying the ledger already holds for
+    // this market, so the auto-scaler and the per-underlying figures see it.
     metrics::record_trade(
-        &crate::state::TradeScope::shard_only(&req.asset),
+        &close_now_scope(&pool, &req).await,
         booking.fees,
         req.strategy.clone(),
         req.market.clone(),

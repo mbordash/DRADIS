@@ -31,12 +31,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import useSWR from 'swr';
 import {
-  checkRaptorImport, deleteRaptor, exportRaptor, fetchOnceRaptor, getRaptor, getRaptorTemplates,
-  importRaptorBundle, listRaptors, resetRaptorState, saveRaptor, validateRaptor,
+  checkRaptorImport, deleteRaptor, exportRaptor, fetchOnceRaptor, getRaptor, getRaptorSettings, getRaptorTemplates,
+  importRaptorBundle, listRaptors, patchRaptorSettings, resetRaptorState, saveRaptor, validateRaptor,
 } from '@/lib/api';
 import type {
   RaptorBundle, RaptorField, RaptorFieldType, RaptorFetchOnce, RaptorImportCheck, RaptorList, RaptorListItem,
-  RaptorManifest, RaptorParam, RaptorParamType, RaptorTemplate,
+  RaptorManifest, RaptorParam, RaptorParamType, RaptorSettingsPatch, RaptorSettingsView, RaptorTemplate,
 } from '@/lib/types';
 import { putCredentials } from '@/lib/setupApi';
 import { raptorBadge } from '@/lib/raptorBadge';
@@ -59,7 +59,7 @@ const DEFAULT_RESPONSE_BYTES = 262_144;
 const MAX_RESPONSE_BYTES = 1_048_576;
 const MAX_FILE_BYTES = 128 * 1024;
 
-type Tab = 'script' | 'fetch' | 'health' | 'reference';
+type Tab = 'script' | 'settings' | 'fetch' | 'health' | 'reference';
 
 interface FieldEntry { id: number; name: string; f: RaptorField }
 interface ParamEntry { id: number; name: string; p: RaptorParam }
@@ -310,7 +310,7 @@ function ManifestForm({ draft, setDraft, limits, disabled }: {
 
       <div className="space-y-2">
         <div className="flex items-center justify-between">
-          <label className={labelCls}>Parameters (read as ctx.params.&lt;name&gt;; the defaults are the values in force)</label>
+          <label className={labelCls}>Parameters (read as ctx.params.&lt;name&gt;; these are the script&apos;s defaults, the Settings tab sets the values in force)</label>
           <button type="button" className={btnPlain} disabled={disabled}
                   onClick={() => {
                     let i = draft.params.length + 1;
@@ -398,7 +398,7 @@ function SecretSetter({ name, set, onSaved }: { name: string; set: boolean; onSa
   );
 }
 
-function HealthPanel({ item, onChanged }: { item: RaptorListItem; onChanged: () => void }) {
+function HealthPanel({ item }: { item: RaptorListItem }) {
   const s = item.status;
   const badge = raptorBadge(s);
   if (!s) return <p className="text-xs font-mono text-gray-500">No health row yet. It appears within a second of saving.</p>;
@@ -414,19 +414,19 @@ function HealthPanel({ item, onChanged }: { item: RaptorListItem; onChanged: () 
       </div>
       <table className="w-full text-[11px]"><tbody>
         {row('last sample', s.fetched_at ? `${new Date(s.fetched_at).toLocaleString()} (${ago(s.feed_age_secs)})` : 'none yet')}
-        {row('next poll', next === 0 ? 'now' : `in ${next}s (every ${s.poll_secs}s)`)}
+        {row('next poll', s.paused ? 'paused on the Settings tab' : next === 0 ? 'now' : `in ${next}s (every ${s.poll_secs}s)`)}
         {row('requests today', `${s.used_today} of ${s.cap} (UTC day)`)}
         {row('last status', s.last_status ?? '—')}
         {row('last answer', s.elapsed_ms != null ? `${s.elapsed_ms} ms` : '—')}
-        {row('secret', s.secret_name ? `${s.secret_name}: ${s.secret_set ? 'set' : 'NOT SET in Setup; requests go without it'}` : 'none declared')}
+        {row('secret', s.secret_name ? `${s.secret_name}: ${s.secret_set ? 'set' : `NOT SET; requests go without it. Set it on the ${s.secret_name.startsWith('RAPTOR_') ? 'Settings tab' : 'Setup page'}`}` : 'none declared')}
         {row('failures in a row', s.consecutive_failures)}
         {row('polls since start', s.polls)}
         {s.last_error && row('last error', <span className="text-red-300">{s.last_error}{s.last_error_at ? ` (${new Date(s.last_error_at).toLocaleTimeString()})` : ''}</span>)}
       </tbody></table>
-      {s.secret_name && (
-        s.secret_name.startsWith('RAPTOR_')
-          ? <SecretSetter name={s.secret_name} set={s.secret_set} onSaved={onChanged} />
-          : <p className="text-[10px] text-gray-500">{s.secret_name} is a Setup raptor key: set it on the Setup page.</p>
+      {s.secret_name && !s.secret_set && (
+        <p className="text-[10px] text-amber-300">
+          {s.secret_name.startsWith('RAPTOR_') ? 'Set the secret on the Settings tab.' : `${s.secret_name} is a Setup raptor key: set it on the Setup page.`}
+        </p>
       )}
       <div>
         <p className={labelCls}>Published fields (what vipers read now{s.stale ? ', marked stale so they read ()' : ''})</p>
@@ -442,6 +442,223 @@ function HealthPanel({ item, onChanged }: { item: RaptorListItem; onChanged: () 
           </ul>
         </div>
       )}
+    </div>
+  );
+}
+
+
+// ── Settings ──────────────────────────────────────────────────────────────────
+
+/** [E127] The operator's settings for a saved raptor, the way a scripted
+ *  viper has its Settings tab: pause, the secret, the interval and daily cap
+ *  in force, and parameter values over the manifest defaults. All of it is
+ *  kept apart from the manifest (`<name>.settings.json` beside the script),
+ *  so a community update that replaces the script keeps it. The secret goes
+ *  to the managed secrets file as before; this is its front door. */
+function SettingsPanel({ item, onChanged }: { item: RaptorListItem; onChanged: () => void }) {
+  const name = item.name;
+  const m = item.manifest;
+  const [view, setView] = useState<RaptorSettingsView | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [poll, setPoll] = useState('');
+  const [cap, setCap] = useState('');
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState<'save' | 'pause' | null>(null);
+  const [problems, setProblems] = useState<string[] | null>(null);
+
+  // What the inputs show: the override where there is one, else the manifest
+  // value. Keyed on content so a background list refresh cannot wipe typing.
+  const settingsKey = JSON.stringify(item.settings ?? null);
+  const seed = (v: RaptorSettingsView) => {
+    setPoll(v.settings.poll_secs == null ? '' : String(v.settings.poll_secs));
+    setCap(v.settings.daily_request_cap == null ? '' : String(v.settings.daily_request_cap));
+    const next: Record<string, string> = {};
+    for (const [k, p] of Object.entries(m.params ?? {})) {
+      const o = v.settings.params?.[k];
+      next[k] = o === undefined || o === null ? num(p.default) : num(o);
+    }
+    setValues(next);
+  };
+  useEffect(() => {
+    let live = true;
+    getRaptorSettings(name)
+      .then((v) => { if (!live) return; setView(v); setLoadError(null); seed(v); })
+      .catch((e) => { if (live) setLoadError(problemsOf(e).join('; ')); });
+    return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [name, item.version, settingsKey]);
+
+  if (loadError) return <p className="text-xs font-mono text-red-300">Could not load the settings: {loadError}</p>;
+  if (!view) return <p className="text-xs font-mono text-gray-500">Loading…</p>;
+
+  const s = view.settings;
+  const f = view.in_force;
+  const lim = view.limits;
+  const paramDefault = (k: string) => num(m.params?.[k]?.default);
+
+  /** The patch the inputs amount to: only what differs from the saved settings. */
+  const patch: RaptorSettingsPatch = {};
+  const pollTyped = poll.trim();
+  if (pollTyped === '' || Number(pollTyped) === lim.poll_default_secs) { if (s.poll_secs != null) patch.poll_secs = null; }
+  else if (String(s.poll_secs ?? '') !== pollTyped) patch.poll_secs = pollTyped;
+  const capTyped = cap.trim();
+  if (capTyped === '' || Number(capTyped) === lim.cap_max) { if (s.daily_request_cap != null) patch.daily_request_cap = null; }
+  else if (String(s.daily_request_cap ?? '') !== capTyped) patch.daily_request_cap = capTyped;
+  const params: Record<string, unknown | null> = {};
+  for (const [k, p] of Object.entries(m.params ?? {})) {
+    const typed = (values[k] ?? '').trim();
+    const override = s.params?.[k];
+    const isDefault = typed === paramDefault(k) || (p.type === 'string' ? false : typed === '');
+    if (isDefault) { if (override !== undefined && override !== null) params[k] = null; continue; }
+    if (override !== undefined && override !== null && num(override) === typed) continue;
+    params[k] = p.type === 'bool' ? typed === 'true' : typed;
+  }
+  if (Object.keys(params).length) patch.params = params;
+  const dirty = Object.keys(patch).length > 0;
+
+  const apply = async (p: RaptorSettingsPatch, what: 'save' | 'pause') => {
+    setBusy(what); setProblems(null);
+    try {
+      const v = await patchRaptorSettings(name, p);
+      setView(v); seed(v);
+      toast.success(`${m.display_name}: ${v.note ?? 'saved'}.`);
+      onChanged();
+    } catch (e) {
+      const list = problemsOf(e);
+      setProblems(list);
+      toast.error(`Not saved: ${list.length} problem${list.length === 1 ? '' : 's'}. Nothing changed.`);
+    } finally { setBusy(null); }
+  };
+
+  const secret = m.secret ?? null;
+  const st = item.status;
+  const ignored = Object.entries(f.ignored ?? {});
+
+  return (
+    <div className="space-y-5 text-xs font-mono">
+      {problems && (
+        <div className="rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-red-300 space-y-1">
+          {problems.map((p, i) => <div key={i} className="whitespace-pre-wrap">{p}</div>)}
+        </div>
+      )}
+
+      <div className="space-y-1.5">
+        <p className={labelCls}>Polling</p>
+        <div className="flex flex-wrap items-center gap-2">
+          <button className={s.paused ? btnPrimary : btnPlain} disabled={busy !== null}
+                  title={dirty ? 'Also saves the changes typed below' : undefined}
+                  onClick={() => apply({ ...patch, paused: !s.paused }, 'pause')}>
+            {busy === 'pause' ? '…' : s.paused ? 'Resume polling' : 'Pause polling'}
+          </button>
+          <span className="text-gray-500">
+            {s.paused
+              ? 'Paused: no requests leave the box, and vipers read () for this raptor. The script, its memory and these settings stay.'
+              : `Polling every ${f.poll_secs} s, up to ${f.daily_request_cap} requests a day${st ? ` (${st.used_today} so far today)` : ''}.`}
+          </span>
+        </div>
+      </div>
+
+      <div className="space-y-1.5">
+        <p className={labelCls}>Secret</p>
+        {!secret && <p className="text-gray-500">This raptor declares no secret; its requests carry no key.</p>}
+        {secret && !secret.name.startsWith('RAPTOR_') && (
+          <p className="text-gray-500">{secret.name} is a Setup raptor key: set it on the Setup page.</p>
+        )}
+        {secret && secret.name.startsWith('RAPTOR_') && (
+          <div className="space-y-1.5">
+            <p className="text-gray-400">
+              {secret.name} <span className={st?.secret_set ? 'text-teal-300' : 'text-amber-300'}>{st?.secret_set ? '· set' : '· NOT SET; requests go without it'}</span>
+              <span className="text-gray-600"> · sent as the {secret.header} header{secret.scheme ? ` (${secret.scheme})` : ''}</span>
+            </p>
+            <SecretSetter name={secret.name} set={!!st?.secret_set} onSaved={onChanged} />
+            <p className="text-[10px] text-gray-600">
+              Stored in the managed secrets file with the venue keys (admin session, as on Setup), carried in backups, sent on the next poll.
+              The value is never shown back and never reaches the script. Every raptor key is also listed under Setup › Signals › Raptor Secrets.
+            </p>
+          </div>
+        )}
+      </div>
+
+      <div className="space-y-2">
+        <p className={labelCls}>Cadence</p>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-[10px] text-gray-500 mb-1">Poll interval (s) · manifest {lim.poll_default_secs} s · at least {lim.poll_floor_secs} s, at most {lim.poll_max_secs} s</label>
+            <div className="flex items-center gap-2">
+              <input className={`${inputCls} max-w-[10rem]`} inputMode="numeric" value={poll} disabled={busy !== null}
+                     placeholder={String(lim.poll_default_secs)} aria-label="Poll interval in seconds" onChange={(e) => setPoll(e.target.value)} />
+              <button type="button" className={btnPlain} disabled={busy !== null || poll === ''} onClick={() => setPoll('')}>Use manifest</button>
+            </div>
+          </div>
+          <div>
+            <label className="block text-[10px] text-gray-500 mb-1">Daily request cap · manifest {lim.cap_max} · you may only go lower</label>
+            <div className="flex items-center gap-2">
+              <input className={`${inputCls} max-w-[10rem]`} inputMode="numeric" value={cap} disabled={busy !== null}
+                     placeholder={String(lim.cap_max)} aria-label="Daily request cap" onChange={(e) => setCap(e.target.value)} />
+              <button type="button" className={btnPlain} disabled={busy !== null || cap === ''} onClick={() => setCap('')}>Use manifest</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="space-y-2">
+        <p className={labelCls}>Parameters (read as ctx.params.&lt;name&gt;)</p>
+        {Object.keys(m.params ?? {}).length === 0 && <p className="text-gray-500">This raptor has no parameters. Add some on the Script tab to tune it without editing the code.</p>}
+        {Object.keys(m.params ?? {}).length > 0 && (
+          <table className="w-full text-[11px]">
+            <thead className="text-[10px] uppercase tracking-wide text-gray-500">
+              <tr><th className="text-left py-1 pr-3">Name</th><th className="text-left pr-3">Value in force</th><th className="text-left pr-3">Default</th><th className="text-left">Range</th></tr>
+            </thead>
+            <tbody>
+              {Object.entries(m.params ?? {}).sort(([a], [b]) => a.localeCompare(b)).map(([k, p]) => {
+                const overridden = s.params?.[k] !== undefined && s.params?.[k] !== null;
+                return (
+                  <tr key={k} className="border-t border-[#1e1e32] align-top">
+                    <td className="py-1.5 pr-3">
+                      <div className="text-gray-200">{k}{overridden && <span className="ml-1 text-[9px] uppercase text-indigo-300">set here</span>}</div>
+                      {p.description && <div className="text-[10px] text-gray-500">{p.description}</div>}
+                    </td>
+                    <td className="py-1.5 pr-3">
+                      {p.type === 'bool' ? (
+                        <select className={`${inputCls} max-w-[8rem]`} value={values[k] ?? 'false'} disabled={busy !== null} aria-label={`Value of ${k}`}
+                                onChange={(e) => setValues((v) => ({ ...v, [k]: e.target.value }))}>
+                          <option value="true">true</option><option value="false">false</option>
+                        </select>
+                      ) : (
+                        <input className={`${inputCls} max-w-[12rem]`} value={values[k] ?? ''} disabled={busy !== null} aria-label={`Value of ${k}`}
+                               inputMode={p.type === 'string' ? 'text' : 'decimal'} onChange={(e) => setValues((v) => ({ ...v, [k]: e.target.value }))} />
+                      )}
+                    </td>
+                    <td className="py-1.5 pr-3 text-gray-400">
+                      {paramDefault(k) === '' ? <span className="text-gray-600">(empty)</span> : paramDefault(k)}
+                      {(values[k] ?? '') !== paramDefault(k) && (
+                        <button type="button" className="ml-2 text-[10px] text-gray-500 hover:text-gray-300 underline" disabled={busy !== null}
+                                onClick={() => setValues((v) => ({ ...v, [k]: paramDefault(k) }))}>use default</button>
+                      )}
+                    </td>
+                    <td className="py-1.5 text-gray-500">{p.type === 'bool' ? 'on / off' : p.type === 'string' ? 'text' : `${num(p.min) || '…'} to ${num(p.max) || '…'}`}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
+        {ignored.length > 0 && (
+          <div className="rounded border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-amber-300 space-y-0.5">
+            <div>Saved here but not in force under this version of the raptor (the default is used instead):</div>
+            {ignored.map(([k, why]) => <div key={k}>{k}: {why}</div>)}
+            <div className="text-[10px] text-amber-300/70">Save with the value cleared to drop one.</div>
+          </div>
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <button className={btnPrimary} disabled={busy !== null || !dirty} onClick={() => apply(patch, 'save')}>{busy === 'save' ? 'Saving…' : 'Save settings'}</button>
+        <button className={btnPlain} disabled={busy !== null || !dirty} onClick={() => seed(view)}>Revert</button>
+        <span className="text-[10px] text-gray-600">
+          Checked against the manifest before anything changes; in force at the next poll, no restart. The script&apos;s defaults on the Script tab are untouched.
+        </span>
+      </div>
     </div>
   );
 }
@@ -881,6 +1098,7 @@ export default function BuildRaptorPage() {
   const current = useMemo(() => list?.raptors.find((r) => r.name === selected), [list, selected]);
   const tabs: { id: Tab; label: string; needsSaved?: boolean }[] = [
     { id: 'script', label: 'Script' },
+    { id: 'settings', label: 'Settings', needsSaved: true },
     { id: 'fetch', label: 'Fetch once' },
     { id: 'health', label: 'Health', needsSaved: true },
     { id: 'reference', label: 'Reference' },
@@ -1024,8 +1242,9 @@ export default function BuildRaptorPage() {
                   </p>
                 </div>
               )}
+              {tab === 'settings' && current && <SettingsPanel key={current.name} item={current} onChanged={() => { void refreshList(); }} />}
               {tab === 'fetch' && <FetchOncePanel name={draft.manifest.name} draft={draft} isNew={draft.isNew} dirty={dirty} />}
-              {tab === 'health' && current && <HealthPanel item={current} onChanged={() => { void refreshList(); }} />}
+              {tab === 'health' && current && <HealthPanel item={current} />}
               {tab === 'reference' && <ReferencePanel />}
             </div>
           )}

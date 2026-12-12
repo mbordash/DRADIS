@@ -37,6 +37,7 @@ use serde::Serialize;
 use tracing::{info, warn};
 
 use super::manifest::{valid_name, RaptorManifest};
+pub use super::settings::RaptorSettings;
 use super::runtime;
 use super::signals;
 
@@ -67,6 +68,10 @@ pub struct Broken {
 struct Store {
     raptors: BTreeMap<String, Arc<Raptor>>,
     broken: BTreeMap<String, Broken>,
+    /// [E127] The operator's settings by raptor name, from `<name>.settings.json`.
+    /// Kept apart from the `Raptor` so a settings change is not a new version:
+    /// a poll in flight still publishes, and the state is kept.
+    settings: BTreeMap<String, RaptorSettings>,
 }
 
 fn store() -> &'static RwLock<Store> {
@@ -89,6 +94,58 @@ pub fn get(name: &str) -> Option<Arc<Raptor>> { read().raptors.get(name).cloned(
 pub fn names() -> Vec<String> { read().raptors.keys().cloned().collect() }
 pub fn all() -> Vec<Arc<Raptor>> { read().raptors.values().cloned().collect() }
 pub fn broken() -> Vec<Broken> { read().broken.values().cloned().collect() }
+
+/// [E127] The operator's settings for `name`; the defaults when none are saved.
+pub fn settings(name: &str) -> RaptorSettings { read().settings.get(name).cloned().unwrap_or_default() }
+
+fn settings_path(dir: &Path, name: &str) -> PathBuf { dir.join(format!("{name}.settings.json")) }
+
+/// Read one raptor's settings file; a missing file is the defaults, a file
+/// that does not parse is logged and treated as the defaults.
+fn read_settings(dir: &Path, name: &str) -> RaptorSettings {
+    let p = settings_path(dir, name);
+    let Ok(bytes) = std::fs::read(&p) else { return RaptorSettings::default() };
+    match serde_json::from_slice(&bytes) {
+        Ok(s) => s,
+        Err(e) => { warn!("📡 Scripted raptor '{name}': settings file {} did not parse ({e}); running on the manifest", p.display()); RaptorSettings::default() }
+    }
+}
+
+/// Tell the signal row what the settings put in force for `name`.
+fn push_settings(m: &RaptorManifest, s: &RaptorSettings) {
+    signals::apply_settings(&m.name, s.poll_secs_in_force(m), s.cap_in_force(m), s.paused);
+}
+
+/// [E127] Lay `patch` over the saved settings of `name`, check it against the
+/// saved manifest, write the file and put the result in force. Refused whole
+/// on any problem; `Ok(None)` when there is no such raptor.
+pub fn patch_settings(name: &str, patch: &serde_json::Value) -> Result<Option<RaptorSettings>, Vec<String>> {
+    patch_settings_in(&dir(), name, patch)
+}
+
+pub fn patch_settings_in(dir: &Path, name: &str, patch: &serde_json::Value) -> Result<Option<RaptorSettings>, Vec<String>> {
+    // Under the store's write lock from the read to the file write: the patch
+    // is checked against the manifest that is current when it lands, and two
+    // patches (or a patch and a save) cannot leave disk and memory apart.
+    let mut s = write();
+    let Some(r) = s.raptors.get(name).cloned() else { return Ok(None) };
+    let next = s.settings.get(name).cloned().unwrap_or_default().apply_patch(&r.manifest, patch)?;
+    let p = settings_path(dir, name);
+    if next.is_default() {
+        if p.exists() { std::fs::remove_file(&p).map_err(|e| vec![format!("cannot remove {}: {e}", p.display())])?; }
+    } else {
+        std::fs::create_dir_all(dir).map_err(|e| vec![format!("cannot create {}: {e}", dir.display())])?;
+        let json = serde_json::to_vec_pretty(&next).map_err(|e| vec![e.to_string()])?;
+        write_atomically(&p, &json).map_err(|e| vec![format!("cannot write the settings: {e}")])?;
+    }
+    if next.is_default() { s.settings.remove(name); } else { s.settings.insert(name.to_string(), next.clone()); }
+    push_settings(&r.manifest, &next);
+    drop(s);
+    let f = next.in_force(&r.manifest);
+    info!("📡 Scripted raptor '{name}' settings: {}every {} s, {} a day, {} override(s)",
+          if f.paused { "PAUSED, " } else { "" }, f.poll_secs, f.daily_request_cap, next.params.len());
+    Ok(Some(next))
+}
 
 /// Check a manifest and source together; every problem, or the compiled AST.
 pub fn check(manifest: &RaptorManifest, source: &str) -> Result<AST, Vec<String>> {
@@ -152,6 +209,17 @@ pub fn save_in(dir: &Path, manifest: RaptorManifest, source: String) -> Result<A
     // Under the store's write lock, so a poll that reads the store between
     // the insert and this call cannot see the new version without its row.
     signals::ensure(&raptor.manifest, generation);
+    // [E127] The operator's settings outlive a save (and a community update
+    // that replaces the manifest): what they put in force under the new
+    // manifest goes back on the row `ensure` just reset to manifest values.
+    // A raptor that did not load at startup had no entry in the map although
+    // its file may be on disk (Fable review); the save that fixes it reads
+    // the file, so the settings apply now and not at the next restart.
+    if !s.settings.contains_key(&name) {
+        let from_disk = read_settings(dir, &name);
+        if !from_disk.is_default() { s.settings.insert(name.clone(), from_disk); }
+    }
+    if let Some(st) = s.settings.get(&name) { push_settings(&raptor.manifest, st); }
     drop(s);
     info!("📡 Scripted raptor '{}' {} (version {})", name, if replaced { "updated" } else { "added" }, raptor.hash);
     Ok(raptor)
@@ -162,12 +230,13 @@ pub fn delete(name: &str) -> std::io::Result<bool> { delete_in(&dir(), name) }
 
 pub fn delete_in(dir: &Path, name: &str) -> std::io::Result<bool> {
     if !valid_name(name) { return Ok(false); }
-    for ext in ["json", "rhai"] {
+    for ext in ["json", "rhai", "settings.json"] {
         let p = dir.join(format!("{name}.{ext}"));
         if p.exists() { std::fs::remove_file(p)?; }
     }
     let mut s = write();
     let had = s.raptors.remove(name).is_some() | s.broken.remove(name).is_some();
+    s.settings.remove(name);
     bump();
     drop(s);
     signals::remove(name);
@@ -189,6 +258,8 @@ pub fn load_all_in(dir: &Path) -> usize {
         let path = e.path();
         if path.extension().and_then(|x| x.to_str()) != Some("json") { continue; }
         let Some(stem) = path.file_stem().and_then(|x| x.to_str()).map(str::to_string) else { continue };
+        // `<name>.settings.json` is the operator's, read with its raptor below.
+        if stem.ends_with(".settings") { continue; }
         let result = (|| -> Result<Arc<Raptor>, String> {
             let manifest: RaptorManifest = serde_json::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?)
                 .map_err(|e| format!("manifest: {e}"))?;
@@ -211,9 +282,17 @@ pub fn load_all_in(dir: &Path) -> usize {
     if n > 0 {
         info!("📡 Loaded {n} scripted raptor(s) from {}: {}", dir.display(), loaded.keys().cloned().collect::<Vec<_>>().join(", "));
     }
+    let settings: BTreeMap<String, RaptorSettings> = loaded.keys()
+        .map(|k| (k.clone(), read_settings(dir, k)))
+        .filter(|(_, st)| !st.is_default())
+        .collect();
     let mut s = write();
     for k in loaded.keys() { s.broken.remove(k); }
-    for r in loaded.values() { signals::ensure(&r.manifest, r.generation); }
+    for r in loaded.values() {
+        signals::ensure(&r.manifest, r.generation);
+        if let Some(st) = settings.get(&r.manifest.name) { push_settings(&r.manifest, st); }
+    }
+    s.settings.extend(settings);
     s.raptors.extend(loaded);
     s.broken.extend(broken);
     bump();
@@ -323,6 +402,81 @@ pub(crate) mod tests {
         assert!(b.iter().any(|x| x.name == "raptor_store_bad" && x.error.contains("fn parse")), "{b:?}");
         assert!(b.iter().any(|x| x.name == "raptor_store_leak" && x.error.contains("not one a raptor may send")), "a file on disk naming a venue key never runs: {b:?}");
         for n in ["raptor_store_good", "raptor_store_bad", "raptor_store_leak"] { let _ = delete_in(&d, n); }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// [E127] Settings are the operator's: written beside the script, read
+    /// back at startup, in force over a manifest a save replaces, gone with
+    /// the raptor. Pausing hides the signal from vipers and stops the polls.
+    #[test]
+    fn settings_outlive_a_save_and_a_restart_and_go_with_the_raptor() {
+        let d = tmp("settings");
+        let name = "raptor_store_settings";
+        let m = named(name);
+        save_in(&d, m.clone(), OK.into()).unwrap();
+        assert!(settings(name).is_default());
+        assert_eq!(patch_settings_in(&d, "raptor_store_nope", &serde_json::json!({ "paused": true })).unwrap(), None, "no raptor, no settings");
+
+        // A refused patch writes nothing.
+        let err = patch_settings_in(&d, name, &serde_json::json!({ "daily_request_cap": 1000 })).unwrap_err();
+        assert!(err[0].contains("above the raptor's own cap"), "{err:?}");
+        assert!(!d.join(format!("{name}.settings.json")).exists());
+
+        let saved = patch_settings_in(&d, name, &serde_json::json!({ "poll_secs": 120, "params": { "tour": "wta" } })).unwrap().unwrap();
+        assert_eq!((saved.poll_secs, saved.params["tour"].as_str()), (Some(120), Some("wta")));
+        assert!(d.join(format!("{name}.settings.json")).exists());
+        let st = signals::status(name).unwrap();
+        assert_eq!((st.poll_secs, st.cap, st.paused), (120, 96, false), "the row shows what is in force");
+
+        // A save of a new manifest version (a community update) keeps them.
+        let mut v2 = m.clone();
+        v2.description = "v2".into();
+        save_in(&d, v2, OK.into()).unwrap();
+        assert_eq!(settings(name).poll_secs, Some(120));
+        assert_eq!(signals::status(name).unwrap().poll_secs, 120, "ensure() reset the row to the manifest; the settings went back on");
+
+        // Paused: not due, vipers read (), the row says so; resumed: due now.
+        patch_settings_in(&d, name, &serde_json::json!({ "paused": true })).unwrap();
+        assert!(signals::status(name).unwrap().paused);
+        assert!(!signals::due(name, Utc::now() + chrono::Duration::days(1)));
+        assert!(signals::value(name).is_unit());
+        patch_settings_in(&d, name, &serde_json::json!({ "paused": false })).unwrap();
+        assert!(signals::due(name, Utc::now()));
+
+        // A restart reads the file back; a loader also skips it as a manifest.
+        {
+            let mut s = write();
+            s.raptors.remove(name);
+            s.settings.remove(name);
+        }
+        assert_eq!(load_all_in(&d), 1, "one raptor, not a second one named 'raptor_store_settings.settings'");
+        assert!(broken().iter().all(|b| !b.name.contains("settings")), "{:?}", broken());
+        assert_eq!(settings(name).params["tour"], serde_json::json!("wta"));
+        assert_eq!(signals::status(name).unwrap().poll_secs, 120);
+
+        // A raptor broken at startup keeps its file out of the map; the save
+        // that fixes it reads the file back, no restart needed.
+        {
+            let mut s = write();
+            s.raptors.remove(name);
+            s.settings.remove(name);
+        }
+        std::fs::write(d.join(format!("{name}.rhai")), "fn request(ctx) { let = ; }").unwrap();
+        assert_eq!(load_all_in(&d), 0);
+        assert!(broken().iter().any(|b| b.name == name));
+        assert!(settings(name).is_default(), "nothing in force while it does not run");
+        save_in(&d, m.clone(), OK.into()).unwrap();
+        assert_eq!(settings(name).poll_secs, Some(120), "the fixed raptor runs on its saved settings at once");
+        assert_eq!(signals::status(name).unwrap().poll_secs, 120);
+
+        // Clearing every override removes the file; deleting the raptor removes both.
+        patch_settings_in(&d, name, &serde_json::json!({ "poll_secs": null, "params": { "tour": null } })).unwrap();
+        assert!(settings(name).is_default());
+        assert!(!d.join(format!("{name}.settings.json")).exists());
+        patch_settings_in(&d, name, &serde_json::json!({ "paused": true })).unwrap();
+        assert!(delete_in(&d, name).unwrap());
+        assert!(!d.join(format!("{name}.settings.json")).exists());
+        assert!(settings(name).is_default());
         let _ = std::fs::remove_dir_all(&d);
     }
 

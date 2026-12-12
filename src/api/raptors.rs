@@ -42,6 +42,7 @@ pub fn routes() -> Router<ApiState> {
         .route("/api/raptors/scripts/{name}", get(read).put(save).delete(delete))
         .route("/api/raptors/scripts/{name}/fetch-once", post(fetch_once))
         .route("/api/raptors/scripts/{name}/reset-state", post(reset_state))
+        .route("/api/raptors/scripts/{name}/settings", get(get_settings).patch(patch_settings))
         .route("/api/raptors/scripts/{name}/export", get(export))
         .route("/api/raptors/import/check", post(import_check).layer(axum::extract::DefaultBodyLimit::max(IMPORT_BODY_LIMIT)))
         .route("/api/raptors/import", post(import).layer(axum::extract::DefaultBodyLimit::max(IMPORT_BODY_LIMIT)))
@@ -68,7 +69,19 @@ fn consumers(name: &str) -> Vec<serde_json::Value> {
     }).collect()
 }
 
+/// The health row with `secret_set` read from the environment now, not from
+/// the stamp the last poll left: a key set on the Settings tab shows as set
+/// at once, and a paused raptor (which never polls) is not stuck on "not set".
+fn status_now(r: &store::Raptor) -> Option<signals::Status> {
+    let mut st = signals::status(&r.manifest.name)?;
+    if let Some(sec) = &r.manifest.secret {
+        st.secret_set = std::env::var(&sec.name).is_ok_and(|v| !v.trim().is_empty());
+    }
+    Some(st)
+}
+
 fn row(r: &store::Raptor) -> serde_json::Value {
+    let settings = store::settings(&r.manifest.name);
     serde_json::json!({
         "name": r.manifest.name,
         "manifest": r.manifest,
@@ -76,9 +89,53 @@ fn row(r: &store::Raptor) -> serde_json::Value {
         "digest": bundle::content_digest(&r.manifest, &r.source),
         "provenance": bundle::provenance(&r.manifest, &r.source),
         "saved_at": r.saved_at,
-        "status": signals::status(&r.manifest.name),
+        "status": status_now(r),
         "consumers": consumers(&r.manifest.name),
+        // [E127] The operator's settings and what they put in force.
+        "in_force": settings.in_force(&r.manifest),
+        "settings": settings,
     })
+}
+
+/// [E127] One raptor's settings, what they put in force and the bounds the
+/// manifest sets for them, for the Settings tab.
+fn settings_view(r: &store::Raptor, settings: &store::RaptorSettings) -> serde_json::Value {
+    serde_json::json!({
+        "name": r.manifest.name,
+        "settings": settings,
+        "in_force": settings.in_force(&r.manifest),
+        "limits": {
+            "poll_floor_secs": store::RaptorSettings::poll_floor(&r.manifest),
+            "poll_max_secs": crate::raptors::scripted::settings::MAX_POLL_SECS,
+            "poll_default_secs": r.manifest.poll_interval_secs(),
+            "cap_max": r.manifest.cap(),
+        },
+    })
+}
+
+async fn get_settings(Path(name): Path<String>) -> Response {
+    let Some(r) = store::get(&name) else { return bad(StatusCode::NOT_FOUND, vec![format!("no raptor '{name}'")]) };
+    Json(settings_view(&r, &store::settings(&name))).into_response()
+}
+
+/// PATCH: fields left out keep their value, `null` clears an override,
+/// `params` merges key by key. Refused whole on any problem.
+async fn patch_settings(Path(name): Path<String>, Json(patch): Json<serde_json::Value>) -> Response {
+    match store::patch_settings(&name, &patch) {
+        Ok(Some(settings)) => {
+            let Some(r) = store::get(&name) else { return bad(StatusCode::NOT_FOUND, vec![format!("no raptor '{name}'")]) };
+            let mut v = settings_view(&r, &settings);
+            v["ok"] = serde_json::Value::Bool(true);
+            v["note"] = serde_json::Value::String(if settings.paused {
+                "paused: no polls, and vipers read () for it until it is resumed".into()
+            } else {
+                "saved; in force at the next poll".into()
+            });
+            Json(v).into_response()
+        }
+        Ok(None) => bad(StatusCode::NOT_FOUND, vec![format!("no raptor '{name}'")]),
+        Err(p) => bad(StatusCode::UNPROCESSABLE_ENTITY, p),
+    }
 }
 
 async fn list() -> Response {
@@ -212,7 +269,8 @@ async fn fetch_once(Path(name): Path<String>, Json(b): Json<FetchOnceBody>) -> R
         "outcome": out,
         "budget": {
             "used_today": crate::raptors::scripted::budget::used(&crate::raptors::scripted::budget::raptor_scope(&name)),
-            "cap": draft.manifest.cap(),
+            // [E127] The cap in force: the operator's lower cap binds a draft too.
+            "cap": scheduler::cap_in_force(&draft),
         },
         "note": "this request counted against the raptor's daily cap; nothing was published to vipers",
     })).into_response()

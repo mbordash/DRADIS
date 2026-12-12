@@ -79,11 +79,13 @@ fn still_current(r: &Raptor) -> bool {
 }
 
 /// The daily cap a poll of `r` runs under: a draft under Fetch-once may not
-/// claim more than the saved raptor of the same name.
-fn cap_in_force(r: &Raptor) -> u32 {
+/// claim more than the saved raptor of the same name, and [E127] the
+/// operator's lower cap, when set, binds both.
+pub(crate) fn cap_in_force(r: &Raptor) -> u32 {
+    let settings = store::settings(&r.manifest.name);
     match store::get(&r.manifest.name) {
-        Some(saved) if saved.generation != r.generation => saved.manifest.cap().min(r.manifest.cap()),
-        _ => r.manifest.cap(),
+        Some(saved) if saved.generation != r.generation => settings.cap_in_force(&saved.manifest).min(r.manifest.cap()),
+        _ => settings.cap_in_force(&r.manifest),
     }
 }
 
@@ -113,12 +115,15 @@ impl Drop for InFlight {
     }
 }
 
-fn base_ctx(r: &Raptor) -> Map {
+/// The script's context: [E127] the parameters and interval are what the
+/// operator's settings put in force over the manifest, for a poll and for
+/// Fetch-once alike, so a test run sees the values the scheduler will use.
+fn base_ctx(r: &Raptor, settings: &store::RaptorSettings) -> Map {
     let mut c = Map::new();
     c.insert("name".into(), r.manifest.name.clone().into());
-    c.insert("params".into(), runtime::params_value(&r.manifest.resolve_params()));
+    c.insert("params".into(), runtime::params_value(&settings.resolve_params(&r.manifest).0));
     c.insert("now_secs".into(), Dynamic::from_int(Utc::now().timestamp()));
-    c.insert("poll_secs".into(), Dynamic::from_int(r.manifest.poll_interval_secs() as i64));
+    c.insert("poll_secs".into(), Dynamic::from_int(settings.poll_secs_in_force(&r.manifest) as i64));
     c
 }
 
@@ -127,7 +132,7 @@ fn base_ctx(r: &Raptor) -> Map {
 /// and a copy of the state. Either way a request that leaves the box counts.
 pub async fn poll_with(r: &Raptor, state: &mut Dynamic, publish: bool) -> Outcome {
     let name = r.manifest.name.clone();
-    let poll_secs = r.manifest.poll_interval_secs();
+    let settings = store::settings(&name);
     let mut out = Outcome::default();
     let secret = secret_value(r);
     out.secret_set = secret.is_some();
@@ -148,7 +153,7 @@ pub async fn poll_with(r: &Raptor, state: &mut Dynamic, publish: bool) -> Outcom
     // request(ctx) on a blocking thread: a script may spend up to the raptor
     // engine's operation cap, which is more than an async worker should hold.
     let ast = Arc::clone(&r.ast);
-    let ctx = base_ctx(r);
+    let ctx = base_ctx(r, &settings);
     let mut st = std::mem::take(state);
     let (req, st) = match tokio::task::spawn_blocking(move || {
         let r = runtime::call_request(&ast, ctx, &mut st);
@@ -163,7 +168,7 @@ pub async fn poll_with(r: &Raptor, state: &mut Dynamic, publish: bool) -> Outcom
         Err(e) => {
             let e = net::scrub(&e, secret.as_deref());
             out.error = Some(e.clone());
-            if publish_now(r) { signals::failed(&name, ver, e, None, false, poll_secs); }
+            if publish_now(r) { signals::failed(&name, ver, e, None, false); }
             return out;
         }
     };
@@ -186,7 +191,7 @@ pub async fn poll_with(r: &Raptor, state: &mut Dynamic, publish: bool) -> Outcom
             let msg = net::scrub(&e.to_string(), secret.as_deref());
             out.status = status;
             out.error = Some(msg.clone());
-            if publish_now(r) { signals::failed(&name, ver, msg, status, e.backs_off(), poll_secs); }
+            if publish_now(r) { signals::failed(&name, ver, msg, status, e.backs_off()); }
             return out;
         }
     };
@@ -199,13 +204,13 @@ pub async fn poll_with(r: &Raptor, state: &mut Dynamic, publish: bool) -> Outcom
         Ok(b) => b,
         Err(e) => {
             out.error = Some(e.clone());
-            if publish_now(r) { signals::failed(&name, ver, e, Some(fetched.status), false, poll_secs); }
+            if publish_now(r) { signals::failed(&name, ver, e, Some(fetched.status), false); }
             return out;
         }
     };
     let ast = Arc::clone(&r.ast);
     let manifest = r.manifest.clone();
-    let mut ctx = base_ctx(r);
+    let mut ctx = base_ctx(r, &settings);
     ctx.insert("status".into(), Dynamic::from_int(fetched.status as i64));
     ctx.insert("bytes".into(), Dynamic::from_int(fetched.bytes as i64));
     ctx.insert("elapsed_ms".into(), Dynamic::from_int(fetched.elapsed_ms as i64));
@@ -225,13 +230,13 @@ pub async fn poll_with(r: &Raptor, state: &mut Dynamic, publish: bool) -> Outcom
             for (k, v) in &p.fields { fields.insert(k.clone(), v.to_json()); }
             out.fields = Some(fields);
             out.stale = p.stale;
-            if publish_now(r) { signals::published(&name, ver, &p, fetched.status, fetched.elapsed_ms, poll_secs); }
+            if publish_now(r) { signals::published(&name, ver, &p, fetched.status, fetched.elapsed_ms); }
             debug!("📡 Scripted raptor '{name}': {} field(s) in {} ms{}", p.fields.len(), fetched.elapsed_ms, if p.stale { ", stale" } else { "" });
         }
         Err(e) => {
             let e = net::scrub(&e, secret.as_deref());
             out.error = Some(e.clone());
-            if publish_now(r) { signals::failed(&name, ver, e, Some(fetched.status), false, poll_secs); }
+            if publish_now(r) { signals::failed(&name, ver, e, Some(fetched.status), false); }
         }
     }
     out
@@ -321,6 +326,25 @@ mod tests {
     fn cleanup(d: &std::path::Path, name: &str) {
         let _ = store::delete_in(d, name);
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// [E127] The operator's parameter override reaches `ctx.params`, for a
+    /// poll and for Fetch-once alike. The override here sends the script down
+    /// a path the manifest does not allow, so the poll stops at the network
+    /// rules with the path in hand and nothing leaves the box.
+    #[tokio::test]
+    async fn the_settings_parameters_reach_the_script() {
+        let (d, r) = saved("sched_params", "fn request(ctx) { #{ path: ctx.params.tour } } fn parse(ctx, body) { #{ num_live: 0 } }");
+        budget::reset_for_test(&[&budget::raptor_scope("sched_params"), &budget::host_scope(&r.manifest.host)]);
+        store::patch_settings_in(&d, "sched_params", &serde_json::json!({ "params": { "tour": "/blocked/by/the/manifest" } })).unwrap().unwrap();
+        let mut st = Dynamic::UNIT;
+        let out = poll_with(&r, &mut st, false).await;
+        assert_eq!(out.request.as_ref().map(|q| q.path.as_str()), Some("/blocked/by/the/manifest"), "{out:?}");
+        assert!(!out.spent && out.error.as_deref().is_some_and(|e| e.contains("path")), "{out:?}");
+        assert_eq!(cap_in_force(&r), 96);
+        store::patch_settings_in(&d, "sched_params", &serde_json::json!({ "daily_request_cap": 10 })).unwrap().unwrap();
+        assert_eq!(cap_in_force(&r), 10, "the operator's lower cap binds");
+        cleanup(&d, "sched_params");
     }
 
     #[tokio::test]

@@ -387,6 +387,48 @@ pub fn fades_drift(is_yes: bool, drift_frac: f64, max_adverse_drift: f64) -> boo
     adverse > max_adverse_drift
 }
 
+// ─── Entry dwell [E126] ──────────────────────────────────────────────────────
+
+/// A run of clear ticks is continuous only while they keep arriving: a gap
+/// longer than this (a tick skipped on the per-strategy timeout, a venue pause)
+/// restarts it, or the first clear tick after the gap would buy with no dwell at
+/// all, which is the one-clear-tick case the dwell exists for. Ticks are 500 ms
+/// on Kalshi and Polymarket US and 50 ms on Polymarket International.
+pub const DWELL_GAP_SECS: i64 = 5;
+
+/// `(market key, side)` → `(run began, last clear tick)`, unix seconds.
+pub type DwellRuns = HashMap<(String, String), (i64, i64)>;
+
+/// The entry rule picked `side` on this tick: returns when its run of clear
+/// ticks began (`now_s` if this is the first, or the last one was more than
+/// [`DWELL_GAP_SECS`] ago). The other side's run on the same market is
+/// forgotten, since the pick flipped; runs not seen for three hours are pruned
+/// on the way (a market lives one).
+pub fn dwell_clear_since(runs: &mut DwellRuns, market_key: &str, side: &str, now_s: i64) -> i64 {
+    runs.retain(|(mk, s), (_, last)| now_s - *last <= 3 * 3600 && !(mk == market_key && s != side));
+    let run = runs.entry((market_key.to_string(), side.to_string())).or_insert((now_s, now_s));
+    if now_s - run.1 > DWELL_GAP_SECS { *run = (now_s, now_s); } else { run.1 = now_s; }
+    run.0
+}
+
+/// No side qualified on this tick: every run on this market starts over.
+/// Returns when the earliest broken run began, if there was one, so the caller
+/// can say what broke it (the one line that tells an operator whether the
+/// dwell is reachable on this book at all).
+pub fn dwell_reset(runs: &mut DwellRuns, market_key: &str) -> Option<i64> {
+    let mut since: Option<i64> = None;
+    runs.retain(|(mk, _), (began, _)| {
+        if mk == market_key { since = Some(since.map_or(*began, |s| s.min(*began))); false } else { true }
+    });
+    since
+}
+
+/// Has the run that began at `since_s` lasted `dwell_secs`? Zero or less is
+/// off: the first clear tick buys, the posture the record was built on.
+pub fn dwell_satisfied(since_s: i64, now_s: i64, dwell_secs: i64) -> bool {
+    dwell_secs <= 0 || now_s - since_s >= dwell_secs
+}
+
 /// The side the rule would buy, and the reading it would buy it on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pick {
@@ -694,6 +736,10 @@ struct Globals {
     /// open rows, rebuilt by each sweep, so the peak is written only when it
     /// rises.
     peaks: Mutex<HashMap<String, (i64, f64)>>,
+    /// [E126] `(market key, side)` → `(run began, last clear tick)` in unix
+    /// seconds, for the entry dwell. Process-global like the rest, since the
+    /// strategy object is rebuilt on every rotation; a restart costs one dwell.
+    dwell: Mutex<DwellRuns>,
     /// Token → when its exit was last logged; the dispatcher backs off a
     /// failed sale, and the log should too.
     exit_logged: Mutex<HashMap<String, Instant>>,
@@ -1380,10 +1426,12 @@ impl Strategy for AnchorStrategy {
             return Ok(StrategySignal::NoSignal);
         }
         if vol_ann > vol_cap {
+            dwell_reset(&mut lock(&g.dwell), &market_key);
             idle(&format!("realized vol {:.0}% above the {:.0}% regime cap", vol_ann * 100.0, vol_cap * 100.0));
             return Ok(StrategySignal::NoSignal);
         }
         let Some(anchor) = anchor else {
+            dwell_reset(&mut lock(&g.dwell), &market_key);
             // Say why there is nothing to read when the book itself is the
             // reason: a market deep in or out of the money has no two-sided mid
             // inside the sampling band, so "warming" would never end.
@@ -1397,6 +1445,7 @@ impl Strategy for AnchorStrategy {
             return Ok(StrategySignal::NoSignal);
         };
         let Some(mut r) = reading(spot, strike, anchor.basis, sigma, secs_left as f64, dc.anchor_max_age_secs as f64) else {
+            dwell_reset(&mut lock(&g.dwell), &market_key);
             idle("fair value not computable");
             return Ok(StrategySignal::NoSignal);
         };
@@ -1479,6 +1528,14 @@ impl Strategy for AnchorStrategy {
         let pick = match pick {
             Ok(p) => p,
             Err(why) => {
+                // [E126] Any refusal restarts this market's entry dwell; a run
+                // that had lasted a second or more is worth a line, since a
+                // dwell that never completes looks like no edge in the status.
+                if let Some(since) = dwell_reset(&mut lock(&g.dwell), &market_key) {
+                    if dc.anchor_entry_dwell_secs > 0 && now_s - since >= 1 {
+                        info!("⏳ Anchor dwell reset at {}s by: {}", now_s - since, why.label());
+                    }
+                }
                 idle(why.label());
                 if matches!(why, Refusal::AskTooThin | Refusal::ObiAdverse | Refusal::ExposureCap | Refusal::AnchorAdrift | Refusal::TooCloseToStrike | Refusal::FadesDrift)
                     && crate::vipers::gate_log_permitted(STRATEGY_NAME, &asset, why.label(), GATE_LOG_INTERVAL_SECS)
@@ -1494,10 +1551,22 @@ impl Strategy for AnchorStrategy {
         // whole $3.65 loss that paused the rest, and was still free to buy.
         // Checked after the control lane, which records and never trades.
         if crate::vipers::drawdown_limit_hit(ctx) {
+            dwell_reset(&mut lock(&g.dwell), &market_key);
             idle("daily drawdown limit hit");
             return Ok(StrategySignal::NoSignal);
         }
         let side: &'static str = if pick.is_yes { "YES" } else { "NO" };
+        // [E126] The entry dwell: the pick must hold on consecutive ticks for
+        // `anchor_entry_dwell_secs` before it is bought. Counted after the gates
+        // and the drawdown limit (either resets or stops the run) and before the
+        // once-per-hour and pending checks, which are about this side's past
+        // orders and not about this tick's edge.
+        let dwell_secs = dc.anchor_entry_dwell_secs;
+        let since_s = dwell_clear_since(&mut lock(&g.dwell), &market_key, side, now_s);
+        if !dwell_satisfied(since_s, now_s, dwell_secs) {
+            idle(&format!("entry dwell: {side} has cleared every gate for {} s of {dwell_secs} s", now_s - since_s));
+            return Ok(StrategySignal::NoSignal);
+        }
         // One buy per side per hour, whether the position is still in the map,
         // already settled out of it, or on the ledger from an earlier session.
         if lock(&g.attempted).contains_key(&(market_key.clone(), side.to_string()))
@@ -1565,6 +1634,8 @@ impl Strategy for AnchorStrategy {
             "strike": strike,
             "ask_depth": depth,
             "exit": "settlement",
+            "entry_dwell_secs": dwell_secs,
+            "dwell_held_secs": now_s - since_s,
         }));
         info!(
             "⚓ Anchor {} ENTRY on {}: fair {:.3} vs ask ${:.3}, edge {:+.3} net of fee | anchor {:+.0} over {} samples \
@@ -1695,6 +1766,35 @@ mod tests {
         }
     }
     fn q(ask: f64, depth: f64) -> SideQuote { SideQuote { ask: Some(ask), ask_depth: depth, obi: 0.0 } }
+
+    /// [E126] The entry dwell: a run of clear ticks admits the side only once it
+    /// has lasted the dwell; a refusal, a gap in the ticks, or the pick flipping
+    /// to the other side starts the count over; a dwell of zero is off.
+    #[test]
+    fn the_entry_dwell_counts_consecutive_clear_ticks_only() {
+        let mut runs = DwellRuns::new();
+        assert!(dwell_satisfied(dwell_clear_since(&mut runs, "m", "NO", 1000), 1000, 0), "zero is off: the first clear tick buys");
+        assert_eq!(dwell_clear_since(&mut runs, "m", "NO", 1000), 1000);
+        for t in 1001..1020 { assert_eq!(dwell_clear_since(&mut runs, "m", "NO", t), 1000); }
+        assert!(!dwell_satisfied(1000, 1019, 20), "19 s of 20");
+        assert!(dwell_satisfied(dwell_clear_since(&mut runs, "m", "NO", 1020), 1020, 20), "20 s of 20");
+        // A refusal restarts the count, and says when the broken run began.
+        assert_eq!(dwell_reset(&mut runs, "m"), Some(1000));
+        assert_eq!(dwell_reset(&mut runs, "m"), None, "nothing left to break");
+        assert_eq!(dwell_clear_since(&mut runs, "m", "NO", 1021), 1021);
+        // So does a gap longer than DWELL_GAP_SECS between clear ticks.
+        let t = 1021 + DWELL_GAP_SECS + 1;
+        assert_eq!(dwell_clear_since(&mut runs, "m", "NO", t), t);
+        assert_eq!(dwell_clear_since(&mut runs, "m", "NO", t + DWELL_GAP_SECS), t, "a gap of exactly the allowance continues the run");
+        // The pick flipping sides restarts it, and the old side's run is gone.
+        let t2 = t + DWELL_GAP_SECS + 1;
+        assert_eq!(dwell_clear_since(&mut runs, "m", "YES", t2), t2);
+        assert_eq!(dwell_clear_since(&mut runs, "m", "NO", t2 + 1), t2 + 1);
+        // Another market's run is independent, and a refusal there leaves this one alone.
+        assert_eq!(dwell_clear_since(&mut runs, "other", "NO", t2 + 1), t2 + 1);
+        assert_eq!(dwell_reset(&mut runs, "other"), Some(t2 + 1));
+        assert_eq!(dwell_clear_since(&mut runs, "m", "NO", t2 + 2), t2 + 1);
+    }
 
     /// [E108] The drift gate refuses the side the hour ran against, by more than
     /// the cap, and only that side; a zero cap disables it.

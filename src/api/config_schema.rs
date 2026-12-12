@@ -1371,6 +1371,11 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
                  fall of more than this, no NO after a rise. On the production record the rule paid in October and lost \
                  in November, so it ships as a dial with the drift written to every ledger row for a later test. The \
                  drift reads zero for the first ten minutes after an engine start, which leaves the gate open.").range(0.0, 0.05).step(0.0005).classes(&["crypto"]));
+            v.push(F::new(g, e, "anchor_entry_dwell_secs", "Entry Dwell", "secs", false,
+                "Off by default (0). The side the entry rule picks must clear every gate on consecutive ticks for this \
+                 many seconds before it is bought; any refusal, a gap in the ticks or the pick switching sides starts the \
+                 count over. The gates read one tick: on 2026-12-12 the edge that admitted a losing entry was gone 13 \
+                 seconds after the fill. Time Decay's Entry Dwell is the same discipline.").min(0.0).step(5.0).unit("s").classes(&["crypto"]));
             v.push(F::new(g, e, "anchor_exit_enabled", "Take Profit Exit", "bool", false,
                 "Off: every fill is held to settlement, the posture the research chose (a resting take-profit erased \
                  the backtest's edge). On: a held position is sold at the bid, as a taker, when either trigger below \

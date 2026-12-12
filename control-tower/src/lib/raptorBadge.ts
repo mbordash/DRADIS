@@ -23,6 +23,7 @@ import type { RaptorStatus } from './types';
 
 export function raptorBadge(s: RaptorStatus | null | undefined): { label: string; cls: string } {
   if (!s) return { label: 'new', cls: 'text-gray-500 border-gray-600/40' };
+  if (s.paused) return { label: 'paused', cls: 'text-gray-400 border-gray-600/40' };
   if (s.over_budget) return { label: 'over budget', cls: 'text-amber-300 border-amber-500/40' };
   if (s.healthy && s.stale) return { label: 'stale', cls: 'text-amber-300 border-amber-500/40' };
   if (s.healthy) return { label: 'healthy', cls: 'text-teal-300 border-teal-500/40' };
@@ -34,6 +35,7 @@ export function raptorBadge(s: RaptorStatus | null | undefined): { label: string
 /** Why a raptor is not providing a signal right now, in the operator's words. */
 export function raptorWhy(s: RaptorStatus | null | undefined, field?: string): string {
   if (!s) return 'no such raptor on this instance';
+  if (s.paused) return 'paused on its Settings tab';
   if (s.over_budget) return 'over budget';
   if (!s.fetched_at) return s.last_error ? `not yet: ${s.last_error}` : 'no sample yet';
   if (!s.healthy) return s.last_error ?? 'failing';

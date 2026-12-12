@@ -10672,6 +10672,14 @@ mod reconcile_tests {
         let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trades").fetch_one(&pool).await.unwrap();
         assert_eq!(n, 2);
 
+        // [B145] An open_positions row alone recovers the filing: the leg a
+        // Close Now booking reads first, while the position is still open.
+        record_open_position(&pool, &TradeScope::crypto("test", "polymarket-intl", "btc"), "btc-open", "AnchorStrategy",
+            "tok-a", "Bitcoin price on Dec 12, 2026? - $90,000 or above", "NO", dec_of("0.34"), dec_of("5"), false).await;
+        let from_open = filing_scope_for_market(&pool, "Bitcoin price on Dec 12, 2026? - $90,000 or above").await;
+        assert_eq!((from_open.venue.as_str(), from_open.market_class.as_deref(), from_open.underlying.as_deref()),
+                   ("polymarket-intl", Some("crypto"), Some("btc")));
+
         // A market with no ledger rows at all: the venue is the shard's, and
         // class/underlying are honestly unknown rather than guessed.
         let unknown = filing_scope_for_market(&pool, "Devils vs. Flames").await;

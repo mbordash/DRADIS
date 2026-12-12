@@ -1052,6 +1052,15 @@ pub const ANCHOR_MAX_VOL_ANNUALIZED: Decimal = dec!(0.35);
 /// ledger now records the drift so a rule can be tested on data that did not
 /// invent it. The independent review of 2026-11-22 set the default to zero.
 pub const ANCHOR_MAX_ADVERSE_DRIFT_PCT: Decimal = dec!(0);
+/// [E126] Entry dwell: the side the entry rule picks must clear every gate on
+/// consecutive ticks for this many seconds before it is bought; any refusal, a
+/// gap in the ticks or the pick switching sides restarts the count. The gates
+/// read one tick, and on 2026-12-12 01:34 ET the edge that admitted a losing
+/// NO (fair 0.389 vs ask 0.33) was gone 13 seconds after the fill as the mark
+/// moved $14: a one-tick disagreement about the level, worth the whole edge.
+/// The same discipline as `TIME_DECAY_GATE_DWELL_SECS`. 0 is off (the posture
+/// the record was built on; the dwell is a dial for the operator to test).
+pub const ANCHOR_ENTRY_DWELL_SECS: i64 = 0;
 /// The exit dial. Off, every fill rides to settlement (the research posture: a
 /// resting take-profit erased the backtest's edge). On, a held position is sold
 /// at the bid, as a taker, when either trigger fires and the sale is a profit

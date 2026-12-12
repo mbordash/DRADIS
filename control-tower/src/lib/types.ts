@@ -305,6 +305,8 @@ export interface DynamicConfig {
   anchor_max_vol_annualized?: string;
   /** [E108] Max adverse trailing-hour drift, fraction of spot; "0" disables. */
   anchor_max_adverse_drift_pct?: string;
+  /** [E126] Entry dwell: seconds the picked side must clear every gate on consecutive ticks; 0 is off. */
+  anchor_entry_dwell_secs?: number;
   anchor_exit_enabled?: boolean;
   /** [E95] Fly a 15-minute market in each crypto squadron. */
   ultra_short_market_enabled?: boolean;
@@ -1702,6 +1704,8 @@ export interface RaptorStatus {
   host: string;
   healthy: boolean;
   stale: boolean;
+  /** [E127] Paused by the operator: no polls, vipers read (). */
+  paused?: boolean;
   over_budget: boolean;
   secret_name: string | null;
   secret_set: boolean;
@@ -1736,6 +1740,57 @@ export interface RaptorListItem {
   saved_at: string;
   status: RaptorStatus | null;
   consumers: RaptorConsumer[];
+  /** [E127] The operator's settings and what they put in force over the manifest. */
+  settings?: RaptorSettings;
+  in_force?: RaptorInForce;
+}
+
+/** [E127] The operator's settings for one scripted raptor: kept apart from
+ *  the manifest, so a community update that replaces the script keeps them.
+ *  GET/PATCH /api/raptors/scripts/{name}/settings. */
+export interface RaptorSettings {
+  paused: boolean;
+  /** The interval in force when not the manifest default. */
+  poll_secs: number | null;
+  /** A lower daily cap than the manifest's, when set. */
+  daily_request_cap: number | null;
+  /** Parameter values over the manifest defaults. */
+  params: Record<string, unknown>;
+}
+
+/** What the raptor runs under once its settings are laid over its manifest. */
+export interface RaptorInForce {
+  paused: boolean;
+  poll_secs: number;
+  daily_request_cap: number;
+  /** Every manifest parameter, the override where one applies. */
+  params: Record<string, unknown>;
+  /** Overrides passed over (unknown to this manifest version, or outside its
+   *  type or range), with why; the default was used instead. */
+  ignored: Record<string, string>;
+}
+
+export interface RaptorSettingsView {
+  name: string;
+  settings: RaptorSettings;
+  in_force: RaptorInForce;
+  limits: {
+    /** The least interval the operator may set: the author's floor or the engine's. */
+    poll_floor_secs: number;
+    poll_max_secs: number;
+    poll_default_secs: number;
+    /** The manifest's cap: the operator may only go lower. */
+    cap_max: number;
+  };
+  note?: string;
+}
+
+/** A PATCH: fields left out keep their value, null clears an override, params merge key by key (null removes one). */
+export interface RaptorSettingsPatch {
+  paused?: boolean;
+  poll_secs?: number | string | null;
+  daily_request_cap?: number | string | null;
+  params?: Record<string, unknown | null>;
 }
 
 export interface RaptorList {

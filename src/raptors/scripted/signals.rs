@@ -46,6 +46,8 @@ pub struct Status {
     pub healthy: bool,
     /// `parse` said its sample is old.
     pub stale: bool,
+    /// [E127] Paused by the operator: no polls, vipers read `()`.
+    pub paused: bool,
     pub over_budget: bool,
     pub secret_name: Option<String>,
     /// The named secret is set in Setup. False means the requests go without it.
@@ -101,6 +103,7 @@ fn fresh(m: &RaptorManifest, now: DateTime<Utc>) -> Status {
         host: m.host.clone(),
         healthy: false,
         stale: false,
+        paused: false,
         over_budget: false,
         secret_name: m.secret.as_ref().map(|s| s.name.clone()),
         secret_set: false,
@@ -156,9 +159,32 @@ fn current<'a>(r: &'a mut HashMap<String, Entry>, name: &str, version: u64) -> O
 
 pub fn remove(name: &str) { write().remove(name); }
 
-/// Whether a raptor's poll is due.
+/// Whether a raptor's poll is due. Never while paused.
 pub fn due(name: &str, now: DateTime<Utc>) -> bool {
-    read().get(name).is_some_and(|e| e.status.next_poll_at <= now)
+    read().get(name).is_some_and(|e| !e.status.paused && e.status.next_poll_at <= now)
+}
+
+/// [E127] The operator's settings, laid over the manifest, reached the row:
+/// the interval and cap in force (the columns the page shows, and what the
+/// budget check and the stale rule read), and whether the raptor is paused.
+/// A shorter interval pulls the next poll in; resuming polls at once; pausing
+/// leaves the last fields on the row for the page but `value_of` hides them.
+/// Any patch, a parameter change included, pulls the next poll in to one
+/// interval, so a raptor sitting out a long 429 backoff tries again with the
+/// operator's new values at once: the operator just changed something.
+pub fn apply_settings(name: &str, poll_secs: u64, cap: u32, paused: bool) {
+    let now = Utc::now();
+    let mut r = write();
+    let Some(e) = r.get_mut(name) else { return };
+    let was_paused = e.status.paused;
+    e.status.poll_secs = poll_secs;
+    e.status.cap = cap;
+    e.status.paused = paused;
+    if was_paused && !paused {
+        e.status.next_poll_at = now;
+    } else if !paused {
+        e.status.next_poll_at = e.status.next_poll_at.min(now + Duration::seconds(poll_secs as i64));
+    }
 }
 
 /// Note what Setup holds for the secret, before a poll.
@@ -167,10 +193,14 @@ pub fn note_secret(name: &str, version: u64, set: bool) {
 }
 
 /// A poll fetched and parsed.
-pub fn published(name: &str, version: u64, parsed: &Parsed, status: u16, elapsed_ms: u64, poll_secs: u64) {
+pub fn published(name: &str, version: u64, parsed: &Parsed, status: u16, elapsed_ms: u64) {
     let now = Utc::now();
     let mut r = write();
     let Some(e) = current(&mut r, name, version) else { return };
+    // The row's interval, not the one the poll started under: `ensure` and
+    // [E127] `apply_settings` keep it current, so a settings change that
+    // lands during a poll is not undone by that poll's result.
+    let poll_secs = e.status.poll_secs;
     let mut map = Map::new();
     let mut json = BTreeMap::new();
     for (k, v) in &parsed.fields {
@@ -189,16 +219,16 @@ pub fn published(name: &str, version: u64, parsed: &Parsed, status: u16, elapsed
     e.backoff_n = 0;
     e.status.polls += 1;
     e.status.elapsed_ms = Some(elapsed_ms);
-    e.status.poll_secs = poll_secs;
     e.status.next_poll_at = now + Duration::seconds(poll_secs as i64);
 }
 
 /// A poll failed. `status` is the HTTP status when there was one; `backs_off`
 /// says whether to wait longer than a poll before the next try.
-pub fn failed(name: &str, version: u64, error: String, status: Option<u16>, backs_off: bool, poll_secs: u64) {
+pub fn failed(name: &str, version: u64, error: String, status: Option<u16>, backs_off: bool) {
     let now = Utc::now();
     let mut r = write();
     let Some(e) = current(&mut r, name, version) else { return };
+    let poll_secs = e.status.poll_secs;
     e.status.healthy = false;
     e.map = None;
     e.status.last_error = Some(error);
@@ -256,7 +286,7 @@ fn stale_after(poll_secs: u64) -> Duration { Duration::seconds((poll_secs as i64
 fn value_of(e: &Entry, now: DateTime<Utc>) -> Dynamic {
     let s = &e.status;
     let (Some(map), Some(at)) = (&e.map, s.fetched_at) else { return Dynamic::UNIT };
-    if !s.healthy || s.stale || s.over_budget { return Dynamic::UNIT; }
+    if s.paused || !s.healthy || s.stale || s.over_budget { return Dynamic::UNIT; }
     if now - at > stale_after(s.poll_secs) { return Dynamic::UNIT; }
     let mut m = map.clone();
     m.insert("feed_age_secs".into(), Dynamic::from_int((now - at).num_seconds().max(0)));
@@ -320,7 +350,7 @@ mod tests {
         ensure(&m, 1);
         assert!(value("signals_test").is_unit(), "nothing fetched yet");
         assert!(due("signals_test", Utc::now()), "a new row is due at once");
-        published("signals_test", 1, &parsed(3, false), 200, 120, 900);
+        published("signals_test", 1, &parsed(3, false), 200, 120);
         let v = value("signals_test");
         let map = v.read_lock::<Map>().unwrap();
         assert_eq!(map["num_live"].as_int().unwrap(), 3);
@@ -330,20 +360,20 @@ mod tests {
         assert!(!provides("signals_test", Some("sets_1")), "a field the raptor did not publish is not provided");
         assert!(!due("signals_test", Utc::now()), "the next poll is a poll interval away");
         // The script's own stale flag blanks the value.
-        published("signals_test", 1, &parsed(3, true), 200, 100, 900);
+        published("signals_test", 1, &parsed(3, true), 200, 100);
         assert!(value("signals_test").is_unit());
         assert!(!provides("signals_test", None));
         // A failure blanks it too, and backs off only when transient.
-        published("signals_test", 1, &parsed(1, false), 200, 100, 900);
-        failed("signals_test", 1, "401".into(), Some(401), false, 900);
+        published("signals_test", 1, &parsed(1, false), 200, 100);
+        failed("signals_test", 1, "401".into(), Some(401), false);
         assert!(value("signals_test").is_unit());
         let s = status("signals_test").unwrap();
         assert_eq!(s.consecutive_failures, 1);
         assert!((s.next_poll_at - Utc::now()).num_seconds() <= 900);
-        failed("signals_test", 1, "503".into(), Some(503), true, 900);
+        failed("signals_test", 1, "503".into(), Some(503), true);
         let s = status("signals_test").unwrap();
         assert!((s.next_poll_at - Utc::now()).num_seconds() <= 900, "the first transient failure after a bad key waits one poll, not an hour: {:?}", s.next_poll_at);
-        failed("signals_test", 1, "503".into(), Some(503), true, 900);
+        failed("signals_test", 1, "503".into(), Some(503), true);
         let s = status("signals_test").unwrap();
         assert!((s.next_poll_at - Utc::now()).num_seconds() > 900, "the second doubles: {:?}", s.next_poll_at);
         assert_eq!(s.consecutive_failures, 3, "the row still counts every failure");
@@ -368,14 +398,18 @@ mod tests {
         let mut m = manifest();
         m.name = "signals_age".into();
         ensure(&m, 1);
-        published("signals_age", 1, &parsed(2, false), 200, 10, 30);
+        // [E127] The interval comes from the row (the operator's 30 s here),
+        // not from the poll that started under an older one.
+        apply_settings("signals_age", 30, 96, false);
+        published("signals_age", 1, &parsed(2, false), 200, 10);
+        assert_eq!(status("signals_age").unwrap().poll_secs, 30);
         {
             let mut r = write();
             r.get_mut("signals_age").unwrap().status.fetched_at = Some(Utc::now() - Duration::seconds(30 * 3 + 61));
         }
         assert!(value("signals_age").is_unit(), "older than three polls plus grace");
         assert!(status("signals_age").unwrap().stale);
-        published("signals_age", 1, &parsed(2, false), 200, 10, 30);
+        published("signals_age", 1, &parsed(2, false), 200, 10);
         assert!(!value("signals_age").is_unit());
         ensure(&m, 2);
         assert!(value("signals_age").is_unit(), "a save means the fields are the old version's");
@@ -383,8 +417,8 @@ mod tests {
         let s = status("signals_age").unwrap();
         assert!(s.fields.is_empty() && s.fetched_at.is_none() && !s.stale, "the row shows no old values either: {s:?}");
         // [review] The old version's poll lands after the save: dropped under the lock.
-        published("signals_age", 1, &parsed(9, false), 200, 10, 30);
-        failed("signals_age", 1, "late".into(), None, false, 30);
+        published("signals_age", 1, &parsed(9, false), 200, 10);
+        failed("signals_age", 1, "late".into(), None, false);
         let s = status("signals_age").unwrap();
         assert!(value("signals_age").is_unit() && s.last_error.is_none() && due("signals_age", Utc::now()), "a stamp from version 1 changes nothing on version 2: {s:?}");
         remove("signals_age");

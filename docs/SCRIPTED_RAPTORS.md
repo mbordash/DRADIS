@@ -62,7 +62,7 @@ Without a saved raptor in `data/raptors/` nothing polls (browsing the Community 
    starter and set the host, the paths, the fields and, if the provider wants
    a key, the secret's name and header.
 2. Give the engine the key under the name the manifest uses. A `RAPTOR_...`
-   key is set from the raptor's Health tab or from the Setup page's Raptor
+   key is set from the raptor's Settings tab or from the Setup page's Raptor
    secrets panel (it is stored in the same managed secrets file as the venue
    keys and applies at once); a compiled raptor's key (`ODDS_API_KEY`, the
    Alpaca pair) is set on its Setup card as before.
@@ -214,6 +214,37 @@ a missing one.
   database (`raptor_budget`), so a restart does not grant a fresh day. Two
   raptors on one host share the host's allowance (the larger of their caps).
 - Deleting a raptor removes its signal; vipers that declared it read `()`.
+  Its `RAPTOR_...` secret stays in the secrets file (so a reinstall keeps its
+  key) and shows as orphaned on the Setup page's Raptor Secrets panel until
+  you clear it there.
+
+## Settings: the operator's values over the manifest
+
+The manifest is the author's and is replaced whole by a save or a community
+update. What the operator changes lives apart from it, in
+`data/raptors/<name>.settings.json`, and survives both: the raptor's
+**Settings** tab (the counterpart of a scripted viper's).
+
+- **Pause / resume.** Paused, no request leaves the box and vipers read `()`
+  for the raptor; the script, its memory and the settings stay. Resuming
+  polls at once.
+- **Secret.** Set, replace or clear the `RAPTOR_...` key the manifest names.
+  Same managed secrets file as before; this tab is its front door, the Setup
+  page's Raptor Secrets panel lists every raptor key in one place.
+- **Poll interval.** Between the author's `poll_secs.min` (and the engine's
+  30 s floor) and a day; left blank, the manifest default.
+- **Daily request cap.** Only lower than the manifest's: the author's cap is
+  a promise about the provider, and the import confirmation showed it.
+- **Parameters.** Values over the manifest defaults, checked against each
+  parameter's type and range when saved and again each time they are read:
+  an override a later version of the raptor no longer declares, or no longer
+  admits, falls back to the default and the tab lists it as not in force.
+
+Everything is checked before anything changes; a refused save changes
+nothing. A change is in force at the next poll, no restart. An import that
+replaces the raptor keeps the settings too, paused included. Fetch once runs
+under the same values, so a test run sees what the scheduler will use, and
+it works while the raptor is paused.
 
 ## Backups and bundles
 
@@ -239,6 +270,8 @@ was changed after publishing.
 | DELETE | `/api/raptors/scripts/{name}` | Delete; the response names the vipers that declared it |
 | POST | `/api/raptors/scripts/{name}/fetch-once` | `{ source?, manifest? }` → one real request through every rule, against a copy of the state, published to no one; counts against the cap |
 | POST | `/api/raptors/scripts/{name}/reset-state` | Clear the raptor's memory |
+| GET | `/api/raptors/scripts/{name}/settings` | The operator's settings, what they put in force (interval, cap, every parameter, overrides passed over) and the manifest's bounds |
+| PATCH | `/api/raptors/scripts/{name}/settings` | `{ paused?, poll_secs?, daily_request_cap?, params? }`: fields left out keep their value, `null` clears an override, `params` merges key by key; refused whole (422) on any problem |
 | GET | `/api/raptors/scripts/{name}/export` | The raptor as a bundle file |
 | POST | `/api/raptors/import/check` | `{ bundle, name? }` → what an import would do, with the host, paths, secret and budget to confirm |
 | POST | `/api/raptors/import` | `{ bundle, name?, replace? }` → import; it polls within a second |
@@ -254,7 +287,7 @@ was changed after publishing.
 - **"the provider answered 401"** with the secret set: the header or scheme
   is not what the provider wants; check `header` and `scheme`.
 - **Secret shows "not set"**: set it under exactly the manifest's name, from
-  the raptor's Health tab or the Setup page's Raptor secrets panel for a
+  the raptor's Settings tab or the Setup page's Raptor secrets panel for a
   `RAPTOR_...` key, or on the compiled raptor's Setup card for one of its keys. The requests go without it until then. A backup carries
   `RAPTOR_...` keys with the other secrets, so a restore keeps them.
 - **"daily cap reached"**: the raptor waits for the next UTC day. Raise

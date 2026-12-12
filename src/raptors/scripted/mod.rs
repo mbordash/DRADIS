@@ -45,6 +45,7 @@ pub mod net;
 pub mod registry;
 pub mod runtime;
 pub mod scheduler;
+pub mod settings;
 pub mod signals;
 pub mod store;
 pub mod templates;

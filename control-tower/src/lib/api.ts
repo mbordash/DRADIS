@@ -957,6 +957,25 @@ export async function fetchOnceRaptor(name: string, source?: string, manifest?: 
   return res.json();
 }
 
+/** [E127] The operator's settings for one raptor, what they put in force and the manifest's bounds. */
+export async function getRaptorSettings(name: string): Promise<import('./types').RaptorSettingsView> {
+  const res = await fetch(`${BASE}/api/raptors/scripts/${encodeURIComponent(name)}/settings`, { cache: 'no-store' });
+  if (!res.ok) throw await scriptError(res, `GET /api/raptors/scripts/${name}/settings`);
+  return res.json();
+}
+
+/** [E127] Lay a patch over the saved settings. Fields left out keep their
+ *  value, null clears an override, params merge key by key. The engine checks
+ *  every value against the manifest and refuses the whole patch on a problem. */
+export async function patchRaptorSettings(name: string, patch: import('./types').RaptorSettingsPatch): Promise<import('./types').RaptorSettingsView> {
+  const res = await fetch(`${BASE}/api/raptors/scripts/${encodeURIComponent(name)}/settings`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch), cache: 'no-store',
+  });
+  if (!res.ok) throw await scriptError(res, `PATCH /api/raptors/scripts/${name}/settings`);
+  return res.json();
+}
+
 export async function resetRaptorState(name: string): Promise<void> {
   const res = await fetch(`${BASE}/api/raptors/scripts/${encodeURIComponent(name)}/reset-state`, { method: 'POST', cache: 'no-store' });
   if (!res.ok) throw await scriptError(res, `POST /api/raptors/scripts/${name}/reset-state`);

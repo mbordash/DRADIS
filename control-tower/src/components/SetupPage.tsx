@@ -1583,10 +1583,17 @@ function RaptorSecretsPanel({ creds, onChanged, onAuthError }: { creds: Credenti
         {rows.map(c => (
           <div key={c.key} className="space-y-1">
             <div className="flex items-center justify-between gap-2">
-              <label className="text-xs font-mono text-gray-300">{c.key}</label>
+              <label className="text-xs font-mono text-gray-300">
+                {c.key}
+                {(c.raptors?.length ?? 0) === 0 && (
+                  <span className="ml-2 text-[9px] font-mono uppercase border rounded px-1 text-amber-300 border-amber-500/40" title="No saved raptor names this key. It stays until you clear it, so a reinstall keeps its key.">orphaned</span>
+                )}
+              </label>
               <span className={`text-[10px] font-mono ${c.set ? 'text-emerald-400' : 'text-gray-600'}`}>{credentialStatus(c)}</span>
             </div>
-            <p className="text-[10px] font-mono text-gray-500">{c.label}</p>
+            <p className="text-[10px] font-mono text-gray-500">
+              {c.label}{(c.raptors?.length ?? 0) === 0 && c.set && c.source !== 'env' ? '; Clear removes it from the secrets file' : ''}
+            </p>
             <div className="flex flex-wrap items-center gap-2">
               <input
                 type="password"
