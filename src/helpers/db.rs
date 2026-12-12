@@ -1359,6 +1359,10 @@ pub async fn sports_resolved_price(pool: &SqlitePool, token_id: &str) -> Option<
 /// The lane a row belongs to.
 pub const ANCHOR_LANE_ENTRY: &str = "entry";
 pub const ANCHOR_LANE_CONTROL: &str = "control";
+/// [E128] The pre-registered favored-side lane and its complement (the other
+/// side of the same moment). Recorded, settled, never taken.
+pub const ANCHOR_LANE_FAVORED: &str = "favored";
+pub const ANCHOR_LANE_FAVORED_CTRL: &str = "favored_ctrl";
 
 /// One Anchor ledger row (a fill or a control) that has not settled yet.
 #[derive(Debug, Clone, PartialEq)]

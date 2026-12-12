@@ -105,7 +105,7 @@ use rust_decimal::Decimal;
 use tracing::{debug, info, warn};
 
 use crate::config;
-use crate::helpers::db::{ANCHOR_LANE_CONTROL, ANCHOR_LANE_ENTRY};
+use crate::helpers::db::{ANCHOR_LANE_CONTROL, ANCHOR_LANE_ENTRY, ANCHOR_LANE_FAVORED, ANCHOR_LANE_FAVORED_CTRL};
 use crate::helpers::dynamic_config::DynamicConfig;
 use crate::helpers::volatility::norm_cdf;
 use crate::orchestrator::strategy::{Strategy, StrategyContext};
@@ -561,6 +561,58 @@ pub fn control_side(r: Reading, secs_left: i64, yes: SideQuote, no: SideQuote, g
         if best.is_none_or(|b| pick.edge < b.edge) { best = Some(pick); }
     }
     best
+}
+
+/// [E128] The favored-side lane, pre-registered 2026-12-13 from the review of
+/// the real-book replay (spike section 8: one week of Kalshi tick books, the
+/// anchored model's cheap-band edge zero once per hour, and the one slice that
+/// survived ~15 cuts was the FAVORED side at 0.60-0.80 with z between 1 and 2,
+/// +13.6c +-3.9 over 44 hours in an up-drift week). The rule is fixed here so
+/// the live record can confirm or refuse it without another cut: minutes 30 to
+/// 55 of the hour (300 to 1800 s left), the side whose ask is in [0.60, 0.80),
+/// z in [1, 2], `fair − ask − fee ≥ 0.04`, once per market, held to
+/// settlement. Its complement is the other side of the same moment at its own
+/// ask, so the lane is scored as lane minus complement, and the decision is
+/// read at 100 settled favored rows: the expected result is fair pricing.
+///
+/// No knob, and the squadron's entry window and vol cap do not bind it: the
+/// block runs before those refusals. What does filter it, the same way it
+/// filters the entry and control lanes: the viper enabled on the squadron, an
+/// hourly market with a strike, the vol sampler warm (200 returns after a
+/// restart), and an anchor readable (20 samples within 600 s from a YES mid
+/// inside 0.15-0.85 with the spread at most 6c). It never trades.
+pub const FAVORED_MIN_PRICE: f64 = 0.60;
+pub const FAVORED_MAX_PRICE: f64 = 0.80;
+pub const FAVORED_MIN_Z: f64 = 1.0;
+pub const FAVORED_MAX_Z: f64 = 2.0;
+pub const FAVORED_MIN_EDGE: f64 = 0.04;
+pub const FAVORED_MIN_SECS_TO_CLOSE: i64 = 300;
+pub const FAVORED_MAX_SECS_TO_CLOSE: i64 = 1800;
+
+/// Whether `secs_left` is inside the favored lane's own window.
+pub fn favored_window(secs_left: i64) -> bool {
+    (FAVORED_MIN_SECS_TO_CLOSE..=FAVORED_MAX_SECS_TO_CLOSE).contains(&secs_left)
+}
+
+/// The favored lane's candidate and its complement: `(favored, other)`, the
+/// other side priced at its own ask (`None` when that side has no ask). The
+/// complement's `edge` is its own `fair − ask − fee`; the ledger keeps fair,
+/// price and fee, from which it is derivable, not the edge itself.
+pub fn favored_side(r: Reading, secs_left: i64, yes: SideQuote, no: SideQuote, fee: impl Fn(f64) -> f64) -> Option<(Pick, Option<Pick>)> {
+    if !favored_window(secs_left) { return None; }
+    if r.z < FAVORED_MIN_Z || r.z > FAVORED_MAX_Z { return None; }
+    let pick = |is_yes: bool, q: SideQuote, fair: f64| -> Option<Pick> {
+        let ask = q.ask?;
+        if ask <= 0.0 || ask >= 1.0 { return None; }
+        let f = fee(ask);
+        Some(Pick { is_yes, ask, fair, edge: fair - ask - f, fee: f })
+    };
+    for (is_yes, q, other_q, fair) in [(true, yes, no, r.fair_yes), (false, no, yes, 1.0 - r.fair_yes)] {
+        let Some(p) = pick(is_yes, q, fair) else { continue };
+        if p.ask < FAVORED_MIN_PRICE || p.ask >= FAVORED_MAX_PRICE || p.edge < FAVORED_MIN_EDGE { continue; }
+        return Some((p, pick(!is_yes, other_q, 1.0 - fair)));
+    }
+    None
 }
 
 // ─── Exit ────────────────────────────────────────────────────────────────────
@@ -1260,8 +1312,8 @@ impl AnchorStrategy {
                     let pnl = per_contract * row.shares;
                     if row.lane != ANCHOR_LANE_ENTRY {
                         if crate::helpers::db::anchor_shadow_close(&pool_c, row.id, px, "settlement", pnl).await {
-                            info!("⚓ Anchor control settled [{}] {} at ${:.3}, resolved ${:.2}: {:+.2}c per contract (never taken)",
-                                  row.market, row.side, row.entry_price, px, per_contract * 100.0);
+                            info!("⚓ Anchor {} lane settled [{}] {} at ${:.3}, resolved ${:.2}: {:+.2}c per contract (never taken)",
+                                  row.lane, row.market, row.side, row.entry_price, px, per_contract * 100.0);
                         }
                         return;
                     }
@@ -1326,8 +1378,14 @@ impl AnchorStrategy {
         if refresh {
             let s = crate::helpers::db::anchor_shadow_summary(&pool, &asset, ANCHOR_LANE_ENTRY).await;
             let c = crate::helpers::db::anchor_shadow_summary(&pool, &asset, ANCHOR_LANE_CONTROL).await;
+            let f = crate::helpers::db::anchor_shadow_summary(&pool, &asset, ANCHOR_LANE_FAVORED).await;
+            let fc = crate::helpers::db::anchor_shadow_summary(&pool, &asset, ANCHOR_LANE_FAVORED_CTRL).await;
             let control = if c.closed == 0 { String::new() } else {
                 format!(" | control: {} settled, {:+.1}c per contract", c.closed, 100.0 * c.net_per_contract)
+            };
+            // [E128] The favored lane reads as lane minus complement.
+            let control = if f.closed == 0 { control } else {
+                format!("{control} | favored: {} settled, {:+.1}c vs complement ({}) {:+.1}c", f.closed, 100.0 * f.net_per_contract, fc.closed, 100.0 * fc.net_per_contract)
             };
             let mode = if ctx.dynamic_config.ghost_mode { "simulated" } else { "live" };
             let line = if s.closed == 0 {
@@ -1421,13 +1479,14 @@ impl Strategy for AnchorStrategy {
             Self::yes_mid(&ctx.snapshot), sigma, secs_left as f64,
         );
         let gates = Gates::from_config(dc);
-        if secs_left > gates.max_secs_to_close || secs_left < gates.min_secs_to_close {
+        // [E128] The entry window and the regime cap refuse the entry and
+        // control lanes, but the favored lane registers its own window and no
+        // vol cap, so those two refusals are held here and applied after its
+        // block has had this tick. Outside both windows nothing has a look.
+        let outside_window = secs_left > gates.max_secs_to_close || secs_left < gates.min_secs_to_close;
+        let over_vol_cap = vol_ann > vol_cap;
+        if outside_window && !favored_window(secs_left) {
             idle("outside the entry window");
-            return Ok(StrategySignal::NoSignal);
-        }
-        if vol_ann > vol_cap {
-            dwell_reset(&mut lock(&g.dwell), &market_key);
-            idle(&format!("realized vol {:.0}% above the {:.0}% regime cap", vol_ann * 100.0, vol_cap * 100.0));
             return Ok(StrategySignal::NoSignal);
         }
         let Some(anchor) = anchor else {
@@ -1479,6 +1538,44 @@ impl Strategy for AnchorStrategy {
         let fee = |p: f64| crate::venues::taker_fee_per_share(Decimal::try_from(p).unwrap_or(Decimal::ZERO))
             .to_f64().unwrap_or(0.0);
         let close_s = now_s + secs_left;
+
+        // [E128] The favored lane: once per market, with its complement, both
+        // recorded and never taken. Sampled on every tick the anchor is readable,
+        // before the entry window, the vol cap and the open-position check, so an
+        // hour the entry lane filled still records its favored row.
+        if let Some((f, other)) = favored_side(r, secs_left, yes, no, &fee) {
+            let taken = |s: &str| lock(&g.held).contains(&held_key(ANCHOR_LANE_FAVORED, &market_key, s));
+            if !taken("YES") && !taken("NO") {
+                let rows = std::iter::once((ANCHOR_LANE_FAVORED, f)).chain(other.map(|o| (ANCHOR_LANE_FAVORED_CTRL, o)));
+                for (lane, p) in rows {
+                    let side = if p.is_yes { "YES" } else { "NO" };
+                    let token = if p.is_yes { &market.yes_token } else { &market.no_token };
+                    let depth = if p.is_yes { yes.ask_depth } else { no.ask_depth };
+                    if crate::helpers::db::anchor_shadow_open(
+                        &pool, &asset, lane, &ctx.squadron_id, &market_key, &market.condition_id,
+                        token.as_str(), &market.market_name, side, close_s, p.ask, gates.contracts, p.fee, p.fair,
+                        anchor.basis, sigma, r.z, secs_left, spot, strike, depth, None, Some(anchor.spread), spot_range,
+                        drift_60m, drift_10m,
+                    ).await {
+                        lock(&g.held).insert(held_key(lane, &market_key, side));
+                        if lane == ANCHOR_LANE_FAVORED {
+                            info!("⚓ Anchor favored lane on {}: {} at ${:.3}, fair {:.3}, z {:.2}; recorded, never taken",
+                                  market.market_name, side, p.ask, p.fair, r.z);
+                        }
+                    }
+                }
+            }
+        }
+
+        if outside_window {
+            idle("outside the entry window");
+            return Ok(StrategySignal::NoSignal);
+        }
+        if over_vol_cap {
+            dwell_reset(&mut lock(&g.dwell), &market_key);
+            idle(&format!("realized vol {:.0}% above the {:.0}% regime cap", vol_ann * 100.0, vol_cap * 100.0));
+            return Ok(StrategySignal::NoSignal);
+        }
 
         // What this viper already holds: one position per market, from the map
         // the dispatcher fills; and the cap over every unsettled fill, from the
@@ -2150,6 +2247,42 @@ mod tests {
         assert!(control_side(r, 100, q(0.46, 50.0), q(0.56, 50.0), &gates()).is_none(), "outside the window");
         assert!(control_side(r, 1200, q(0.46, 2.0), q(0.56, 50.0), &gates()).is_none(), "a thin ask is not a print we could have hit");
         assert!(control_side(r, 1200, q(0.70, 50.0), q(0.32, 50.0), &gates()).is_none(), "outside the band on both sides");
+    }
+
+    /// [E128] The favored lane takes the dear side only inside its fixed rule,
+    /// with the other side of the same moment as its complement.
+    #[test]
+    fn the_favored_lane_is_the_pre_registered_rule_and_carries_its_complement() {
+        let fee = |p: f64| 0.07 * p * (1.0 - p);
+        // Fair YES 0.78, z 1.3: YES at 0.70 is eight cents cheap before the ~1.5c fee.
+        let r = Reading { fair_yes: 0.78, z: 1.3, basis_sigmas: 0.1, drift_frac: 0.0 };
+        let (f, other) = favored_side(r, 900, q(0.70, 50.0), q(0.31, 50.0), fee).expect("a favored pick");
+        assert!(f.is_yes && (f.ask - 0.70).abs() < 1e-12);
+        assert!((f.edge - (0.78 - 0.70 - fee(0.70))).abs() < 1e-12);
+        let o = other.expect("the complement");
+        assert!(!o.is_yes && (o.ask - 0.31).abs() < 1e-12 && (o.fair - 0.22).abs() < 1e-12);
+        // The NO side works the same way.
+        let rn = Reading { fair_yes: 0.22, z: 1.3, basis_sigmas: 0.1, drift_frac: 0.0 };
+        let (f, _) = favored_side(rn, 900, q(0.31, 50.0), q(0.70, 50.0), fee).expect("a favored NO");
+        assert!(!f.is_yes);
+        // Refusals: edge inside the margin, ask outside 0.60-0.80, z outside 1-2, outside minutes 30-55.
+        let thin = Reading { fair_yes: 0.73, ..r };
+        assert!(favored_side(thin, 900, q(0.70, 50.0), q(0.31, 50.0), fee).is_none(), "three cents before fee is inside the margin");
+        assert!(favored_side(r, 900, q(0.58, 50.0), q(0.43, 50.0), fee).is_none(), "below the band");
+        assert!(favored_side(r, 900, q(0.80, 50.0), q(0.21, 50.0), fee).is_none(), "0.80 is outside the half-open band");
+        assert!(favored_side(Reading { z: 0.9, ..r }, 900, q(0.70, 50.0), q(0.31, 50.0), fee).is_none(), "z under 1");
+        assert!(favored_side(Reading { z: 2.1, ..r }, 900, q(0.70, 50.0), q(0.31, 50.0), fee).is_none(), "z over 2");
+        assert!(favored_side(r, 299, q(0.70, 50.0), q(0.31, 50.0), fee).is_none(), "inside the last five minutes");
+        assert!(favored_side(r, 1801, q(0.70, 50.0), q(0.31, 50.0), fee).is_none(), "before minute 30");
+        assert!(favored_window(300) && favored_window(1800) && !favored_window(299) && !favored_window(1801));
+        // The lane's window is wider than the default entry window (1200-1800 s),
+        // so the evaluate_entry path must not refuse on the entry window before
+        // the favored block: minutes 40 to 55 belong to the lane alone.
+        assert!(favored_window(900) && 900 < crate::config::ANCHOR_MIN_SECS_TO_CLOSE);
+        // No ask on the other side: the lane still records, without a complement.
+        let none = SideQuote { ask: None, ask_depth: 0.0, obi: -1.0 };
+        let (_, other) = favored_side(r, 900, q(0.70, 50.0), none, fee).expect("favored without a complement");
+        assert!(other.is_none());
     }
 
     /// An empty lane summarizes to zeros without an error: SUM over no rows is
