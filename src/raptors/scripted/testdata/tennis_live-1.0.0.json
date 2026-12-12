@@ -1,0 +1,104 @@
+{
+  "format": 2,
+  "manifest": {
+    "name": "tennis_live",
+    "display_name": "Tennis Live Score",
+    "description": "Live tennis event state from livetennisapi.com: one tracked match's sets, games, serving side and a derived break-point flag. Observe-only; no viper trades on it yet.",
+    "host": "api.livetennisapi.com",
+    "scheme": "https",
+    "secret": {
+      "name": "RAPTOR_LIVETENNIS_KEY",
+      "header": "authorization",
+      "scheme": "Bearer"
+    },
+    "paths": [
+      "/api/public/v1/matches"
+    ],
+    "poll_secs": {
+      "default": 900,
+      "min": 60
+    },
+    "daily_request_cap": 96,
+    "max_response_bytes": 262144,
+    "fields": {
+      "break_point": {
+        "type": "bool",
+        "description": "the receiver holds a break point (never in a tiebreak)"
+      },
+      "games_1": {
+        "type": "int",
+        "description": "games won by player 1 in the current set"
+      },
+      "games_2": {
+        "type": "int",
+        "description": "games won by player 2 in the current set"
+      },
+      "is_tiebreak": {
+        "type": "bool",
+        "description": "the current game is a tiebreak"
+      },
+      "match_label": {
+        "type": "string",
+        "description": "\"A vs B\""
+      },
+      "num_live": {
+        "type": "int",
+        "description": "live matches in the sample; 0 is a quiet hour, not a fault"
+      },
+      "points": {
+        "type": "string",
+        "description": "in-game points, e.g. 30-40"
+      },
+      "score_age_secs": {
+        "type": "int",
+        "description": "age of the score's own timestamp; -1 unknown"
+      },
+      "score_at": {
+        "type": "string",
+        "description": "the score's timestamp as the feed gave it"
+      },
+      "server": {
+        "type": "int",
+        "description": "serving side, 1 or 2; 0 unknown"
+      },
+      "sets_1": {
+        "type": "int",
+        "description": "sets won by player 1 in the tracked match"
+      },
+      "sets_2": {
+        "type": "int",
+        "description": "sets won by player 2"
+      },
+      "tour": {
+        "type": "string",
+        "description": "atp, wta, challenger, itf, juniors"
+      },
+      "tournament": {
+        "type": "string",
+        "description": ""
+      }
+    },
+    "params": {
+      "tour": {
+        "type": "string",
+        "default": "",
+        "min": null,
+        "max": null,
+        "description": "atp, wta, challenger, itf, juniors, or blank for all tours"
+      }
+    }
+  },
+  "source": "// The Live Tennis API's live-match list, reduced to one tracked match's\n// event state. Field for field the compiled tennis raptor, as a script.\n\nfn request(ctx) {\n    let q = #{ status: \"live\" };\n    if ctx.params.tour != \"\" { q.tour = ctx.params.tour; }\n    #{ path: \"/api/public/v1/matches\", query: q }\n}\n\n// A string field, or \"\" for anything that is not a string.\nfn str(v) { if type_of(v) == \"string\" { v } else { \"\" } }\n\n// players.p1.name / players.p2.name, \"?\" when missing.\nfn player(m, side) {\n    let p = m.players;\n    if type_of(p) != \"map\" { return \"?\"; }\n    let x = p[side];\n    if type_of(x) != \"map\" || type_of(x.name) != \"string\" { return \"?\"; }\n    x.name\n}\n\n// The tracked match: sticky on `tracked` while it is still live with a score,\n// else the match with the freshest score timestamp (RFC 3339 \"Z\" strings sort\n// chronologically), ties to the lowest id. Matches with no score object carry\n// no event state and are not selectable.\nfn pick(live, tracked) {\n    if tracked != () {\n        for m in live {\n            if m.id == tracked && type_of(m.score) == \"map\" { return m; }\n        }\n    }\n    let best = ();\n    let best_ts = \"\";\n    let best_id = 0;\n    for m in live {\n        if type_of(m.score) != \"map\" || type_of(m.id) != \"i64\" { continue; }\n        let ts = str(m.score.timestamp);\n        if best == () || ts > best_ts || (ts == best_ts && m.id < best_id) {\n            best = m; best_ts = ts; best_id = m.id;\n        }\n    }\n    best\n}\n\n// Games won in the current set for one side: the last entry of that side's\n// per-set list. Empty or missing lists read as 0 (seen on completed matches).\nfn last_games(games, side) {\n    if type_of(games) != \"array\" || games.len() <= side { return 0; }\n    let s = games[side];\n    if type_of(s) != \"array\" || s.len() == 0 { return 0; }\n    let g = s[s.len() - 1];\n    if type_of(g) == \"i64\" { g } else { 0 }\n}\n\n// One side's in-game point string (\"0\", \"15\", \"30\", \"40\", \"AD\"); entries can be null.\nfn point(points, side) {\n    if type_of(points) != \"array\" || points.len() <= side { return (); }\n    let p = points[side];\n    if type_of(p) == \"string\" { p } else { () }\n}\n\n// The receiver holds a break point: at AD, or at 40 while the server is below\n// 40. Deuce and server advantage are not; a tiebreak never is; an unknown\n// server or a missing point string is never a guess.\nfn break_point(server, p1, p2, tiebreak) {\n    if tiebreak || p1 == () || p2 == () { return false; }\n    let s = (); let r = ();\n    if server == 1 { s = p1; r = p2; } else if server == 2 { s = p2; r = p1; } else { return false; }\n    if r == \"AD\" { return true; }\n    r == \"40\" && (s == \"0\" || s == \"15\" || s == \"30\")\n}\n\nfn neutral(n) {\n    #{ num_live: n, server: 0, break_point: false, is_tiebreak: false, score_age_secs: -1, stale: false }\n}\n\nfn parse(ctx, body) {\n    let live = body.data;\n    if type_of(live) != \"array\" { throw \"expected { data: [...] }\"; }\n    let n = live.len();\n    if n == 0 { this.tracked = (); return neutral(0); }\n    let m = pick(live, this.tracked);\n    if m == () { this.tracked = (); return neutral(n); }\n    this.tracked = m.id;\n    let sc = m.score;\n    let sets_1 = 0; let sets_2 = 0;\n    if type_of(sc.sets) == \"array\" && sc.sets.len() >= 2 {\n        if type_of(sc.sets[0]) == \"i64\" { sets_1 = sc.sets[0]; }\n        if type_of(sc.sets[1]) == \"i64\" { sets_2 = sc.sets[1]; }\n    }\n    let p1 = point(sc.points, 0);\n    let p2 = point(sc.points, 1);\n    let server = if sc.server == 1 || sc.server == 2 { sc.server } else { 0 };\n    let tb = sc.is_tiebreak == true;\n    let at = if type_of(sc.timestamp) == \"string\" { parse_rfc3339(sc.timestamp) } else { () };\n    let age = if at == () { -1 } else if ctx.now_secs > at { ctx.now_secs - at } else { 0 };\n    #{\n        num_live: n,\n        sets_1: sets_1, sets_2: sets_2,\n        games_1: last_games(sc.games, 0), games_2: last_games(sc.games, 1),\n        server: server,\n        break_point: break_point(server, p1, p2, tb),\n        is_tiebreak: tb,\n        score_age_secs: age,\n        match_label: `${player(m, \"p1\")} vs ${player(m, \"p2\")}`,\n        tournament: str(m.tournament),\n        tour: str(m.tour),\n        points: if p1 != () && p2 != () { `${p1}-${p2}` } else { \"\" },\n        score_at: str(sc.timestamp),\n        stale: age > 600\n    }\n}\n",
+  "readme": "# Tennis Live Score\n\nOne tracked live tennis match from the [Live Tennis API](https://livetennisapi.com),\nreduced to the event state a script viper can read: sets and games for each\nplayer, who is serving, whether the receiver holds a break point, whether the\ngame is a tiebreak, the in-game points, and how old the score is.\n\n## What it publishes\n\n| field | type | meaning |\n|---|---|---|\n| `num_live` | int | live matches in the sample; 0 is a quiet hour, not a fault |\n| `sets_1`, `sets_2` | int | sets won in the tracked match |\n| `games_1`, `games_2` | int | games won in the current set |\n| `server` | int | serving side, 1 or 2; 0 unknown |\n| `break_point` | bool | the receiver holds a break point (never in a tiebreak) |\n| `is_tiebreak` | bool | the current game is a tiebreak |\n| `score_age_secs` | int | age of the score's own timestamp; -1 unknown |\n| `match_label` | string | \"A vs B\" |\n| `tournament`, `tour` | string | from the feed |\n| `points` | string | in-game points, e.g. 30-40 |\n| `score_at` | string | the score's timestamp as the feed gave it |\n\nThe tracked match is sticky: once chosen it stays tracked while it is live,\nthen the freshest score takes over. A score older than ten minutes marks the\nsample stale, and vipers read `()` for the raptor until a fresh one arrives.\n\n## What it needs\n\n- A Live Tennis API key, set in DRADIS as `RAPTOR_LIVETENNIS_KEY` (from the\n  raptor's Health tab or Setup's Raptor Secrets panel). The free tier allows\n  100 requests a day; the default poll of 900 seconds with a cap of 96 stays\n  inside it. Do not run two raptors on one free key.\n- Optional parameter `tour`: `atp`, `wta`, `challenger`, `itf`, `juniors`,\n  or blank for every tour. A misspelled tour returns an empty list, which\n  looks like a quiet hour.\n\n## What to watch\n\nObserve-only: no viper trades on this signal, and the tracked match is chosen\nfor liveness, not because it maps to a listed market. Tennis has quiet hours\nevery day; `num_live` 0 with a healthy badge is normal.\n\n## History\n\nDRADIS carried a compiled tennis raptor with these fields from 1.3 to 1.9.9.\nThis script replaced it in 2.0.0, and this folder is the same raptor\npublished for import.\n",
+  "license": "MIT",
+  "publisher": "mbordash",
+  "version": "1.0.0",
+  "api_version": 1,
+  "sha256": "841132b329666bf4b56a34ff1fc353e818cba7f93ab82bf4be8670820e56669b",
+  "registry_signature": {
+    "envelope": 1,
+    "key_id": "reg-2026-11",
+    "published_at": "2026-12-12T16:35:48Z",
+    "sig": "7cf66c3929d2498e9de616501e078c3a472a47d5d7eef6a4b6415471fca999d89538735766233c96367e1abc8c5cf735006666ccd20bd60a0b9ba73610ec7300"
+  }
+}

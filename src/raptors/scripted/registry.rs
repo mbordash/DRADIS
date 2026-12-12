@@ -418,6 +418,27 @@ mod tests {
         assert!(check_fetched(&b, "mbordash", "tennis_live", "1.0.0", &listed).unwrap_err().contains("unsigned"));
     }
 
+    /// The first published raptor bundle, verified with the trusted key
+    /// compiled into this build: a key rotation that drops it, or a change to
+    /// the envelope or digest, fails here before it fails for operators.
+    #[test]
+    fn the_published_seed_bundle_verifies_with_the_trusted_key() {
+        let b: RaptorBundle = serde_json::from_str(include_str!("testdata/tennis_live-1.0.0.json")).unwrap();
+        let s = verify_bundle(&b).unwrap().expect("signed");
+        assert_eq!((s.publisher.as_str(), s.version.as_str(), s.key_id.as_str()), ("mbordash", "1.0.0", "reg-2026-11"));
+        assert_eq!(b.sha256, bundle::content_digest(&b.manifest, &b.source), "the digest definition still matches the published one");
+        assert_eq!((b.manifest.host.as_str(), b.manifest.secret.as_ref().map(|x| x.name.as_str())), ("api.livetennisapi.com", Some("RAPTOR_LIVETENNIS_KEY")));
+        let mut t = b.clone();
+        t.readme.push('x');
+        assert!(verify_bundle(&t).is_err(), "the readme is signed too");
+        let mut t = b.clone();
+        t.manifest.host = "evil.example.com".into();
+        assert!(verify_bundle(&t).is_err(), "the host is signed");
+        // The import path accepts it as signed, with the registry as origin.
+        let c = bundle::check_import(&b, None, chrono::Utc::now());
+        assert!(c.problems.is_empty(), "{:?}", c.problems);
+    }
+
     #[test]
     fn the_origin_is_the_raptor_one() {
         assert!(ORIGIN.ends_with("/api/raptors"));
