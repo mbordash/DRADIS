@@ -76,7 +76,7 @@ pub fn scope_for_group(group: &str) -> Option<ConfigScope> {
         // A Raptor's own feed settings: one Raptor serves the whole instance and reads
         // them off the global watch rather than a squadron snapshot. Rendered on that
         // Raptor's card in Setup, via `settings_group` in `RAPTOR_SOURCES`.
-        "Sports Raptor" | "Tennis Raptor" => ConfigScope::Global,
+        "Sports Raptor" => ConfigScope::Global,
         // Per-squadron: rendered on a squadron page, read from its own row.
         "Order Book" | "Exit Accounting" => ConfigScope::Squadron,
         // Line-quality gates BOTH sports consumers read (FairValue and Maker), so
@@ -1114,9 +1114,8 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
     // The minimums are deliberate and are about the provider, not about DRADIS:
     // these values set an outbound request rate against a third-party API, and
     // the LLM autonomy tiers can move config, so an unclamped field risks
-    // getting the operator's key rate-limited or banned. Live Tennis allows
-    // 30 req/min, hence a 5s floor with headroom; The Odds API is billed per
-    // request on every tier, so its floor is higher.
+    // getting the operator's key rate-limited or banned. The Odds API is billed
+    // per request on every tier, so its floor is high.
     // Exit accounting — venue-neutral, applies to every viper, so it is not
     // filed under a strategy card.
     {
@@ -1267,14 +1266,8 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
         // in `RAPTOR_SOURCES`. One pooled group could only be rendered under some
         // heading belonging to no Raptor at all, which is how the sports ledger's
         // settings ended up filed as engine-wide switches.
-        let tennis = "Tennis Raptor"; let sports = "Sports Raptor";
+        let sports = "Sports Raptor";
         let e: Option<&'static str> = None;
-        v.push(F::new(tennis, e, "tennis_poll_secs", "Tennis Poll Interval", "secs", false,
-            "Seconds between Tennis Raptor (Live Tennis API) polls. The 900s default keeps an all-day run inside the free tier's 100 requests/day; ~60s gives near point-level tracking but needs a paid plan.")
-            .range(5.0, 86_400.0).step(5.0).unit("s"));
-        v.push(F::new(tennis, e, "tennis_low_budget_warn", "Tennis Budget Warning", "secs", true,
-            "Warn when the Live Tennis API reports this many requests remaining in the current window.")
-            .min(0.0).step(5.0));
 
         // Free-text provider identifiers. These have no min/max because the
         // valid set belongs to the upstream API, not to DRADIS — the value is
@@ -1614,8 +1607,6 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
             "Consensus movement against a resting board-lane bid, in points from the consensus it was placed against, that pulls it.").min(0.0).step(0.005));
         v.push(F::new(bb, None, "bookline_board_pull_before_start_secs", "Pull Before Kick-off", "secs", true,
             "Seconds before kick-off at which the board lane stops quoting and pulls what rests. The free feed goes stale at kick-off and in-play is out of scope. This is also where the edge taper bottoms out at Min Edge.").min(0.0).step(60.0).unit("s"));
-        v.push(F::new(tennis, e, "tennis_tour", "Tennis Tour", "string", true,
-            "Live Tennis API tour filter: atp, wta, challenger, itf, juniors — or blank for all tours. ⚠️ Not validated, and this one fails SILENTLY: a misspelt tour returns an empty match list, which is indistinguishable from tennis being off-season or between sessions. Leave blank if unsure."));
     }
 
     // ── Build caps narrow the declared range ─────────────────────────────────

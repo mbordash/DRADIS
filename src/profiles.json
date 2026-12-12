@@ -237,8 +237,6 @@
         "convergence_resting_tp_enabled": true,
         "fairvalue_obi_adverse_block": "-0.60",
         "fairvalue_obi_clear_secs": 15,
-        "tennis_poll_secs": 900,
-        "tennis_low_budget_warn": 20,
         "sports_odds_regions": "us",
         "enable_sports_fairvalue": false,
         "sports_fairvalue_min_edge": "0.05",
@@ -294,8 +292,7 @@
         "bookline_resting_tp_edge": "0.03",
         "sports_fairvalue_max_dispersion": "0.04",
         "sports_fairvalue_settle_hold": true,
-        "sports_fairvalue_catastrophic_armed": true,
-        "tennis_tour": ""
+        "sports_fairvalue_catastrophic_armed": true
       }
     },
     "balanced": {
@@ -534,8 +531,6 @@
         "convergence_resting_tp_enabled": true,
         "fairvalue_obi_adverse_block": "-0.60",
         "fairvalue_obi_clear_secs": 15,
-        "tennis_poll_secs": 900,
-        "tennis_low_budget_warn": 20,
         "sports_odds_regions": "us",
         "enable_sports_fairvalue": false,
         "sports_fairvalue_min_edge": "0.03",
@@ -591,8 +586,7 @@
         "bookline_resting_tp_edge": "0.03",
         "sports_fairvalue_max_dispersion": "0.06",
         "sports_fairvalue_settle_hold": true,
-        "sports_fairvalue_catastrophic_armed": true,
-        "tennis_tour": ""
+        "sports_fairvalue_catastrophic_armed": true
       }
     },
     "aggressive": {
@@ -831,8 +825,6 @@
         "convergence_resting_tp_enabled": true,
         "fairvalue_obi_adverse_block": "-0.60",
         "fairvalue_obi_clear_secs": 15,
-        "tennis_poll_secs": 900,
-        "tennis_low_budget_warn": 20,
         "sports_odds_regions": "us",
         "enable_sports_fairvalue": false,
         "sports_fairvalue_min_edge": "0.02",
@@ -888,8 +880,7 @@
         "bookline_resting_tp_edge": "0.03",
         "sports_fairvalue_max_dispersion": "0.10",
         "sports_fairvalue_settle_hold": true,
-        "sports_fairvalue_catastrophic_armed": true,
-        "tennis_tour": ""
+        "sports_fairvalue_catastrophic_armed": true
       }
     }
   }

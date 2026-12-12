@@ -60,9 +60,10 @@ Without a `raptors/` folder on the data volume none of this runs.
    the blank starter, and set the host, the paths, the fields and, if the
    provider wants a key, the secret's name and header.
 2. Give the engine the key under the name the manifest uses. A `RAPTOR_...`
-   key is set from the raptor's Health tab (it is stored in the same managed
-   secrets file as the venue keys and applies at once); a Setup raptor key
-   (`LIVETENNIS_API_KEY` and the others) is set on the Setup page as before.
+   key is set from the raptor's Health tab or from the Setup page's Raptor
+   secrets panel (it is stored in the same managed secrets file as the venue
+   keys and applies at once); a compiled raptor's key (`ODDS_API_KEY`, the
+   Alpaca pair) is set on its Setup card as before.
 3. **Fetch once.** The page shows the request made, the status, the bytes,
    the time and the parsed fields, or the refusal. This spends one request
    of the day's cap.
@@ -82,7 +83,7 @@ Without a `raptors/` folder on the data volume none of this runs.
   "description": "Live tennis event state from livetennisapi.com.",
   "host": "api.livetennisapi.com",
   "scheme": "https",
-  "secret": { "name": "LIVETENNIS_API_KEY", "header": "authorization", "scheme": "Bearer" },
+  "secret": { "name": "RAPTOR_LIVETENNIS_KEY", "header": "authorization", "scheme": "Bearer" },
   "paths": ["/api/public/v1/matches"],
   "poll_secs": { "default": 900, "min": 60 },
   "daily_request_cap": 96,
@@ -103,8 +104,7 @@ Without a `raptors/` folder on the data volume none of this runs.
 - `host`: a lowercase DNS name, nothing else: no scheme, port, path or
   address. `scheme` is always `https`.
 - `secret` (optional): `name` is `RAPTOR_<NAME>` (A-Z, 0-9, `_`) or a key the
-  Setup raptor panel manages (`LIVETENNIS_API_KEY`, `ODDS_API_KEY`, the
-  Alpaca pair). `header` is `authorization` with a `scheme` (`Bearer`), or a
+  Setup raptor panel manages (`ODDS_API_KEY`, the Alpaca pair). `header` is `authorization` with a `scheme` (`Bearer`), or a
   custom `x-...` header carrying the bare value. No other header, and no
   query-string secrets: a provider that wants `?apiKey=` cannot be used.
 - `paths`: at least one; `/exact`, `/prefix/*`, or `/*` for every path on
@@ -162,12 +162,12 @@ fn parse(ctx, body) {
 ## The templates
 
 - **Blank raptor**: the two functions, a placeholder host, two fields.
-- **Tennis Live Score** (`tennis_live`): the engine's compiled tennis raptor
-  rewritten as a script, field for field (sets, games, serving side, break
-  point, tiebreak, score age, match label), against livetennisapi.com with
-  `LIVETENNIS_API_KEY` from Setup. It is the proving case for Build a Raptor:
-  the two run side by side on a test instance before the compiled one is
-  removed. Observe-only; no viper trades on it.
+- **Tennis Live Score** (`tennis_live`): one tracked live match from
+  livetennisapi.com (sets, games, serving side, break point, tiebreak, score
+  age, match label) with `RAPTOR_LIVETENNIS_KEY`. It replaced the compiled
+  tennis raptor that DRADIS carried until 1.9.9, field for field. Observe-only;
+  no viper trades on it. The same raptor is published in dradis-contrib under
+  `raptors/mbordash/tennis_live/`.
 
 ## What vipers see
 
@@ -231,8 +231,8 @@ yet.
 - **"the provider answered 401"** with the secret set: the header or scheme
   is not what the provider wants; check `header` and `scheme`.
 - **Secret shows "not set"**: set it under exactly the manifest's name, from
-  the raptor's Health tab for a `RAPTOR_...` key or on the Setup page for a
-  Setup raptor key. The requests go without it until then. A backup carries
+  the raptor's Health tab or the Setup page's Raptor secrets panel for a
+  `RAPTOR_...` key, or on the compiled raptor's Setup card for one of its keys. The requests go without it until then. A backup carries
   `RAPTOR_...` keys with the other secrets, so a restore keeps them.
 - **"daily cap reached"**: the raptor waits for the next UTC day. Raise
   `daily_request_cap` (up to 2,880) or lengthen the poll.

@@ -201,14 +201,14 @@ pub fn all() -> Vec<Template> {
         Template {
             id: "tennis_live",
             title: "Tennis Live Score",
-            summary: "The Live Tennis API's one tracked live match: sets, games, server, break point. Needs LIVETENNIS_API_KEY in Setup. Free tier: 100 requests a day.",
+            summary: "The Live Tennis API's one tracked live match: sets, games, server, break point. Needs RAPTOR_LIVETENNIS_KEY (set it from the Health tab or on Setup). Free tier: 100 requests a day.",
             manifest: serde_json::json!({
                 "name": "tennis_live",
                 "display_name": "Tennis Live Score",
                 "description": "Live tennis event state from livetennisapi.com: one tracked match's sets, games, serving side and a derived break-point flag. Observe-only; no viper trades on it yet.",
                 "host": "api.livetennisapi.com",
                 "scheme": "https",
-                "secret": { "name": "LIVETENNIS_API_KEY", "header": "authorization", "scheme": "Bearer" },
+                "secret": { "name": "RAPTOR_LIVETENNIS_KEY", "header": "authorization", "scheme": "Bearer" },
                 "paths": ["/api/public/v1/matches"],
                 "poll_secs": { "default": 900, "min": 60 },
                 "daily_request_cap": 96,

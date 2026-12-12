@@ -398,7 +398,7 @@ pub(crate) mod tests {
             "description": "Live tennis event state.",
             "host": "api.livetennisapi.com",
             "scheme": "https",
-            "secret": { "name": "LIVETENNIS_API_KEY", "header": "authorization", "scheme": "Bearer" },
+            "secret": { "name": "RAPTOR_LIVETENNIS_KEY", "header": "authorization", "scheme": "Bearer" },
             "paths": ["/api/public/v1/matches"],
             "poll_secs": { "default": 900, "min": 60 },
             "daily_request_cap": 96,
@@ -430,7 +430,7 @@ pub(crate) mod tests {
             m.secret = Some(Secret { name: bad.into(), header: "authorization".into(), scheme: Some("Bearer".into()) });
             assert!(m.problems().iter().any(|p| p.contains("not one a raptor may send")), "{bad}: {:?}", m.problems());
         }
-        for ok in ["RAPTOR_WEATHER_KEY", "RAPTOR_X1", "LIVETENNIS_API_KEY", "ODDS_API_KEY", "ALPACA_API_KEY_ID"] {
+        for ok in ["RAPTOR_WEATHER_KEY", "RAPTOR_X1", "RAPTOR_LIVETENNIS_KEY", "ODDS_API_KEY", "ALPACA_API_KEY_ID"] {
             assert!(allowed_secret_name(ok), "{ok}");
         }
     }

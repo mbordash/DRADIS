@@ -431,9 +431,6 @@ where
             raptor_signals.tide.clone(),
             raptor_signals.horizon.clone(),
         );
-        // The observe-only Tennis Raptor feed rides along when deployed
-        // (attached post-construction so `full()`'s signature stays stable).
-        squadron_raptors.tennis = raptor_signals.tennis.clone();
         let mut squadron = Squadron::new(
             patrol_ctx.crypto_filter.parse::<CryptoAsset>().unwrap_or(CryptoAsset::Btc),
             SquadronConfig::full_wing(

@@ -26,6 +26,7 @@
 //! cargo run --features registry-tool --bin viper-registry -- yank    <key file> <key id> <out dir> <publisher> <name> <version> <reason>
 //! cargo run --features registry-tool --bin viper-registry -- verify  <out dir>
 //! cargo run --features registry-tool --bin viper-registry -- check   <source dir>...
+//! cargo run --features registry-tool --bin viper-registry -- check-raptor <raptor source dir>...
 //! ```
 //!
 //! A source dir holds `manifest.json`, `script.rhai` and `README.md`, at
@@ -42,6 +43,7 @@ use dradis::vipers::scripted::bundle::{self, Bundle};
 use dradis::vipers::scripted::manifest::{valid_name, Manifest};
 use dradis::vipers::scripted::registry::{self, Entry, Index, SignedIndex, Version};
 use dradis::vipers::scripted::store;
+use dradis::raptors::scripted::{bundle as raptor_bundle, manifest::RaptorManifest, store as raptor_store};
 
 type R<T> = Result<T, String>;
 
@@ -55,6 +57,7 @@ fn main() {
         ["yank", key, key_id, out, publisher, name, version, reason] => yank(Path::new(key), key_id, Path::new(out), publisher, name, version, reason),
         ["verify", out] => verify(Path::new(out)),
         ["check", dirs @ ..] if !dirs.is_empty() => check_all(dirs),
+        ["check-raptor", dirs @ ..] if !dirs.is_empty() => check_raptors(dirs),
         _ => Err("usage: see the header of src/bin/viper_registry.rs".into()),
     };
     if let Err(e) = out {
@@ -157,6 +160,41 @@ fn check_all(dirs: &[&str]) -> R<()> {
         }
     }
     if failed.is_empty() { Ok(()) } else { Err(format!("{} viper(s) failed the checks", failed.len())) }
+}
+
+/// [E123] `check-raptor <dir>...`: the DRADIS save checks for a contributed
+/// scripted raptor laid out as `raptors/<publisher>/<name>/` with
+/// `manifest.json`, `script.rhai` and `README.md`. Read-only; raptors are not
+/// published to the registry yet (there is no trusted raptor signer), so this
+/// is the whole of what CI runs for them.
+fn check_raptors(dirs: &[&str]) -> R<()> {
+    let mut failed = Vec::new();
+    for d in dirs {
+        match load_raptor_source(Path::new(d)) {
+            Ok((m, src)) => println!("OK {d} (raptor digest {}…)", &raptor_bundle::content_digest(&m, &src)[..12]),
+            Err(e) => { eprintln!("FAIL {e}"); failed.push(*d); }
+        }
+    }
+    if failed.is_empty() { Ok(()) } else { Err(format!("{} raptor(s) failed the checks", failed.len())) }
+}
+
+fn load_raptor_source(src: &Path) -> R<(RaptorManifest, String)> {
+    let read = |f: &str| std::fs::read_to_string(src.join(f)).map_err(|e| format!("{}: {e}", src.join(f).display()));
+    let manifest: RaptorManifest = serde_json::from_str(&read("manifest.json")?).map_err(|e| format!("manifest.json: {e}"))?;
+    let source = bundle::normalize_source(&read("script.rhai")?);
+    let readme = read("README.md")?;
+    let mut problems = Vec::new();
+    let name = manifest.name.clone();
+    if manifest.origin.is_some() { problems.push("manifest.json carries an `origin`; remove it (it records where a local copy came from)".into()); }
+    if readme.trim().is_empty() { problems.push("README.md is empty; say what the raptor publishes, from where, and what to watch".into()); }
+    if readme.len() > bundle::MAX_README_BYTES { problems.push("README.md is over 32 KB".into()); }
+    if let Err(p) = raptor_store::check_for_save(&manifest, &source) { problems.extend(p); }
+    let folder = src.file_name().and_then(|f| f.to_str()).unwrap_or("");
+    let publisher = src.parent().and_then(|p| p.file_name()).and_then(|f| f.to_str()).unwrap_or("");
+    if folder != name { problems.push(format!("the folder is '{folder}' but the manifest names '{name}'; they must match")); }
+    if !registry::valid_publisher(publisher) { problems.push(format!("the parent folder '{publisher}' is not a valid publisher id (your GitHub login, lowercase)")); }
+    if !problems.is_empty() { return Err(format!("{}:\n  {}", src.display(), problems.join("\n  "))); }
+    Ok((manifest, source))
 }
 
 fn publish(key_path: &Path, key_id: &str, out: &Path, publisher: &str, version: &str, src: &Path) -> R<()> {

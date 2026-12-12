@@ -122,7 +122,6 @@ const MANAGED_KEYS: &[(&str, &str, &str, &str, &str)] = &[
     ("ALPACA_API_KEY_ID",        "Alpaca API key ID",             "shared", "raptor", "text"),
     ("ALPACA_API_SECRET_KEY",    "Alpaca API secret key",         "shared", "raptor", "text"),
     ("ODDS_API_KEY",             "The Odds API key",              "shared", "raptor", "text"),
-    ("LIVETENNIS_API_KEY",       "Live Tennis API key",           "shared", "raptor", "text"),
     ("TELEGRAM_BOT_TOKEN",       "Telegram bot token",            "shared", "integration", "text"),
     ("TELEGRAM_CHAT_ID",         "Telegram chat ID",              "shared", "integration", "text"),
     ("LLM_PROVIDER",             "LLM provider (ollama | openai | anthropic)", "shared", "integration", "text"),
@@ -302,16 +301,6 @@ const RAPTOR_SOURCES: &[RaptorSource] = &[
         poll_field: None, free_quota: Some((500, "month")),
         selector_fields: &["sports_odds_regions"],
         settings_group: Some("Sports Raptor"),
-        region_note: None,
-    },
-    RaptorSource {
-        id: "tennis", name: "Tennis Raptor", source: "Live Tennis API",
-        blurb: "Live match event state — sets, games, serving side and a derived break-point flag. Observe-only. Free tier is 30 req/min and 100 req/day; the 900s default poll stays inside the day cap.",
-        tier: "optional", keys: &["LIVETENNIS_API_KEY"],
-        test_kind: Some("livetennis"), signup_url: Some("https://livetennisapi.com"),
-        poll_field: Some("tennis_poll_secs"), free_quota: Some((100, "day")),
-        selector_fields: &["tennis_tour"],
-        settings_group: Some("Tennis Raptor"),
         region_note: None,
     },
 ];
@@ -864,7 +853,41 @@ async fn get_credentials() -> Response {
                 "multiline": is_pem_key(key),
                 "set": set, "hint": hint, "source": source })
     }).collect();
+    let mut items = items;
+    items.extend(raptor_secret_rows(&secrets));
     Json(json!({ "credentials": items })).into_response()
+}
+
+/// [E123] The `RAPTOR_<NAME>` secrets, one row each, for the Setup page's
+/// Raptor secrets panel: every name a saved scripted raptor's manifest
+/// declares, plus any such key already in the managed file (a raptor deleted
+/// after its key was set, or a key set ahead of the raptor). Same shape as a
+/// managed key's row, `panel` = `raptor_secret`, with the raptors that read it.
+/// Never the value: `set`, a last-4 hint and where it came from.
+fn raptor_secret_rows(secrets: &BTreeMap<String, String>) -> Vec<serde_json::Value> {
+    let mut readers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for r in crate::raptors::scripted::store::all() {
+        if let Some(sec) = &r.manifest.secret {
+            if is_raptor_secret_key(&sec.name) {
+                readers.entry(sec.name.clone()).or_default().push(r.manifest.display_name.clone());
+            }
+        }
+    }
+    for k in secrets.keys().filter(|k| is_raptor_secret_key(k)) {
+        readers.entry(k.clone()).or_default();
+    }
+    readers.into_iter().map(|(key, raptors)| {
+        let val = secrets.get(&key).cloned()
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var(&key).ok().filter(|v| !v.is_empty()));
+        let (set, hint, source) = match val {
+            Some(v) => (true, masked_hint("text", &v), if secrets.contains_key(&key) { "managed" } else { "env" }),
+            None => (false, String::new(), "unset"),
+        };
+        let label = if raptors.is_empty() { "no saved raptor names it".to_string() } else { format!("read by {}", raptors.join(", ")) };
+        json!({ "key": key, "label": label, "scope": "shared", "panel": "raptor_secret", "kind": "text",
+                "multiline": false, "set": set, "hint": hint, "source": source, "raptors": raptors })
+    }).collect()
 }
 
 /// GET /api/setup/raptors — the Raptor signal inventory backing the Setup
@@ -1038,7 +1061,6 @@ async fn test_connection(Json(body): Json<TestRequest>) -> Response {
         "telegram" => test_telegram(&body).await,
         "alpaca" => test_alpaca(&body).await,
         "odds" => test_odds(&body).await,
-        "livetennis" => test_livetennis(&body).await,
         "llm" => test_llm(&body).await,
         #[cfg(feature = "us_retail")]
         "us_keys" => test_us_keys(&body).await,
@@ -1181,48 +1203,6 @@ async fn test_odds(body: &TestRequest) -> Result<serde_json::Value, String> {
         "requests_remaining": remaining.unwrap_or_else(|| "?".into()),
         "requests_used": used.unwrap_or_else(|| "?".into()),
     }))
-}
-
-/// Validate a Live Tennis API key via `GET /usage`.
-///
-/// `/usage` is the API's own quota endpoint and is quota-exempt, so pressing
-/// "Test key" never spends part of the 100 requests/day the free tier gives the
-/// Tennis Raptor. The key travels in an `Authorization: Bearer` header, matching
-/// how the Raptor itself authenticates.
-async fn test_livetennis(body: &TestRequest) -> Result<serde_json::Value, String> {
-    let key = test_cred(body, "LIVETENNIS_API_KEY").ok_or("LIVETENNIS_API_KEY not provided or stored")?;
-    let client = reqwest::Client::new();
-    let resp = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        client.get("https://api.livetennisapi.com/api/public/v1/usage")
-            .bearer_auth(key.trim())
-            .send(),
-    ).await.map_err(|_| "Live Tennis API request timed out (10s)".to_string())?
-        .map_err(|e| format!("Live Tennis API request failed: {}", e))?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        // 401 = bad key, 403 = upgrade_required, 429 = rate limited.
-        let snippet: String = text.chars().take(200).collect();
-        return Err(format!("Live Tennis API rejected the key (HTTP {}): {}", status, snippet));
-    }
-    // Observed /usage shape (verified against a live free-tier key):
-    //   {"tier":"free","limits":{"per_day":100,"per_minute":30},
-    //    "today":{"calls":0,"errors":0,"remaining_day":100}}
-    // Every field is read defensively so an upstream reshape degrades to a bare
-    // "auth ok" rather than failing a key that is actually valid.
-    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or(json!({}));
-    let mut details = json!({"auth": "ok"});
-    if let Some(tier) = parsed.get("tier").and_then(|v| v.as_str()) {
-        details["tier"] = json!(tier);
-    }
-    if let Some(remaining) = parsed.pointer("/today/remaining_day").and_then(|v| v.as_i64()) {
-        details["requests_remaining_today"] = json!(remaining);
-    }
-    if let Some(per_day) = parsed.pointer("/limits/per_day").and_then(|v| v.as_i64()) {
-        details["daily_limit"] = json!(per_day);
-    }
-    Ok(details)
 }
 
 /// Validate the LLM Advisor provider settings with a cheap live probe:
@@ -2174,7 +2154,7 @@ mod tests {
             assert!(!is_raptor_secret_key(bad), "{bad}");
         }
         assert!(merge_allows("RAPTOR_WEATHER_KEY", false));
-        assert!(merge_allows("LIVETENNIS_API_KEY", false), "a managed raptor key merges as before");
+        assert!(merge_allows("ODDS_API_KEY", false), "a managed raptor key merges as before");
         assert!(!merge_allows("SOME_OTHER_THING", false));
         assert!(!merge_allows("DRADIS_SESSION_KEY", true), "the session key never travels");
         assert!(merge_allows("DRADIS_ADMIN_HASH", true) && !merge_allows("DRADIS_ADMIN_HASH", false));

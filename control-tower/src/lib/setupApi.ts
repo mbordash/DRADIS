@@ -85,8 +85,9 @@ export interface CredentialInfo {
   key: string;
   label: string;
   scope: VenueId | 'shared';
-  /** Which Setup panel owns this key: core venue, Raptor signal, or integration. */
-  panel: 'venue' | 'raptor' | 'integration';
+  /** Which Setup panel owns this key: core venue, Raptor signal, integration,
+   *  or [E123] a scripted raptor's `RAPTOR_<NAME>` secret (Raptor secrets panel). */
+  panel: 'venue' | 'raptor' | 'integration' | 'raptor_secret';
   /** What control to draw. 'bool' persists "true"/"false", 'bool01' persists
    *  "1"/"0". Without this every key was a free-text box and a yes/no setting
    *  made the operator type the word "true". */
@@ -97,6 +98,8 @@ export interface CredentialInfo {
   /** True for PEM-style values, which need a textarea: a single-line input
    *  silently strips the newlines a PEM cannot do without. */
   multiline?: boolean;
+  /** [E123] For a `raptor_secret` row: the saved scripted raptors that read it. */
+  raptors?: string[];
 }
 
 /** How much a Raptor's signal matters — drives the badge on its card. */

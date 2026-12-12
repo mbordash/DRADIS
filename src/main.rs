@@ -586,9 +586,9 @@ async fn run() -> Result<()> {
 
     // ── Venue-neutral observe-only raptors ───────────────────────────────────
     //
-    // Sports and Tennis carry no venue-specific state — they read a public odds
-    // feed — so they are spawned once here and their receivers handed to
-    // whichever venue runs. They were previously spawned inside the intl block
+    // Sports carries no venue-specific state — it reads a public odds
+    // feed — so it is spawned once here and its board handed to
+    // whichever venue runs. It was previously spawned inside the intl block
     // and again inside the US block, and not at all for Kalshi: its sports
     // squadron showed the Sports Raptor as linked, because the taxonomy maps the
     // `sports` class to it, while nothing ever fed the channel.
@@ -622,19 +622,6 @@ async fn run() -> Result<()> {
     // [E123] Scripted raptors: polls each loaded raptor on its own cadence
     // under its budget and publishes its fields to script vipers.
     spawn_supervised("scripted-raptors", dradis::raptors::scripted::scheduler::run);
-    let (tennis_tx, tennis_rx) =
-        watch::channel(dradis::raptors::tennis::TennisSnapshot::default());
-    {
-        let http = Arc::clone(&shared_http);
-        let health = Arc::clone(&raptor_health_tx);
-        let cfg = config_rx.clone();
-        spawn_supervised("tennis-raptor", move || {
-            dradis::raptors::tennis::run_tennis_raptor(
-                Arc::clone(&http), tennis_tx.clone(), Arc::clone(&health), cfg.clone(),
-            )
-        });
-    }
-
     // ── LLM Advisor — every venue ────────────────────────────────────────────
     //
     // Spawned here rather than inside a venue block. It used to live in the
@@ -684,12 +671,6 @@ async fn run() -> Result<()> {
             raptor_health_rx,
             cag.clone(),
         ));
-
-        // Tennis is spawned once above and shared across venues; this block used
-        // to start its own, which meant two consumers on one key whenever more
-        // than one venue could run. (Sports no longer has a per-venue receiver:
-        // the ledger publishes one board that every squadron reads.)
-        let us_tennis_rx = tennis_rx.clone();
 
         // ── Connect the custodial US retail venue + run the arb loop (Step 3c) ──
         // Best-effort connect: a failure (missing creds, gateway down) is logged
@@ -784,7 +765,6 @@ async fn run() -> Result<()> {
                     Arc::clone(&raptor_health_tx),
                     Arc::clone(&markets_tx),
                     Arc::clone(&process_heartbeat_secs),
-                    us_tennis_rx,
                     cancel,
                 ).await;
             }
@@ -847,7 +827,6 @@ async fn run() -> Result<()> {
                     Arc::clone(&raptor_health_tx),
                     Arc::clone(&markets_tx),
                     Arc::clone(&process_heartbeat_secs),
-                    tennis_rx.clone(),
                     cancel,
                 ).await;
             }
@@ -1094,9 +1073,9 @@ async fn run() -> Result<()> {
     // squadron's `SquadronRaptors`. Publishes telemetry under the "sports" key
     // and degrades to Default when ODDS_API_KEY is unset. Not consumed by Viper
     // sizing yet (telemetry observation phase, same status as the Tide Raptor).
-    // Sports and Tennis are spawned once before the venue blocks and shared;
-    // this section used to start its own pair, which is why the two feeds were
-    // duplicated across venues while Kalshi had none.
+    // Sports is spawned once before the venue blocks and shared; this section
+    // used to start its own, which is why the feed was duplicated across venues
+    // while Kalshi had none.
 
     for asset in assets.iter() {
         // ── Per-asset raptor signal feeds ─────────────────────────────────────
@@ -1193,10 +1172,7 @@ async fn run() -> Result<()> {
             });
         }
 
-        let mut raptor_signals = SquadronRaptors::full(oracle_rx, velocity_rx, drift_rx, funding_rx, deriv_rx, tide_rx, horizon_rx);
-        // Attach the venue-neutral Tennis Raptor feed (observe-only) the same
-        // way the US general wing attaches its sports feed.
-        raptor_signals.tennis = Some(tennis_rx.clone());
+        let raptor_signals = SquadronRaptors::full(oracle_rx, velocity_rx, drift_rx, funding_rx, deriv_rx, tide_rx, horizon_rx);
 
         // ── Per-asset session state ────────────────────────────────────────────
         // startup_balance is the real wallet balance at process start — used as

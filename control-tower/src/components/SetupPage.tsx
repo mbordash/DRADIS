@@ -1525,6 +1525,121 @@ function RaptorPanel({
   );
 }
 
+// ── Raptor secrets panel ──────────────────────────────────────────────────────
+
+/**
+ * [E123] The `RAPTOR_<NAME>` secrets scripted raptors declare. One row per
+ * name the saved raptors' manifests use (plus any such key already in the
+ * secrets file), from GET /api/setup/credentials with `panel: 'raptor_secret'`.
+ * Set or clear a value here or from the raptor's Health tab; either way it goes
+ * to the managed secrets file and the raptor sends it on its next poll, no
+ * restart. A new name can be added ahead of its raptor.
+ */
+function RaptorSecretsPanel({ creds, onChanged, onAuthError }: { creds: CredentialInfo[]; onChanged: () => void; onAuthError: () => void }) {
+  const rows = creds.filter(c => c.panel === 'raptor_secret');
+  const [newName, setNewName] = useState('');
+  const [newValue, setNewValue] = useState('');
+  const [busy, setBusy] = useState<string | null>(null);
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const nameOk = /^RAPTOR_[A-Z0-9_]{1,48}$/.test(newName.trim());
+
+  const put = async (key: string, value: string) => {
+    setBusy(key); setMsg(null);
+    try {
+      await putCredentials({ [key]: value });
+      setValues(v => ({ ...v, [key]: '' }));
+      if (key === newName.trim()) { setNewName(''); setNewValue(''); }
+      setMsg({ ok: true, text: value ? `${key} saved. The raptor sends it on its next poll.` : `${key} cleared.` });
+      onChanged();
+    } catch (err) {
+      if (err instanceof SetupApiError && err.status === 401) { onAuthError(); return; }
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'Not saved' });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="space-y-3">
+      <div>
+        <h3 className="text-sm font-mono text-gray-200">🔑 Raptor Secrets</h3>
+        <p className="text-xs text-gray-500 mt-0.5">
+          Keys your scripted raptors (Build a Raptor) send to their providers, named{' '}
+          <span className="font-mono text-gray-400">RAPTOR_&lt;NAME&gt;</span> in each manifest. Stored in the
+          managed secrets file like the venue keys, carried in backups, applied on the raptor&apos;s next
+          poll. The value is never shown back and never reaches a script.
+        </p>
+      </div>
+      {msg && (
+        <div className={`text-xs font-mono rounded-xl px-4 py-2 border ${msg.ok ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-rose-500/10 border-rose-500/30 text-rose-300'}`}>
+          {msg.text}
+        </div>
+      )}
+      <div className="card p-4 border border-[#1e1e32] space-y-3">
+        {rows.length === 0 && (
+          <p className="text-xs font-mono text-gray-500">No scripted raptor declares a secret yet. Save one on the Build a Raptor page, or add its key below ahead of time.</p>
+        )}
+        {rows.map(c => (
+          <div key={c.key} className="space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-xs font-mono text-gray-300">{c.key}</label>
+              <span className={`text-[10px] font-mono ${c.set ? 'text-emerald-400' : 'text-gray-600'}`}>{credentialStatus(c)}</span>
+            </div>
+            <p className="text-[10px] font-mono text-gray-500">{c.label}</p>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="password"
+                className={`${inputCls} max-w-xs`}
+                placeholder={c.set ? '•••••••• (replace)' : 'Enter value'}
+                value={values[c.key] ?? ''}
+                disabled={busy !== null}
+                onChange={e => setValues(v => ({ ...v, [c.key]: e.target.value }))}
+                autoComplete="off"
+                spellCheck={false}
+              />
+              <button className={btnCls('primary')} disabled={busy !== null || !(values[c.key] ?? '').trim()} onClick={() => put(c.key, (values[c.key] ?? '').trim())}>
+                {busy === c.key ? 'Saving…' : c.set ? 'Replace' : 'Set'}
+              </button>
+              <button className={btnCls('ghost')} disabled={busy !== null || !c.set || c.source === 'env'} title={c.source === 'env' ? 'Set in the environment, not the managed file; clear it there.' : 'Remove the managed value'} onClick={() => put(c.key, '')}>
+                Clear
+              </button>
+            </div>
+          </div>
+        ))}
+        <div className="border-t border-[#1e1e32] pt-3 space-y-1">
+          <label className="text-xs font-mono text-gray-400">Add a secret</label>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              className={`${inputCls} max-w-[16rem] font-mono`}
+              placeholder="RAPTOR_MY_KEY"
+              value={newName}
+              disabled={busy !== null}
+              onChange={e => setNewName(e.target.value.toUpperCase())}
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <input
+              type="password"
+              className={`${inputCls} max-w-xs`}
+              placeholder="value"
+              value={newValue}
+              disabled={busy !== null}
+              onChange={e => setNewValue(e.target.value)}
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <button className={btnCls('primary')} disabled={busy !== null || !nameOk || !newValue.trim()} onClick={() => put(newName.trim(), newValue.trim())}>
+              {busy === newName.trim() && busy !== null ? 'Saving…' : 'Set'}
+            </button>
+          </div>
+          {newName && !nameOk && <p className="text-[10px] font-mono text-amber-300">RAPTOR_ followed by 1-48 of A-Z, 0-9 and _.</p>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ── AI autonomy panel ─────────────────────────────────────────────────────────
 
 const TIER_DEFS: { tier: 1 | 2 | 3; name: string; blurb: string }[] = [
@@ -2765,12 +2880,15 @@ export default function SetupPage() {
       {tab === 'credentials' && credentialGrid(false)}
 
       {tab === 'signals' && (creds ? (
-        <RaptorPanel
-          creds={creds}
-          drafts={drafts}
-          onDraft={(k, v) => setDrafts(d => ({ ...d, [k]: v }))}
-          onAuthError={sessionLost}
-        />
+        <>
+          <RaptorPanel
+            creds={creds}
+            drafts={drafts}
+            onDraft={(k, v) => setDrafts(d => ({ ...d, [k]: v }))}
+            onAuthError={sessionLost}
+          />
+          <RaptorSecretsPanel creds={creds} onChanged={loadCreds} onAuthError={sessionLost} />
+        </>
       ) : (
         <div className="text-center text-gray-500 font-mono text-sm py-8">Loading signal sources…</div>
       ))}

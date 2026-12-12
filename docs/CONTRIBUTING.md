@@ -134,8 +134,9 @@ Two things that will be refused regardless of where the code lives:
   that decides whether an order is placed or a config change is applied, because
   that hands part of the risk gate to someone else's uptime.
 
-The Tennis Raptor predates this policy. It is kept rather than removed, and it is
-why the policy is written down.
+A compiled tennis raptor that predated this policy is why it is written down. It
+was removed in 2.0.0; a scripted raptor (Build a Raptor) is the way to bring a
+feed like it to DRADIS now, and contributed raptors live in dradis-contrib.
 
 If you are not sure which side of the line your idea falls on, open an issue
 before writing the code. A short conversation is cheaper than a PR either of us

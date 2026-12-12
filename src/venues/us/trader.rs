@@ -68,7 +68,6 @@ use crate::orchestrator::{
 use crate::squadron::{CryptoAsset, Squadron, SquadronConfig, SquadronRaptors, SquadronState};
 use crate::raptors::derivatives::DerivativesSnapshot;
 use crate::raptors::horizon::HorizonSnapshot;
-use crate::raptors::tennis::TennisSnapshot;
 use crate::raptors::tide::TideSnapshot;
 use crate::state::{
     TradeScope,
@@ -461,7 +460,6 @@ pub async fn run_us_trader(
     raptor_health_tx: Arc<watch::Sender<HashMap<String, AssetRaptorHealth>>>,
     markets_tx: Arc<watch::Sender<HashMap<String, String>>>,
     process_heartbeat_secs: Arc<AtomicU64>,
-    tennis_rx: watch::Receiver<TennisSnapshot>,
     cancel: CancellationToken,
 ) {
     let filter = std::env::var(ENV_MARKET_FILTER).ok().filter(|s| !s.is_empty());
@@ -521,7 +519,6 @@ pub async fn run_us_trader(
             raptor_health_tx: Arc::clone(&raptor_health_tx),
             markets_tx: Arc::clone(&markets_tx),
             process_heartbeat_secs: Arc::clone(&process_heartbeat_secs),
-            tennis_rx: tennis_rx.clone(),
         }),
         cag.clone(),
         cancel.clone(),
@@ -530,15 +527,15 @@ pub async fn run_us_trader(
     tokio::join!(
         run_wing(
             Wing::Sports, &venue, &cag, &raptor_health_tx, &markets_tx,
-            &process_heartbeat_secs, &tennis_rx, &filter, &cancel,
+            &process_heartbeat_secs, &filter, &cancel,
         ),
         run_wing(
             Wing::Politics, &venue, &cag, &raptor_health_tx, &markets_tx,
-            &process_heartbeat_secs, &tennis_rx, &filter, &cancel,
+            &process_heartbeat_secs, &filter, &cancel,
         ),
         run_wing(
             Wing::Crypto, &venue, &cag, &raptor_health_tx, &markets_tx,
-            &process_heartbeat_secs, &tennis_rx, &filter, &cancel,
+            &process_heartbeat_secs, &filter, &cancel,
         ),
     );
 }
@@ -560,7 +557,6 @@ struct UsDeploymentRunner {
     raptor_health_tx: Arc<watch::Sender<HashMap<String, AssetRaptorHealth>>>,
     markets_tx: Arc<watch::Sender<HashMap<String, String>>>,
     process_heartbeat_secs: Arc<AtomicU64>,
-    tennis_rx: watch::Receiver<TennisSnapshot>,
 }
 
 /// Discover the markets a class trades, using that class's own path.
@@ -669,7 +665,6 @@ impl crate::venues::deployment::DeploymentRunner for UsDeploymentRunner {
             &self.raptor_health_tx,
             &self.markets_tx,
             &self.process_heartbeat_secs,
-            &self.tennis_rx,
             &cancel,
             &dep.viper_budgets,
             wing,
@@ -851,7 +846,6 @@ async fn run_wing(
     raptor_health_tx: &Arc<watch::Sender<HashMap<String, AssetRaptorHealth>>>,
     markets_tx: &Arc<watch::Sender<HashMap<String, String>>>,
     process_heartbeat_secs: &Arc<AtomicU64>,
-    tennis_rx: &watch::Receiver<TennisSnapshot>,
     filter: &Option<String>,
     cancel: &CancellationToken,
 ) {
@@ -935,7 +929,6 @@ async fn run_wing(
             raptor_health_tx,
             markets_tx,
             process_heartbeat_secs,
-            tennis_rx,
             &market_cancel,
             // The wing picked this market, so no operator budget applies.
             &Default::default(),
@@ -1145,7 +1138,6 @@ async fn trade_one_market(
     raptor_health_tx: &Arc<watch::Sender<HashMap<String, AssetRaptorHealth>>>,
     markets_tx: &Arc<watch::Sender<HashMap<String, String>>>,
     process_heartbeat_secs: &AtomicU64,
-    tennis_rx: &watch::Receiver<TennisSnapshot>,
     cancel: &CancellationToken,
     // Per-viper capital budgets the operator set in the deploy dialog. Empty for
     // a rotated market, which nobody chose the exposure for.
@@ -1193,7 +1185,7 @@ async fn trade_one_market(
     // The US venue runs a standalone arb loop (no intl-style patrol), but the
     // dashboard reads squadrons from the CAG registry — so without this the UI
     // shows zero squadrons even though the venue is live.
-    let squadron = register_us_squadron(cag, &pair, tennis_rx.clone(), wing, raptors.as_ref(), strike_price, cancel);
+    let squadron = register_us_squadron(cag, &pair, wing, raptors.as_ref(), strike_price, cancel);
     let squadron_id = squadron.id.clone();
     if let Some(dep_id) = deployment_id {
         crate::helpers::db::set_deployment_squadron(dep_id, &squadron_id).await;
@@ -3357,7 +3349,6 @@ async fn wait_or_cancel(cancel: &CancellationToken, secs: u64) -> bool {
 fn register_us_squadron(
     cag: &Cag,
     pair: &super::markets::UsMarketPair,
-    tennis_rx: watch::Receiver<TennisSnapshot>,
     wing: Wing,
     crypto_raptors: Option<&CryptoRaptors>,
     strike_price: Option<Decimal>,
@@ -3366,7 +3357,7 @@ fn register_us_squadron(
 ) -> Squadron {
     let raptors = match crypto_raptors {
         Some(r) => {
-            let mut r2 = SquadronRaptors::full(
+            SquadronRaptors::full(
                 r.oracle.clone(),
                 r.velocity.clone(),
                 r.drift.clone(),
@@ -3374,11 +3365,7 @@ fn register_us_squadron(
                 r.derivatives.clone(),
                 r.tide.clone(),
                 r.horizon.clone(),
-            );
-            // The venue-neutral Tennis Raptor rides along observe-only, same
-            // post-construction attach as the general wing below.
-            r2.tennis = Some(tennis_rx);
-            r2
+            )
         }
         None => {
             // Placeholder signal channels (the general wing reads prices from
@@ -3386,11 +3373,7 @@ fn register_us_squadron(
             let (_, oracle_rx) = watch::channel(Decimal::ZERO);
             let (_, velocity_rx) = watch::channel((Decimal::ZERO, Decimal::ZERO, Decimal::ZERO));
             let (_, drift_rx) = watch::channel((Decimal::ZERO, Decimal::ZERO, Decimal::ZERO));
-            // The venue-neutral Sports Raptor IS a real feed on the US build —
-            // attach it so its observe-only line-movement signal is available.
-            let mut r = SquadronRaptors::price_only(oracle_rx, velocity_rx, drift_rx);
-            r.tennis = Some(tennis_rx);
-            r
+            SquadronRaptors::price_only(oracle_rx, velocity_rx, drift_rx)
         }
     };
 

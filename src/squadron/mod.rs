@@ -492,7 +492,7 @@ pub struct Squadron {
     ///    class because a squadron for it was still live.
     ///
     /// Set post-construction rather than threaded through all three
-    /// constructors, matching how `SquadronRaptors::tennis` is attached.
+    /// constructors.
     pub single_market: bool,
 
     /// Cancellation token used to stop WS reconnect loops on market rotation.

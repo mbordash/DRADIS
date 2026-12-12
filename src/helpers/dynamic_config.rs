@@ -285,8 +285,6 @@ fn default_convergence_tp_fee_margin_mult() -> Decimal { config::CONVERGENCE_TP_
 fn default_convergence_resting_tp_enabled() -> bool    { config::CONVERGENCE_RESTING_TP_ENABLED         }
 fn default_fairvalue_obi_adverse_block()    -> Decimal { config::FAIRVALUE_OBI_ADVERSE_BLOCK           }
 fn default_fairvalue_obi_clear_secs()       -> u64     { config::FAIRVALUE_OBI_CLEAR_SECS              }
-fn default_tennis_poll_secs()               -> u64     { config::TENNIS_POLL_SECS                      }
-fn default_tennis_low_budget_warn()         -> i64     { config::TENNIS_LOW_BUDGET_WARN                }
 fn default_sports_odds_regions()            -> String  { config::SPORTS_ODDS_REGIONS.to_string()       }
 fn default_sports_ledger_enabled()          -> bool    { config::SPORTS_LEDGER_ENABLED                 }
 fn default_enable_sports_fairvalue()        -> bool    { config::ENABLE_SPORTS_FAIRVALUE               }
@@ -363,7 +361,6 @@ fn default_sports_ledger_leagues()          -> String  { config::SPORTS_LEDGER_L
 fn default_sports_ledger_offsets()          -> String  { config::SPORTS_LEDGER_SNAPSHOT_OFFSETS_MINS.to_string() }
 fn default_sports_ledger_credit_reserve()   -> i64     { config::SPORTS_LEDGER_CREDIT_RESERVE          }
 fn default_sports_ledger_quota_reset_day()  -> u32     { config::SPORTS_LEDGER_QUOTA_RESET_DAY         }
-fn default_tennis_tour()                    -> String  { config::TENNIS_TOUR.to_string()               }
 
 fn default_deploy_max_days_to_close()       -> u32     { config::DEPLOY_MAX_DAYS_TO_CLOSE             }
 fn default_llm_max_output_tokens()          -> u32     { config::LLM_MAX_OUTPUT_TOKENS                }
@@ -1547,13 +1544,6 @@ pub struct DynamicConfig {
     #[serde(default = "default_fairvalue_obi_clear_secs")]
     pub fairvalue_obi_clear_secs:         u64,
 
-    /// Seconds between Tennis Raptor (Live Tennis API) polls.
-    #[serde(default = "default_tennis_poll_secs")]
-    pub tennis_poll_secs:                 u64,
-    /// Warn when the Live Tennis API reports this many requests left in the
-    /// current window.
-    #[serde(default = "default_tennis_low_budget_warn")]
-    pub tennis_low_budget_warn:           i64,
 
     // ── Raptor feed selectors ─────────────────────────────────────────────────
     // Free-text provider identifiers. Unlike every numeric knob above these
@@ -1811,10 +1801,6 @@ pub struct DynamicConfig {
     /// Day of the month (UTC) the Odds API quota resets.
     #[serde(default = "default_sports_ledger_quota_reset_day")]
     pub sports_ledger_quota_reset_day:    u32,
-    /// Live Tennis API tour filter: `atp`, `wta`, `challenger`, `itf`,
-    /// `juniors`, or empty for all tours.
-    #[serde(default = "default_tennis_tour")]
-    pub tennis_tour:                      String,
 }
 
 impl Default for DynamicConfig {
@@ -2080,8 +2066,6 @@ impl Default for DynamicConfig {
 
             fairvalue_obi_adverse_block:      config::FAIRVALUE_OBI_ADVERSE_BLOCK,
             fairvalue_obi_clear_secs:         config::FAIRVALUE_OBI_CLEAR_SECS,
-            tennis_poll_secs:                 config::TENNIS_POLL_SECS,
-            tennis_low_budget_warn:           config::TENNIS_LOW_BUDGET_WARN,
             sports_odds_regions:              config::SPORTS_ODDS_REGIONS.to_string(),
             sports_ledger_enabled:            config::SPORTS_LEDGER_ENABLED,
             enable_sports_fairvalue:          config::ENABLE_SPORTS_FAIRVALUE,
@@ -2161,7 +2145,6 @@ impl Default for DynamicConfig {
             sports_ledger_snapshot_offsets_mins: config::SPORTS_LEDGER_SNAPSHOT_OFFSETS_MINS.to_string(),
             sports_ledger_credit_reserve:     config::SPORTS_LEDGER_CREDIT_RESERVE,
             sports_ledger_quota_reset_day:    config::SPORTS_LEDGER_QUOTA_RESET_DAY,
-            tennis_tour:                      config::TENNIS_TOUR.to_string(),
         }
     }
 }

@@ -204,7 +204,10 @@ mod tests {
 
     /// Pins the digest definition. If this changes, every exported raptor
     /// changes identity: bump `FORMAT` and keep the old definition readable.
-    const PINNED_DIGEST: &str = "66cb9408984d5ad0438d74e4ef5b20e2a063e056d886fbf689a4c63de1c57d3e";
+    /// (Recomputed once before any bundle existed, when the fixture's secret
+    /// moved from the retired `LIVETENNIS_API_KEY` to `RAPTOR_LIVETENNIS_KEY`;
+    /// the definition itself did not change.)
+    const PINNED_DIGEST: &str = "671938679c821bc44f0425b5940c2e248d7add250b889539fbdafd5fe91b59fe";
 
     #[test]
     fn the_digest_is_pinned_and_ignores_names_origin_and_line_endings() {

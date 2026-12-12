@@ -62,7 +62,6 @@ use crate::orchestrator::{
 };
 use crate::raptors::derivatives::DerivativesSnapshot;
 use crate::raptors::horizon::HorizonSnapshot;
-use crate::raptors::tennis::TennisSnapshot;
 use crate::raptors::tide::TideSnapshot;
 use crate::squadron::{CryptoAsset, Squadron, SquadronConfig, SquadronRaptors, SquadronState};
 use crate::state::{
@@ -790,11 +789,6 @@ pub async fn run_kalshi_trader(
     raptor_health_tx: Arc<watch::Sender<HashMap<String, AssetRaptorHealth>>>,
     markets_tx: Arc<watch::Sender<HashMap<String, String>>>,
     process_heartbeat_secs: Arc<AtomicU64>,
-    // Venue-neutral observe-only feeds, spawned once in main.rs and shared with
-    // whichever venue is running. Kalshi previously received neither, so its
-    // sports squadron showed the Sports Raptor as linked — the taxonomy maps
-    // `sports` to it — while nothing ever fed the channel.
-    tennis_rx: watch::Receiver<TennisSnapshot>,
     cancel: CancellationToken,
 ) {
     let filter = std::env::var(ENV_MARKET_FILTER).ok().filter(|s| !s.is_empty());
@@ -847,7 +841,6 @@ pub async fn run_kalshi_trader(
             raptor_health_tx: Arc::clone(&raptor_health_tx),
             markets_tx: Arc::clone(&markets_tx),
             process_heartbeat_secs: Arc::clone(&process_heartbeat_secs),
-            tennis_rx: tennis_rx.clone(),
         }),
         cag.clone(),
         cancel.clone(),
@@ -868,12 +861,12 @@ pub async fn run_kalshi_trader(
     for (underlying, series) in plan {
         let name = format!("kalshi:{underlying}");
         let hb = crate::helpers::rotation::register_loop(&name);
-        let (venue, cag, raptor_health_tx, markets_tx, tennis_rx, cancel, filter) = (
+        let (venue, cag, raptor_health_tx, markets_tx, cancel, filter) = (
             Arc::clone(&venue), cag.clone(), Arc::clone(&raptor_health_tx), Arc::clone(&markets_tx),
-            tennis_rx.clone(), cancel.clone(), filter.clone(),
+            cancel.clone(), filter.clone(),
         );
         loops.spawn(async move {
-            run_rotation_loop(venue, cag, raptor_health_tx, markets_tx, hb, tennis_rx, cancel, underlying, series, filter).await;
+            run_rotation_loop(venue, cag, raptor_health_tx, markets_tx, hb, cancel, underlying, series, filter).await;
             name
         });
     }
@@ -902,7 +895,6 @@ async fn run_rotation_loop(
     raptor_health_tx: Arc<watch::Sender<HashMap<String, AssetRaptorHealth>>>,
     markets_tx: Arc<watch::Sender<HashMap<String, String>>>,
     process_heartbeat_secs: Arc<AtomicU64>,
-    tennis_rx: watch::Receiver<TennisSnapshot>,
     cancel: CancellationToken,
     underlying: String,
     series: Vec<String>,
@@ -963,7 +955,6 @@ async fn run_rotation_loop(
             None,
             None,
             Some(&mut last_rotation_squadron),
-            &tennis_rx,
             None,
         ).await;
         market_cancel.cancel();
@@ -1036,7 +1027,6 @@ struct KalshiDeploymentRunner {
     raptor_health_tx: Arc<watch::Sender<HashMap<String, AssetRaptorHealth>>>,
     markets_tx: Arc<watch::Sender<HashMap<String, String>>>,
     process_heartbeat_secs: Arc<AtomicU64>,
-    tennis_rx: watch::Receiver<TennisSnapshot>,
 }
 
 #[async_trait::async_trait]
@@ -1075,7 +1065,6 @@ impl crate::venues::deployment::DeploymentRunner for KalshiDeploymentRunner {
             Some(class),
             name,
             None,
-            &self.tennis_rx,
             Some(dep.id.as_str()),
         ).await;
         // The order-book feed for this market runs on this token and nothing
@@ -1624,7 +1613,6 @@ async fn trade_one_market(
     // that lands on a DIFFERENT underlying can retire it. `None` for pinned
     // deployments, which do not rotate.
     last_rotation_squadron: Option<&mut Option<String>>,
-    tennis_rx: &watch::Receiver<TennisSnapshot>,
     // The `deployment_queue` row this market was deployed from, so the row can
     // learn which squadron it produced. `None` for the rotation loop, which
     // nobody queued.
@@ -1665,7 +1653,7 @@ async fn trade_one_market(
     };
 
     // ── Register the squadron so the Control Tower lists it ─────────────────
-    let squadron = register_kalshi_squadron(cag, &pair, &raptors, deployed_as, squadron_name, tennis_rx, cancel);
+    let squadron = register_kalshi_squadron(cag, &pair, &raptors, deployed_as, squadron_name, cancel);
     let squadron_id = squadron.id.clone();
     if let Some(dep_id) = deployment_id {
         crate::helpers::db::set_deployment_squadron(dep_id, &squadron_id).await;
@@ -4155,7 +4143,6 @@ fn register_kalshi_squadron(
     r: &CryptoRaptors,
     deployed_as: Option<&str>,
     squadron_name: Option<&str>,
-    tennis_rx: &watch::Receiver<TennisSnapshot>,
     // The token the trade loop selects on, so a stand-down actually stops it.
     cancel: &CancellationToken,
 ) -> Squadron {
@@ -4173,8 +4160,6 @@ fn register_kalshi_squadron(
         // and the taxonomy links `sports` to this raptor, so the Control Tower
         // listed it while nothing fed the channel.
     );
-    let mut raptors = raptors;
-    raptors.tennis = Some(tennis_rx.clone());
 
     let market = MarketConfig {
         yes_token: pair.long.clone(),
