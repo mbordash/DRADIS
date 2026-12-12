@@ -126,6 +126,12 @@ fn canonical_manifest(m: &Manifest) -> Value {
     if m.max_sell_slippage != super::manifest::DEFAULT_SELL_SLIPPAGE {
         v["max_sell_slippage"] = Value::String(dec_str(m.max_sell_slippage));
     }
+    // [E123] Which raptors a viper reads is part of what it is; absent means
+    // none, exactly as the saved manifest leaves the key out, so every bundle
+    // published before the field existed keeps its digest.
+    if !m.requires_signals.is_empty() {
+        v["requires_signals"] = Value::Array(m.requires_signals.iter().cloned().map(Value::String).collect());
+    }
     v
 }
 
@@ -341,6 +347,12 @@ mod tests {
         let mut m = manifest();
         m.max_sell_slippage = super::super::manifest::DEFAULT_SELL_SLIPPAGE;
         assert_eq!(content_digest(&m, SRC), base, "the default cap leaves the digest as it was");
+        // [E123] Reading a raptor is a new version; reading none is the old one.
+        let mut m = manifest();
+        m.requires_signals = vec!["tennis_live.break_point".into()];
+        assert_ne!(content_digest(&m, SRC), base, "a declared signal is a new version");
+        m.requires_signals.clear();
+        assert_eq!(content_digest(&m, SRC), base);
     }
 
     fn bundle() -> Bundle {

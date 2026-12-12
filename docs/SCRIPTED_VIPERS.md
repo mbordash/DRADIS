@@ -133,6 +133,10 @@ page writes both, and they travel in the instance backup.
 - `api_version`: optional, default 1: the script API level the viper needs. The
   Build a Viper page shows it under the description; an import that needs a
   higher level than the engine provides is refused with both levels named.
+- `requires_signals`: optional: the [scripted raptors](SCRIPTED_RAPTORS.md)
+  this viper reads, as `raptor_name` or `raptor_name.field`, at most 16. For
+  display: the viper card says which are provided on this instance. The script
+  still reads `()` for a missing one.
 - `max_sell_slippage`: optional, 0.01 to 0.10, default 0.02: how far under the
   bid a taker sale's limit may be set. Raise it for a stop on a thin 15-minute
   book that keeps filling in part; the default keeps a stop from becoming a
@@ -260,6 +264,7 @@ running on this squadron, is `()`, not 0.
 | `funding_rate`, `institutional_pulse`, `cvd_ratio`, `oi_delta_pct` | derivatives and ETF-flow signals |
 | `tide_coherence`, `tradfi_velocity`, `vix_proxy` | macro signals (BTC, US market hours) |
 | `sports` | `#{ yes, no }`, each `#{ consensus, num_books, dispersion, odds_age_secs, secs_to_start, league }`, or `()` |
+| `signals` | one entry per [scripted raptor](SCRIPTED_RAPTORS.md) by name: its published fields plus `feed_age_secs`, or `()` while that raptor has no fresh, healthy, in-budget sample. Test `ctx.signals.my_raptor == ()` first |
 | `collateral`, `day_pnl` | the account |
 | `ghost` | true when this viper's orders are not real right now |
 | `exposure`, `max_exposure` | this viper's open cost basis across every squadron, and its cap |

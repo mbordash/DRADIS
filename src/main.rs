@@ -510,6 +510,9 @@ async fn run() -> Result<()> {
     // squadron builds its strategy list. A script that does not load is logged
     // and listed on the Build a Viper page with its error; it does not run.
     dradis::vipers::scripted::store::load_all();
+    // [E123] And the operator's scripted raptors. No `raptors/` folder on the
+    // data volume means none load and the scheduler below has nothing to poll.
+    dradis::raptors::scripted::store::load_all();
 
     // Retire simulated positions left open by an earlier session.
     //
@@ -616,6 +619,9 @@ async fn run() -> Result<()> {
     // hours so the Control Tower can say when an imported viper has a new
     // version or a withdrawn one. Tells only; never changes a viper.
     spawn_supervised("community-updates", dradis::vipers::scripted::updates::run_update_watch);
+    // [E123] Scripted raptors: polls each loaded raptor on its own cadence
+    // under its budget and publishes its fields to script vipers.
+    spawn_supervised("scripted-raptors", dradis::raptors::scripted::scheduler::run);
     let (tennis_tx, tennis_rx) =
         watch::channel(dradis::raptors::tennis::TennisSnapshot::default());
     {

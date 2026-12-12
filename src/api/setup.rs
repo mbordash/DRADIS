@@ -147,6 +147,24 @@ const MANAGED_KEYS: &[(&str, &str, &str, &str, &str)] = &[
     ("TRADE_COINS",              "Coins to trade (btc, eth, sol, xrp, doge; the first is your main coin)", "shared", "venue", "setting"),
 ];
 
+/// [E123] `RAPTOR_<NAME>`, the namespace a scripted raptor's manifest may name
+/// as its secret: 1-48 characters of A-Z, 0-9 and `_` after the prefix.
+pub fn is_raptor_secret_key(key: &str) -> bool {
+    key.strip_prefix("RAPTOR_").is_some_and(|rest| {
+        (1..=48).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    })
+}
+
+/// [E123] The credential keys of the Setup raptor panel: the only managed
+/// keys a scripted raptor's manifest may name as its secret, beside its own
+/// `RAPTOR_*` namespace. Derived from the table above so the two never drift.
+pub fn raptor_panel_keys() -> Vec<&'static str> {
+    MANAGED_KEYS.iter()
+        .filter(|(_, _, _, panel, kind)| *panel == "raptor" && *kind == "text")
+        .map(|(k, _, _, _, _)| *k)
+        .collect()
+}
+
 /// Managed keys the engine reads from the process environment each time it
 /// needs them, so a save (which sets the process env) applies without a
 /// restart. Asking for one anyway would have an operator restart a live
@@ -157,7 +175,9 @@ const LIVE_KEYS: &[&str] = &["COMMUNITY_UPDATE_CHECK"];
 fn needs_restart(changed: &[String]) -> bool {
     changed.iter().any(|c| {
         let key = c.split(' ').next().unwrap_or(c);
-        !LIVE_KEYS.contains(&key)
+        // [E123] A scripted raptor reads its secret from the environment at
+        // every poll, so a RAPTOR_ save applies at the next poll.
+        !LIVE_KEYS.contains(&key) && !is_raptor_secret_key(key)
     })
 }
 
@@ -876,7 +896,9 @@ struct PutCredentials {
 /// test endpoints and freshly-spawned tasks see new values immediately).
 async fn put_credentials(Json(body): Json<PutCredentials>) -> Response {
     for key in body.credentials.keys() {
-        if !MANAGED_KEYS.iter().any(|(k, _, _, _, _)| k == key) {
+        // [E123] A scripted raptor's own secret (`RAPTOR_<NAME>`) is settable
+        // here too, so a raptor can be given its key without a shell.
+        if !MANAGED_KEYS.iter().any(|(k, _, _, _, _)| k == key) && !is_raptor_secret_key(key) {
             return (StatusCode::BAD_REQUEST,
                     Json(json!({"error": format!("'{}' is not a managed credential", key)}))).into_response();
         }
@@ -1493,14 +1515,22 @@ pub(crate) async fn config_bundle_value() -> serde_json::Value {
 /// `allow_admin_hash` keeps the config import's behavior for bundles exported
 /// before the admin hash stopped travelling. The instance restore passes false:
 /// a new instance keeps its own login (see `config_bundle_value`).
+/// Which keys a restored or imported bundle may write into the secrets file:
+/// the managed whitelist, the autonomy knobs, the admin hash when the caller
+/// allows it, and [E123] a scripted raptor's own `RAPTOR_<NAME>` secret, so a
+/// raptor's key survives the "new instance, import the bundle" upgrade path.
+fn merge_allows(k: &str, allow_admin_hash: bool) -> bool {
+    MANAGED_KEYS.iter().any(|(mk, _, _, _, _)| *mk == k)
+        || (allow_admin_hash && k == "DRADIS_ADMIN_HASH")
+        || k.starts_with("LLM_")    // autonomy knobs persisted by put_autonomy
+        || is_raptor_secret_key(k)
+}
+
 fn merge_secrets(secrets: &BTreeMap<String, String>, allow_admin_hash: bool) -> std::io::Result<usize> {
     let mut map = read_secrets();
     let mut imported = 0usize;
     for (k, v) in secrets {
-        let allowed = MANAGED_KEYS.iter().any(|(mk, _, _, _, _)| mk == k)
-            || (allow_admin_hash && k == "DRADIS_ADMIN_HASH")
-            || k.starts_with("LLM_");   // autonomy knobs persisted by put_autonomy
-        if !allowed || v.is_empty() { continue; }
+        if !merge_allows(k, allow_admin_hash) || v.is_empty() { continue; }
         map.insert(k.clone(), v.clone());
         std::env::set_var(k, v);
         imported += 1;
@@ -2132,6 +2162,22 @@ mod tests {
             exported.iter().any(|e| e.as_str() == "POLYMARKET_PRIVATE_KEY"),
             "the operator's venue credentials MUST still travel; that is what a bundle is for",
         );
+    }
+
+    /// [E123] A scripted raptor's own secret travels in a backup and comes back
+    /// on restore; anything else outside the whitelist is still dropped. Pure:
+    /// the secrets file itself is process-global and other tests write it.
+    #[test]
+    fn a_raptor_secret_is_merged_on_restore_and_an_unknown_key_is_not() {
+        assert!(is_raptor_secret_key("RAPTOR_WEATHER_KEY"));
+        for bad in ["RAPTOR_", "RAPTOR_lower", "RAPTOR_x-y", "KALSHI_PRIVATE_KEY", "raptor_x"] {
+            assert!(!is_raptor_secret_key(bad), "{bad}");
+        }
+        assert!(merge_allows("RAPTOR_WEATHER_KEY", false));
+        assert!(merge_allows("LIVETENNIS_API_KEY", false), "a managed raptor key merges as before");
+        assert!(!merge_allows("SOME_OTHER_THING", false));
+        assert!(!merge_allows("DRADIS_SESSION_KEY", true), "the session key never travels");
+        assert!(merge_allows("DRADIS_ADMIN_HASH", true) && !merge_allows("DRADIS_ADMIN_HASH", false));
     }
 
     #[test]

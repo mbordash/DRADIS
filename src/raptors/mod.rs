@@ -51,3 +51,5 @@ pub mod tide;
 pub mod sports_ledger;
 pub mod tennis;
 pub mod horizon;
+/// [E123] Scripted raptors: REST signal sources the operator writes as scripts.
+pub mod scripted;

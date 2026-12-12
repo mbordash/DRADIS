@@ -2168,6 +2168,17 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) {
     let _ = sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_script_paper_open ON script_paper(asset, closed_at)"
     ).execute(pool).await;
+    // [E123] Requests each scripted raptor, and each host, has spent per UTC
+    // day, so a restart does not hand a raptor a fresh budget. One row per
+    // scope (`raptor:<name>` or `host:<host>`) per day; a week is kept.
+    let _ = sqlx::query(
+        "CREATE TABLE IF NOT EXISTS raptor_budget (
+            scope   TEXT    NOT NULL,
+            utc_day TEXT    NOT NULL,
+            used    INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (scope, utc_day)
+        )"
+    ).execute(pool).await;
     // [E86] The take-profit a scripted viper set on a position it holds through
     // the order path. Kalshi and Polymarket US have no resting exit, so the
     // adapter watches the bid itself; the target is kept here so a restart does

@@ -86,6 +86,24 @@ pub struct Manifest {
     /// drops it on its next save of the script.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
+    /// [E123] Scripted raptors this viper reads through `ctx.signals`, as
+    /// `raptor_name` or `raptor_name.field`. Display only: the viper card says
+    /// which are provided here and the script still reads `()` for a missing
+    /// one. Left out of the file when empty, so an older build reads the
+    /// manifest unchanged and the digest of every earlier bundle holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires_signals: Vec<String>,
+}
+
+/// [E123] One `requires_signals` entry split into its raptor and field.
+pub fn split_signal(entry: &str) -> Option<(&str, Option<&str>)> {
+    let (raptor, field) = match entry.split_once('.') {
+        Some((r, f)) => (r, Some(f)),
+        None => (entry, None),
+    };
+    if !valid_ident(raptor) { return None; }
+    if field.is_some_and(|f| !valid_ident(f)) { return None; }
+    Some((raptor, field))
 }
 
 /// [E96] Provenance of an imported viper.
@@ -130,7 +148,7 @@ pub enum ParamValue {
 
 /// Rhai's keywords and reserved words. A parameter with one of these names
 /// could not be read as `ctx.params.<name>`, so the manifest refuses it.
-const RESERVED: &[&str] = &[
+pub(crate) const RESERVED: &[&str] = &[
     "true", "false", "let", "const", "if", "else", "switch", "do", "while", "until", "loop",
     "for", "in", "continue", "break", "return", "throw", "try", "catch", "import", "export",
     "as", "global", "private", "fn", "this", "is", "var", "static", "shared", "with", "go",
@@ -201,6 +219,14 @@ impl Manifest {
             }
             if let (Some(lo), Some(hi)) = (p.min, p.max) {
                 if lo > hi { out.push(format!("param '{k}': min is above max")); }
+            }
+        }
+        if self.requires_signals.len() > 16 {
+            out.push("at most 16 requires_signals entries".into());
+        }
+        for s in &self.requires_signals {
+            if split_signal(s).is_none() {
+                out.push(format!("requires_signals entry '{s}' must be a raptor name or raptor.field, each 3-32 characters of a-z, 0-9 and _"));
             }
         }
         out
@@ -310,5 +336,19 @@ mod tests {
         assert_eq!(p.len(), 5, "{p:?}");
         assert!(p.iter().any(|x| x.contains("'default' is a reserved word")), "{p:?}");
         assert!(p.iter().any(|x| x.contains("class 'helm'")), "a script cannot fly a Helm squadron");
+    }
+
+    #[test]
+    fn requires_signals_entries_are_checked_and_left_out_of_the_file_when_empty() {
+        let mut m = manifest();
+        assert!(serde_json::to_value(&m).unwrap().get("requires_signals").is_none(), "an old manifest file is unchanged");
+        m.requires_signals = vec!["tennis_live".into(), "tennis_live.break_point".into()];
+        assert!(m.problems().is_empty(), "{:?}", m.problems());
+        assert_eq!(split_signal("tennis_live.break_point"), Some(("tennis_live", Some("break_point"))));
+        assert_eq!(split_signal("tennis_live"), Some(("tennis_live", None)));
+        m.requires_signals = vec!["Bad-Name".into(), "a.b.c".into(), "x".into()];
+        assert_eq!(m.problems().len(), 3, "{:?}", m.problems());
+        let back: Manifest = serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
+        assert_eq!(back.requires_signals, m.requires_signals);
     }
 }

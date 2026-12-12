@@ -125,7 +125,8 @@ function problemsOf(e: unknown): string[] {
 
 // ── Code editor: a textarea with a line-number gutter ─────────────────────────
 
-function CodeEditor({ value, onChange, disabled }: { value: string; onChange: (v: string) => void; disabled?: boolean }) {
+/** Shared with Build a Raptor ([E123]). */
+export function CodeEditor({ value, onChange, disabled }: { value: string; onChange: (v: string) => void; disabled?: boolean }) {
   const gutter = useRef<HTMLDivElement>(null);
   const lines = value.split('\n').length;
   return (
@@ -247,6 +248,14 @@ function ManifestForm({ draft, setDraft, disabled }: { draft: Draft; setDraft: (
           Script API level {m.api_version ?? 1}
         </p>
       </div>
+      <div>
+        {/* [E123] Which scripted raptors the script reads, for the viper card's
+            "needs" line. Display only: the script reads () for a missing one. */}
+        <label className={labelCls} htmlFor="viper-signals">Signals it reads (scripted raptors, comma-separated: raptor_name or raptor_name.field)</label>
+        <input id="viper-signals" className={inputCls} value={(m.requires_signals ?? []).join(', ')} disabled={disabled} placeholder="tennis_live.break_point"
+               onChange={(e) => set({ requires_signals: e.target.value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean) })}
+               title="Read in the script as ctx.signals.<raptor>.<field>, or () while that raptor has no fresh sample. Listing them here lets the viper card say which are provided on this instance." />
+      </div>
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div>
           <label className={labelCls}>Market classes it flies</label>
@@ -355,9 +364,12 @@ function normalized(d: Draft): { manifest: ScriptManifest; problems: string[] } 
   if (!slipEmpty && (!finite(slipRaw) || Number(slipRaw) < SELL_SLIPPAGE_MIN || Number(slipRaw) > SELL_SLIPPAGE_MAX)) {
     problems.push(`max sell slippage '${num(slipRaw)}' must be a number from ${SELL_SLIPPAGE_MIN} to ${SELL_SLIPPAGE_MAX}`);
   }
-  const { max_sell_slippage: _dropped, ...rest } = d.manifest;
+  const { max_sell_slippage: _dropped, requires_signals: _signals, ...rest } = d.manifest;
   const manifest: ScriptManifest = { ...rest, max_exposure_usdc: Number(d.manifest.max_exposure_usdc), params };
   if (!slipEmpty && Number(slipRaw) !== SELL_SLIPPAGE_DEFAULT) manifest.max_sell_slippage = Number(slipRaw);
+  // [E123] Left out when empty, as the engine writes the file, so the saved
+  // comparison and the digest see the same manifest.
+  if (d.manifest.requires_signals?.length) manifest.requires_signals = d.manifest.requires_signals;
   return { manifest, problems };
 }
 
@@ -973,6 +985,7 @@ function ReferencePanel() {
           {row('funding_rate, institutional_pulse, cvd_ratio, oi_delta_pct', 'derivatives and ETF-flow signals')}
           {row('tide_coherence, tradfi_velocity, vix_proxy', 'macro signals (BTC, US hours)')}
           {row('sports', '#{ yes, no } each #{ consensus, num_books, dispersion, odds_age_secs, secs_to_start, league }; () until the sports ledger matches the market')}
+          {row('signals', 'one entry per scripted raptor by name (Build a Raptor): its published fields plus feed_age_secs, or () while that raptor has no fresh, healthy, in-budget sample; test ctx.signals.name == () first')}
           {row('collateral, day_pnl', 'the account')}
           {row('ghost', 'true when this viper’s orders are not real right now')}
           {row('exposure, max_exposure', 'this viper’s open cost basis across every squadron, and its cap')}

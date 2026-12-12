@@ -5304,6 +5304,8 @@ pub async fn run_api_server(
     let protected_routes = protected_routes.merge(crate::api::helm::routes());
     // [E86] Build a Viper: the operator's scripted vipers.
     let protected_routes = protected_routes.merge(crate::api::scripts::routes());
+    // [E123] Build a Raptor: the operator's scripted raptors.
+    let protected_routes = protected_routes.merge(crate::api::raptors::routes());
     let protected_routes = protected_routes.merge(crate::api::tradelog::routes());
     // The Markets page: live markets, each with the venue's picture and the engine's own view.
     let protected_routes = protected_routes.merge(crate::api::markets::routes());

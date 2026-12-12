@@ -23,9 +23,42 @@
  */
 
 import { useEffect, useState } from 'react';
+import useSWR from 'swr';
 import type { DynamicConfig } from '@/lib/types';
 import type { ViperStatusRow } from '@/lib/api';
+import { listRaptors, listScripts } from '@/lib/api';
+import { raptorWhy } from '@/lib/raptorBadge';
 import { fmtAgo, isTroubled } from '@/components/ViperCard';
+
+/** [E123] "needs: Tennis Live Score ✓" for each scripted raptor the viper's
+ *  manifest declares, green when the raptor is providing it now (healthy, not
+ *  stale, in budget, and the named field published), amber otherwise. The
+ *  lists are shared SWR keys with the Build pages, so a squadron with several
+ *  script cards costs two requests, not two per card. */
+function NeedsLine({ name }: { name: string }) {
+  const { data: scripts } = useSWR('scripts', listScripts, { refreshInterval: 15_000 });
+  const wanted = scripts?.scripts.find((s) => s.name === name)?.manifest.requires_signals ?? [];
+  // The raptor list is fetched only for a viper that declares a signal.
+  const { data: raptors } = useSWR(wanted.length ? 'raptors' : null, listRaptors, { refreshInterval: 15_000 });
+  if (wanted.length === 0) return null;
+  const items = wanted.map((entry) => {
+    const [raptor, field] = entry.split('.');
+    const r = raptors?.raptors.find((x) => x.name === raptor);
+    const s = r?.status;
+    const provided = !!s && s.healthy && !s.stale && !s.over_budget && (!field || field in s.fields);
+    const label = r?.manifest.display_name ?? raptor;
+    const why = !r ? 'no such raptor on this instance' : raptorWhy(s, field);
+    return { entry, label: field ? `${label}.${field}` : label, provided, why };
+  });
+  return (
+    <div className="text-[11px] font-mono text-gray-400 flex flex-wrap gap-x-2 gap-y-0.5" title="Scripted raptors this viper reads (ctx.signals). Amber means the script reads () for it right now.">
+      <span className="text-gray-500">needs:</span>
+      {items.map((i) => (
+        <span key={i.entry} className={i.provided ? 'text-teal-300' : 'text-amber-300'} title={i.why}>{i.label} {i.provided ? '✓' : '○'}</span>
+      ))}
+    </div>
+  );
+}
 
 export default function ScriptViperCard({ row, config, onPatch }: {
   row: ViperStatusRow;
@@ -62,6 +95,7 @@ export default function ScriptViperCard({ row, config, onPatch }: {
         <span className={`text-[9px] font-mono uppercase border rounded px-1 ${modeCls}`}>{mode}</span>
       </div>
       {row.detail && <div className="text-[11px] font-mono text-gray-300">{row.detail}</div>}
+      <NeedsLine name={name} />
       {row.last_reason && row.last_reason !== row.last_buy_refused && (
         <div className={`text-[11px] font-mono ${bad || row.last_reason.startsWith('script error') ? 'text-red-300' : 'text-gray-400'}`}>
           {row.last_reason}

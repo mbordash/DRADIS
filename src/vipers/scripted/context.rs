@@ -133,6 +133,12 @@ pub fn build(ctx: &StrategyContext, params: &BTreeMap<String, ParamValue>, acct:
         Dynamic::from_map(x)
     }));
 
+    // ── [E123] Scripted raptors: `ctx.signals.<raptor>` is a map of that
+    // raptor's declared fields plus `feed_age_secs`, or `()` while the raptor
+    // is unhealthy, over its budget or stale. The price-feed rule applies: a
+    // script must see "no signal", never a default of zero.
+    c.insert("signals".into(), crate::raptors::scripted::signals::ctx_value());
+
     // ── Account ──
     c.insert("collateral".into(), d(ctx.available_collateral));
     c.insert("day_pnl".into(), d(acct.day_pnl));

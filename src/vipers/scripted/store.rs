@@ -203,7 +203,7 @@ pub fn check_for_save(manifest: &Manifest, source: &str) -> Result<AST, Vec<Stri
 /// and character literals are skipped, while the code inside a template's
 /// `${...}` is a real read and counts. A map method (`ctx.params.len()`,
 /// `.contains("x")`, `.keys()`) is not a parameter read.
-fn params_read(source: &str) -> Vec<String> {
+pub(crate) fn params_read(source: &str) -> Vec<String> {
     static READ: OnceLock<regex::Regex> = OnceLock::new();
     let read = READ.get_or_init(|| {
         regex::Regex::new(r"\bctx\s*\.\s*params\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)(\s*\()?").expect("static regex")
@@ -221,7 +221,7 @@ fn params_read(source: &str) -> Vec<String> {
 /// The source with everything that is not code blanked to spaces: `//` and
 /// nested `/* */` comments, `"..."` strings, `'c'` characters, `#"..."#` raw
 /// strings, and the text of `` `...` `` templates, whose `${...}` stays.
-fn code_only(source: &str) -> String {
+pub(crate) fn code_only(source: &str) -> String {
     let c: Vec<char> = source.chars().collect();
     let mut out = String::with_capacity(source.len());
     let mut i = 0;

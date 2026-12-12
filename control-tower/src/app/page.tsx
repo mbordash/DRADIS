@@ -29,6 +29,7 @@ import SquadronDetailView from '@/components/SquadronDetailView';
 import TradelogPage    from '@/components/TradelogPage';
 import HelmPage        from '@/components/HelmPage';
 import BuildViperPage  from '@/components/BuildViperPage';
+import BuildRaptorPage from '@/components/BuildRaptorPage';
 import TakeTheHelmModal from '@/components/TakeTheHelmModal';
 import SetupPage       from '@/components/SetupPage';
 import AiActionsPage   from '@/components/AiActionsPage';
@@ -584,7 +585,7 @@ function PortfolioValueBanner({
 
 // ── Top-level nav ─────────────────────────────────────────────────────────────
 
-type AppView = 'main' | 'telemetry' | 'markets' | 'tradelog' | 'helm' | 'vipers' | 'ai' | 'console' | 'setup';
+type AppView = 'main' | 'telemetry' | 'markets' | 'tradelog' | 'helm' | 'vipers' | 'raptors' | 'ai' | 'console' | 'setup';
 
 /**
  * The app's location, encoded in the URL hash.
@@ -630,6 +631,8 @@ const VIEW_DEFS: { id: AppView; label: string; icon: string }[] = [
   { id: 'helm',      label: 'Helm',       icon: '🧭' },
   // [E86] The operator's own strategies, written as scripts.
   { id: 'vipers',    label: 'Build a Viper', icon: '🛠️' },
+  // [E123] The operator's own signal sources, written as scripts.
+  { id: 'raptors',   label: 'Build a Raptor', icon: '📡' },
   { id: 'ai',        label: 'AI Actions', icon: '🤖' },
   { id: 'console',   label: 'Console',    icon: '🖥️' },
   { id: 'setup',     label: 'Setup',      icon: '⚙️' },
@@ -1157,6 +1160,16 @@ export default function DashboardPage() {
           {config?.ghost_mode && <GhostBanner ghost />}
           <ErrorBoundary label="Build a Viper">
             <BuildViperPage />
+          </ErrorBoundary>
+          <Footer />
+        </main>
+      )}
+
+      {/* ── Build a Raptor view ─────────────────────────────────────────────── */}
+      {activeView === 'raptors' && (
+        <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+          <ErrorBoundary label="Build a Raptor">
+            <BuildRaptorPage />
           </ErrorBoundary>
           <Footer />
         </main>

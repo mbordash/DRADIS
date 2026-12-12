@@ -23,4 +23,5 @@ pub mod markets;
 pub mod funding;
 
 pub mod scripts;
+pub mod raptors;
 pub mod tradelog;

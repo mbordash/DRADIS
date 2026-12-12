@@ -22,8 +22,9 @@ import {
   LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
   ReferenceLine, Brush,
 } from 'recharts';
-import { getTelemetryHistory, getTelemetryAssets } from '@/lib/api';
+import { getTelemetryHistory, getTelemetryAssets, listRaptors } from '@/lib/api';
 import type { TelemetrySample } from '@/lib/types';
+import { raptorBadge } from '@/lib/raptorBadge';
 import type { VenueId } from '@/lib/setupApi';
 
 const POLL_MS = 2000;            // server samples at 2s — match it while live
@@ -1231,6 +1232,69 @@ export default function TelemetryPage({ availableAssets, venue }: { availableAss
         </p>
       </div>
       )}
+
+      <ScriptedRaptorsPanel />
+    </div>
+  );
+}
+
+// ── [E123] Scripted raptors: one health row each ──────────────────────────────
+
+/** The operator's own raptors (Build a Raptor), one row each: state, host,
+ *  feed age, requests used today, last status and last error. Hidden when
+ *  there are none, so an instance that never saved one sees nothing new. */
+function ScriptedRaptorsPanel() {
+  const { data } = useSWR('raptors', listRaptors, { refreshInterval: 5_000 });
+  const rows = data?.raptors ?? [];
+  const broken = data?.broken ?? [];
+  if (rows.length === 0 && broken.length === 0) return null;
+  const age = (s: number | null | undefined) =>
+    s == null ? '—' : s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h`;
+  return (
+    <div className="card px-5 py-4 border border-teal-500/20 bg-[#0d0d1a]">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3">
+        <div>
+          <p className="label-muted text-xs">📡 Scripted Raptors — your signal sources</p>
+          <p className="text-[11px] text-gray-500 mt-0.5">
+            Each polls one host on its own interval under a daily cap and publishes its fields to script vipers as
+            ctx.signals.&lt;name&gt;. Edit them on Build a Raptor.
+          </p>
+        </div>
+        <a href="#raptors" className="text-[11px] font-mono text-teal-300 hover:text-teal-200 shrink-0">Open Build a Raptor →</a>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-[11px] font-mono">
+          <thead className="text-gray-500 text-left">
+            <tr>
+              <th className="py-1 pr-3">Raptor</th><th className="pr-3">State</th><th className="pr-3">Host</th>
+              <th className="pr-3">Feed age</th><th className="pr-3">Today</th><th className="pr-3">Status</th><th className="pr-3">Last error</th>
+            </tr>
+          </thead>
+          <tbody className="text-gray-300">
+            {rows.map((r) => {
+              const b = raptorBadge(r.status);
+              const s = r.status;
+              return (
+                <tr key={r.name} className="border-t border-[#1e1e32] align-top">
+                  <td className="py-1 pr-3 whitespace-nowrap">{r.manifest.display_name} <span className="text-gray-600">{r.name}</span></td>
+                  <td className="pr-3"><span className={`text-[9px] uppercase border rounded px-1 ${b.cls}`}>{b.label}</span></td>
+                  <td className="pr-3">{r.manifest.host}</td>
+                  <td className="pr-3">{age(s?.feed_age_secs)}</td>
+                  <td className="pr-3">{s ? `${s.used_today}/${s.cap}` : '—'}</td>
+                  <td className="pr-3">{s?.last_status ?? '—'}</td>
+                  <td className="pr-3 text-red-300/80 break-all">{s?.last_error ?? ''}</td>
+                </tr>
+              );
+            })}
+            {broken.map((b) => (
+              <tr key={b.name} className="border-t border-[#1e1e32] align-top text-red-300">
+                <td className="py-1 pr-3">{b.name}</td><td className="pr-3"><span className="text-[9px] uppercase border rounded px-1 border-red-500/40">did not load</span></td>
+                <td className="pr-3" colSpan={5}>{b.error}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

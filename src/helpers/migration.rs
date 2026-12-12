@@ -344,6 +344,8 @@ pub fn allowed_payload_path(p: &str) -> bool {
         ["logs", "gboost_planb", _asset, rest @ ..] => !rest.is_empty() && rest != ["candidate.json"],
         // [E86] The operator's scripted vipers: a script and its manifest.
         ["data", "vipers", f] => is_script_file(f),
+        // [E123] And their scripted raptors, same shape, own folder.
+        ["data", "raptors", f] => is_script_file(f),
         _ => false,
     }
 }
@@ -625,11 +627,14 @@ fn backup_sources(work: &Path, include_training_data: bool) -> Result<Vec<PathBu
         _ => false,
     };
     if same_place {
-        if let Ok(dir) = fs::read_dir(&vipers) {
-            for entry in dir.flatten() {
-                let p = entry.path();
-                if p.is_file() && p.file_name().is_some_and(|n| is_script_file(&n.to_string_lossy())) {
-                    sources.push(p);
+        // [E123] Scripted raptors ride the same way, from `data/raptors/`.
+        for folder in [vipers, work.join("data").join("raptors")] {
+            if let Ok(dir) = fs::read_dir(&folder) {
+                for entry in dir.flatten() {
+                    let p = entry.path();
+                    if p.is_file() && p.file_name().is_some_and(|n| is_script_file(&n.to_string_lossy())) {
+                        sources.push(p);
+                    }
                 }
             }
         }
@@ -1212,6 +1217,8 @@ mod tests {
             "logs/gboost_planb/btc/markets/1789390800.json",
             "data/vipers/fade_spikes.rhai",
             "data/vipers/fade_spikes.json",
+            "data/raptors/tennis_live.rhai",
+            "data/raptors/tennis_live.json",
         ] {
             assert!(allowed_payload_path(ok), "{ok}");
         }
@@ -1232,6 +1239,8 @@ mod tests {
             "data/vipers/X.rhai",
             "data/vipers/sub/a.rhai",
             "data/vipers/fade_spikes.rhai.tmp",
+            "data/raptors/secrets.env",
+            "data/raptors/sub/a.rhai",
         ] {
             assert!(!allowed_payload_path(bad), "{bad}");
         }

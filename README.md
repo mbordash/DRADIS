@@ -87,6 +87,7 @@ DRADIS compiles for **exactly one** venue, chosen at build time:
 | [Architecture](ARCHITECTURE.md) | Raptors, Vipers, Squadrons, CAG, design principles, safety systems |
 | [Vipers](docs/VIPERS.md) | Every built-in strategy, including Bookline, Anchor and Helm |
 | [Build a Viper](docs/SCRIPTED_VIPERS.md) | Writing your own strategies as scripts |
+| [Build a Raptor](docs/SCRIPTED_RAPTORS.md) | Writing your own signal sources as scripts |
 | [Control Tower](docs/CONTROL_TOWER.md) | The dashboard: live config, Setup, Squadron Builder, authentication |
 | [LLM Advisor](docs/LLM_ADVISOR.md) | Providers and the autonomy tiers for AI-authored config changes |
 | [REST API and integrations](docs/API.md) | Endpoints, OpenClaw, MCP server |

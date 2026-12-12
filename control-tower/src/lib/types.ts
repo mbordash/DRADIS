@@ -1373,6 +1373,9 @@ export interface ScriptManifest {
   /** [E96] Where an imported viper came from. Kept through edits, so the page
    *  can tell an unchanged import from an edited one. */
   origin?: ScriptOrigin;
+  /** [E123] Scripted raptors the script reads (`raptor` or `raptor.field`),
+   *  for the viper card's "needs" line. Absent or empty: none. */
+  requires_signals?: string[];
 }
 
 /** [E96] Provenance of an imported viper. */
@@ -1664,5 +1667,179 @@ export interface ScriptDryRun {
   entry: { ok?: string; error?: string };
   exits: { paper_row: number; side: string; exit: { ok?: string; error?: string } }[];
   micros: number;
+  note: string;
+}
+
+// ── [E123] Build a Raptor ──────────────────────────────────────────────────────
+
+export type RaptorFieldType = 'int' | 'decimal' | 'bool' | 'string';
+export type RaptorParamType = 'decimal' | 'int' | 'bool' | 'string';
+
+export interface RaptorSecret {
+  /** `RAPTOR_<NAME>`, or a key the Setup raptor panel manages. */
+  name: string;
+  /** `authorization` (with `scheme`) or an `x-...` header. */
+  header: string;
+  scheme?: string | null;
+}
+
+export interface RaptorField {
+  type: RaptorFieldType;
+  description?: string;
+}
+
+export interface RaptorParam {
+  type: RaptorParamType;
+  default: number | string | boolean;
+  min?: number | string | null;
+  max?: number | string | null;
+  description?: string;
+}
+
+export interface RaptorManifest {
+  name: string;
+  display_name: string;
+  description?: string;
+  /** The one host the raptor may call: a lowercase DNS name. */
+  host: string;
+  /** Always `https`. */
+  scheme?: string;
+  secret?: RaptorSecret | null;
+  /** Exact paths, or `/prefix/*`. */
+  paths: string[];
+  poll_secs: { default: number | string; min?: number | string };
+  daily_request_cap: number | string;
+  max_response_bytes?: number | string;
+  fields: Record<string, RaptorField>;
+  params: Record<string, RaptorParam>;
+  api_version?: number;
+  origin?: ScriptOrigin;
+}
+
+/** One raptor's health row, as the engine reports it. */
+export interface RaptorStatus {
+  name: string;
+  display_name: string;
+  host: string;
+  healthy: boolean;
+  stale: boolean;
+  over_budget: boolean;
+  secret_name: string | null;
+  secret_set: boolean;
+  fetched_at: string | null;
+  feed_age_secs: number | null;
+  last_status: number | null;
+  last_error: string | null;
+  last_error_at: string | null;
+  consecutive_failures: number;
+  next_poll_at: string;
+  poll_secs: number;
+  used_today: number;
+  cap: number;
+  polls: number;
+  elapsed_ms: number | null;
+  fields: Record<string, unknown>;
+}
+
+export interface RaptorConsumer {
+  viper: string;
+  display_name: string;
+  /** The fields it declared; an empty string means the whole raptor. */
+  fields: string[];
+}
+
+export interface RaptorListItem {
+  name: string;
+  manifest: RaptorManifest;
+  version: string;
+  digest?: string;
+  provenance?: ScriptProvenance;
+  saved_at: string;
+  status: RaptorStatus | null;
+  consumers: RaptorConsumer[];
+}
+
+export interface RaptorList {
+  raptors: RaptorListItem[];
+  broken: { name: string; error: string }[];
+  venue: string;
+  limits: {
+    min_poll_secs: number;
+    max_daily_cap: number;
+    max_response_bytes: number;
+    allowed_secret_prefix: string;
+    allowed_secret_keys: string[];
+  };
+}
+
+export interface RaptorDetail extends Partial<RaptorListItem> {
+  name: string;
+  source?: string | null;
+  broken?: string;
+  manifest_raw?: string | null;
+}
+
+export interface RaptorTemplate {
+  id: string;
+  title: string;
+  summary: string;
+  manifest: RaptorManifest;
+  source: string;
+}
+
+export interface RaptorBundle {
+  format: number;
+  manifest: RaptorManifest;
+  source: string;
+  readme?: string;
+  license?: string;
+  publisher?: string | null;
+  version?: string | null;
+  api_version?: number;
+  sha256: string;
+  registry_signature?: unknown;
+}
+
+export interface RaptorImportCheck {
+  ok: boolean;
+  problems: string[];
+  name: string;
+  exists: boolean;
+  free_name: string;
+  digest: string;
+  manifest: RaptorManifest;
+  source: string;
+  readme: string;
+  license: string;
+  publisher: string | null;
+  version: string | null;
+  /** What the operator confirms before anything is saved. */
+  network: {
+    host: string;
+    paths: string[];
+    secret: RaptorSecret | null;
+    poll_secs: number;
+    daily_request_cap: number;
+    max_response_bytes: number;
+  };
+  current: { manifest: RaptorManifest; source: string } | null;
+}
+
+/** What one Fetch once did. */
+export interface RaptorFetchOnce {
+  ok: boolean;
+  outcome: {
+    request: { path: string; query: [string, string][] } | null;
+    url: string | null;
+    status: number | null;
+    bytes: number | null;
+    elapsed_ms: number | null;
+    fields: Record<string, unknown> | null;
+    stale: boolean;
+    error: string | null;
+    spent: boolean;
+    secret_set: boolean;
+  };
+  budget: { used_today: number; cap: number };
   note: string;
 }

@@ -897,3 +897,91 @@ export async function resetScriptState(name: string): Promise<void> {
   const res = await fetch(`${BASE}/api/vipers/scripts/${encodeURIComponent(name)}/reset-state`, { method: 'POST', cache: 'no-store' });
   if (!res.ok) throw await scriptError(res, `POST /api/vipers/scripts/${name}/reset-state`);
 }
+
+// ── [E123] Build a Raptor ───────────────────────────────────────────────────
+//
+// The raptor routes mirror the viper ones under `/api/raptors/`; the two are
+// typed apart because their manifests, health rows and test runs differ.
+
+export async function listRaptors(): Promise<import('./types').RaptorList> {
+  const res = await fetch(`${BASE}/api/raptors/scripts`, { cache: 'no-store' });
+  if (!res.ok) throw await scriptError(res, 'GET /api/raptors/scripts');
+  return res.json();
+}
+
+export async function getRaptor(name: string): Promise<import('./types').RaptorDetail> {
+  const res = await fetch(`${BASE}/api/raptors/scripts/${encodeURIComponent(name)}`, { cache: 'no-store' });
+  if (!res.ok) throw await scriptError(res, `GET /api/raptors/scripts/${name}`);
+  return res.json();
+}
+
+export async function getRaptorTemplates(): Promise<import('./types').RaptorTemplate[]> {
+  const res = await fetch(`${BASE}/api/raptors/scripts/templates`, { cache: 'no-store' });
+  if (!res.ok) throw await scriptError(res, 'GET /api/raptors/scripts/templates');
+  return res.json();
+}
+
+export async function validateRaptor(manifest: import('./types').RaptorManifest, source: string): Promise<string[]> {
+  const res = await fetch(`${BASE}/api/raptors/scripts/validate`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ manifest, source }), cache: 'no-store',
+  });
+  if (!res.ok) throw await scriptError(res, 'POST /api/raptors/scripts/validate');
+  const j = await res.json();
+  return j.problems ?? [];
+}
+
+export async function saveRaptor(manifest: import('./types').RaptorManifest, source: string, create = false): Promise<{ version: string; note: string }> {
+  const res = await fetch(`${BASE}/api/raptors/scripts/${encodeURIComponent(manifest.name)}${create ? '?create=true' : ''}`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ manifest, source }), cache: 'no-store',
+  });
+  if (!res.ok) throw await scriptError(res, `PUT /api/raptors/scripts/${manifest.name}`);
+  return res.json();
+}
+
+export async function deleteRaptor(name: string): Promise<{ note: string; consumers: import('./types').RaptorConsumer[] }> {
+  const res = await fetch(`${BASE}/api/raptors/scripts/${encodeURIComponent(name)}`, { method: 'DELETE', cache: 'no-store' });
+  if (!res.ok) throw await scriptError(res, `DELETE /api/raptors/scripts/${name}`);
+  return res.json();
+}
+
+/** One real request through every rule, against a copy of the raptor's state,
+ *  published to no one. It counts against the day's cap. */
+export async function fetchOnceRaptor(name: string, source?: string, manifest?: import('./types').RaptorManifest): Promise<import('./types').RaptorFetchOnce> {
+  const res = await fetch(`${BASE}/api/raptors/scripts/${encodeURIComponent(name)}/fetch-once`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source, manifest }), cache: 'no-store',
+  });
+  if (!res.ok) throw await scriptError(res, `POST /api/raptors/scripts/${name}/fetch-once`);
+  return res.json();
+}
+
+export async function resetRaptorState(name: string): Promise<void> {
+  const res = await fetch(`${BASE}/api/raptors/scripts/${encodeURIComponent(name)}/reset-state`, { method: 'POST', cache: 'no-store' });
+  if (!res.ok) throw await scriptError(res, `POST /api/raptors/scripts/${name}/reset-state`);
+}
+
+export async function exportRaptor(name: string): Promise<import('./types').RaptorBundle> {
+  const res = await fetch(`${BASE}/api/raptors/scripts/${encodeURIComponent(name)}/export`, { cache: 'no-store' });
+  if (!res.ok) throw await scriptError(res, `GET /api/raptors/scripts/${name}/export`);
+  return res.json();
+}
+
+export async function checkRaptorImport(bundle: import('./types').RaptorBundle, name?: string): Promise<import('./types').RaptorImportCheck> {
+  const res = await fetch(`${BASE}/api/raptors/import/check`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, cache: 'no-store',
+    body: JSON.stringify({ bundle, name }),
+  });
+  if (!res.ok) throw await scriptError(res, 'POST /api/raptors/import/check');
+  return res.json();
+}
+
+export async function importRaptorBundle(bundle: import('./types').RaptorBundle, name: string, replace: boolean): Promise<{ name: string; version: string; note: string }> {
+  const res = await fetch(`${BASE}/api/raptors/import`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, cache: 'no-store',
+    body: JSON.stringify({ bundle, name, replace }),
+  });
+  if (!res.ok) throw await scriptError(res, 'POST /api/raptors/import');
+  return res.json();
+}
