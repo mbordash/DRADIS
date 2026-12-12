@@ -1792,6 +1792,8 @@ export interface RaptorImportCheck {
   license: string;
   publisher: string | null;
   version: string | null;
+  /** [E123] The registry's signature, verified by the engine; null for a plain export. */
+  signed?: RegistrySigned | null;
   /** What the operator confirms before anything is saved. */
   network: {
     host: string;
@@ -1821,4 +1823,32 @@ export interface RaptorFetchOnce {
   };
   budget: { used_today: number; cap: number };
   note: string;
+}
+
+/** [E123] One raptor in the community registry, as `GET /api/raptors/registry` lists it. */
+export interface RaptorRegistryRaptor {
+  entry: {
+    publisher: string;
+    name: string;
+    display_name: string;
+    description: string;
+    /** What the newest version does on the network, shown before any review. */
+    host: string;
+    secret: string | null;
+    poll_secs: number;
+    daily_request_cap: number;
+    fields: string[];
+    versions: RegistryVersion[];
+  };
+  /** The newest version this engine can run (not yanked, raptor API level met). */
+  available: string | null;
+  /** Local raptors imported from this entry (signed imports only). */
+  installed: { name: string; version: string | null; provenance: ScriptProvenance; status: RaptorStatus | null }[];
+}
+
+export interface RaptorRegistryListing {
+  registry: string;
+  generated_at: string;
+  api_version: number;
+  raptors: RaptorRegistryRaptor[];
 }

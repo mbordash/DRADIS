@@ -167,7 +167,16 @@ export function CommunityCard({ disabled, onReview, autoBrowseKey, updates }: {
                     {update && c.provenance === 'edited' && (
                       <div className="text-[10px] font-mono text-amber-300">Updating replaces your edits to {c.name}. Export it first to keep them.</div>
                     )}
-                    {yanked && <div className="text-[10px] font-mono text-red-300">The registry withdrew this version: {yanked}</div>}
+                    {yanked && (
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-[10px] font-mono text-red-300">The registry withdrew this version: {yanked}</div>
+                        {!update && v.available && v.available !== c.version && (
+                          <button className={btnSmall} disabled={disabled || loading !== null} onClick={() => review(v, v.available!, c.name)}>
+                            {loading === key ? '…' : `Replace with ${v.available}`}
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 ))}
                 {!v.available && (

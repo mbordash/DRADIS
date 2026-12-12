@@ -43,6 +43,7 @@ import { raptorBadge } from '@/lib/raptorBadge';
 import { useConfirm } from './ConfirmDialog';
 import { toast } from './Toast';
 import { CodeEditor } from './BuildViperPage';
+import { RaptorCommunityCard } from './RaptorCommunity';
 
 const inputCls = 'w-full bg-[#0a0a14] border border-[#1e1e32] rounded px-2 py-1.5 text-xs font-mono text-gray-200 focus:outline-none focus:border-teal-500/50 disabled:opacity-50';
 const labelCls = 'block text-[10px] font-mono uppercase tracking-wide text-gray-500 mb-1';
@@ -179,7 +180,7 @@ function ManifestForm({ draft, setDraft, limits, disabled }: {
         <div>
           <label className={labelCls} htmlFor="raptor-name">Name {draft.isNew ? '' : '(fixed once saved)'}</label>
           <input id="raptor-name" className={inputCls} value={m.name} disabled={disabled || !draft.isNew}
-                 onChange={(e) => set({ name: e.target.value.toLowerCase() })} placeholder="tennis_live" />
+                 onChange={(e) => set({ name: e.target.value.toLowerCase() })} placeholder="my_raptor" />
           <p className="text-[10px] font-mono text-gray-600 mt-1">Vipers read it as ctx.signals.{m.name || 'name'}</p>
         </div>
         <div>
@@ -583,10 +584,10 @@ async function readRaptorBundleFile(f: File): Promise<RaptorBundle> {
   return b as RaptorBundle;
 }
 
-function ImportPanel({ bundle, fileName, onDone, onCancel }: {
-  bundle: RaptorBundle; fileName: string; onDone: (name: string) => void; onCancel: () => void;
+function ImportPanel({ bundle, fileName, initialName, onDone, onCancel }: {
+  bundle: RaptorBundle; fileName: string; initialName?: string; onDone: (name: string) => void; onCancel: () => void;
 }) {
-  const [name, setName] = useState(bundle.manifest.name);
+  const [name, setName] = useState(initialName ?? bundle.manifest.name);
   const [replace, setReplace] = useState(false);
   const [check, setCheck] = useState<RaptorImportCheck | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -634,15 +635,22 @@ function ImportPanel({ bundle, fileName, onDone, onCancel }: {
       <div>
         <div className="text-sm font-mono text-gray-100">Import {m.display_name || m.name}</div>
         <div className="text-[10px] font-mono text-gray-500">
-          from {fileName}{bundle.publisher ? ` · by ${bundle.publisher} (from the file, not verified)` : ''}{bundle.version ? ` · version ${bundle.version}` : ''} · license {bundle.license ?? 'MIT'}
+          from {fileName}
+          {check?.signed
+            ? <span className="text-teal-300"> · signed by the registry: published by {check.signed.publisher}, version {check.signed.version}, key {check.signed.key_id}</span>
+            : bundle.publisher ? ` · by ${bundle.publisher} (from the file, not verified)` : ''}
+          {!check?.signed && bundle.version ? ` · version ${bundle.version}` : ''} · license {bundle.license ?? 'MIT'}
         </div>
+        {check && !check.signed && bundle.registry_signature != null && (
+          <div className="text-[10px] font-mono text-red-300">This bundle carries a registry signature that did not verify, so it is refused; the reason is listed below.</div>
+        )}
       </div>
       {check && (
         <div className="text-[11px] font-mono text-gray-500">
           digest <span className="text-gray-300">{check.digest.slice(0, 16)}…</span>
           {check.problems.some((p) => p.includes('does not match'))
-            ? <span className="text-red-300"> · does not match the file&apos;s sha256</span>
-            : <span className="text-teal-300"> · matches the file: unchanged since export</span>}
+            ? <span className="text-red-300"> · does not match the bundle&apos;s sha256</span>
+            : <span className="text-teal-300">{check.signed ? ' · matches the registry\u2019s signed digest' : ' · matches the file: unchanged since export'}</span>}
         </div>
       )}
       {(error || (check && check.problems.length > 0)) && (
@@ -719,7 +727,7 @@ export default function BuildRaptorPage() {
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState<'check' | 'save' | 'delete' | null>(null);
   const problemsRef = useRef<HTMLDivElement>(null);
-  const [importing, setImporting] = useState<{ bundle: RaptorBundle; fileName: string } | null>(null);
+  const [importing, setImporting] = useState<{ bundle: RaptorBundle; fileName: string; localName?: string } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const showProblems = (list: string[], what: 'Check' | 'Save' | 'Delete') => {
@@ -834,15 +842,19 @@ export default function BuildRaptorPage() {
     } catch (e) { showProblems(problemsOf(e), 'Delete'); } finally { setBusy(false); setPending(null); }
   };
 
+  const openImport = async (next: { bundle: RaptorBundle; fileName: string; localName?: string }) => {
+    if (dirty && !(await confirm({ title: 'Discard unsaved changes?', tone: 'danger', confirmLabel: 'Discard' }))) return;
+    ++openSeq.current;
+    setSelected(null); setDraft(null); setSaved(null); setProblems(null);
+    setImporting(next);
+  };
+
   const pickFile = async (f: File | undefined) => {
     if (fileRef.current) fileRef.current.value = '';
     if (!f) return;
     try {
       const bundle = await readRaptorBundleFile(f);
-      if (dirty && !(await confirm({ title: 'Discard unsaved changes?', tone: 'danger', confirmLabel: 'Discard' }))) return;
-      ++openSeq.current;
-      setSelected(null); setDraft(null); setSaved(null); setProblems(null);
-      setImporting({ bundle, fileName: f.name });
+      await openImport({ bundle, fileName: f.name });
     } catch (e) { toast.error(e instanceof Error ? e.message : String(e)); }
   };
 
@@ -929,6 +941,7 @@ export default function BuildRaptorPage() {
             <input ref={fileRef} type="file" accept=".json,application/json" className="hidden" onChange={(e) => pickFile(e.target.files?.[0])} />
             <button className={btnPlain} disabled={busy} onClick={() => fileRef.current?.click()}>Import a raptor file…</button>
           </div>
+          <RaptorCommunityCard disabled={busy} onReview={(bundle, label, localName) => openImport({ bundle, fileName: label, localName })} />
           <div className="card p-3 border border-[#1e1e32] space-y-2">
             <p className={labelCls}>Templates</p>
             {templates?.map((t) => (
@@ -938,14 +951,15 @@ export default function BuildRaptorPage() {
               </button>
             ))}
             <p className="text-[10px] font-mono text-gray-600">
-              The built-in raptors (price, funding, derivatives, the Alpaca feeds, the sports board) are compiled into the engine.
+              Worked examples against real providers are community raptors, above. The built-in raptors (price, funding, derivatives,
+              the Alpaca feeds, the sports board) are compiled into the engine.
             </p>
           </div>
         </aside>
 
         <section className="lg:col-span-3 space-y-3">
           {importing ? (
-            <ImportPanel key={`${importing.fileName}:${importing.bundle.sha256}`} bundle={importing.bundle} fileName={importing.fileName}
+            <ImportPanel key={`${importing.fileName}:${importing.bundle.sha256}:${importing.localName ?? ''}`} bundle={importing.bundle} fileName={importing.fileName} initialName={importing.localName}
                          onCancel={() => setImporting(null)}
                          onDone={async (name) => { setImporting(null); await refreshList(); await open(name); }} />
           ) : !draft ? (
@@ -968,9 +982,10 @@ export default function BuildRaptorPage() {
                   </div>
                   {!draft.isNew && current?.manifest.origin && (
                     <div className="text-[10px] font-mono text-indigo-300">
-                      {current.provenance === 'edited' ? 'Imported, then edited here' : 'Imported'} from a file
+                      {current.provenance === 'edited' ? 'Imported, then edited here' : 'Imported'} from {current.manifest.origin.source === 'file' ? 'a file' : current.manifest.origin.source}
                       {current.manifest.origin.name !== current.name ? ` as ${current.manifest.origin.name}` : ''}
                       {current.manifest.origin.publisher ? ` · by ${current.manifest.origin.publisher}` : ''}
+                      {current.manifest.origin.version ? ` ${current.manifest.origin.version}` : ''}
                     </div>
                   )}
                 </div>

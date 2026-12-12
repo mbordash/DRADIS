@@ -65,8 +65,14 @@ pub const TRUSTED_KEYS: &[(&str, &str)] = &[
 /// (`DRADIS_REGISTRY_ORIGIN=http://localhost:3000/api/vipers`); release
 /// builds always use [`ORIGIN`].
 pub fn origin() -> String {
+    dev_origin_or("DRADIS_REGISTRY_ORIGIN", ORIGIN)
+}
+
+/// `default`, or in a debug build the loopback `http://` URL named by the
+/// environment variable `var`. A release build never reads the variable.
+pub(crate) fn dev_origin_or(var: &str, default: &str) -> String {
     #[cfg(debug_assertions)]
-    if let Ok(o) = std::env::var("DRADIS_REGISTRY_ORIGIN") {
+    if let Ok(o) = std::env::var(var) {
         if let Ok(u) = url::Url::parse(&o) {
             let loopback = matches!(u.host_str(), Some("localhost" | "127.0.0.1"));
             if u.scheme() == "http" && loopback && u.username().is_empty() && u.password().is_none() {
@@ -74,7 +80,9 @@ pub fn origin() -> String {
             }
         }
     }
-    ORIGIN.to_string()
+    #[cfg(not(debug_assertions))]
+    let _ = var;
+    default.to_string()
 }
 
 // ── Identifiers ──────────────────────────────────────────────────────────────
@@ -98,7 +106,7 @@ pub fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
 
 // ── Signatures ───────────────────────────────────────────────────────────────
 
-fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
+pub(crate) fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
 
 fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     if s.len() != N * 2 { return None; }
@@ -109,18 +117,18 @@ fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-fn trusted_key(key_id: &str) -> Option<VerifyingKey> {
+pub(crate) fn trusted_key(key_id: &str) -> Option<VerifyingKey> {
     TRUSTED_KEYS.iter().find(|(id, _)| *id == key_id)
         .and_then(|(_, k)| unhex::<32>(k))
         .and_then(|b| VerifyingKey::from_bytes(&b).ok())
 }
 
-fn verify_with(key: &VerifyingKey, msg: &[u8], sig_hex: &str) -> Result<(), String> {
+pub(crate) fn verify_with(key: &VerifyingKey, msg: &[u8], sig_hex: &str) -> Result<(), String> {
     let sig = unhex::<64>(sig_hex).ok_or("the signature is not 64 bytes of hex")?;
     key.verify_strict(msg, &Signature::from_bytes(&sig)).map_err(|_| "the signature does not verify".to_string())
 }
 
-fn verify(key_id: &str, msg: &[u8], sig_hex: &str) -> Result<(), String> {
+pub(crate) fn verify(key_id: &str, msg: &[u8], sig_hex: &str) -> Result<(), String> {
     let key = trusted_key(key_id).ok_or_else(|| format!("signed with key '{key_id}', which this DRADIS does not trust; update DRADIS"))?;
     verify_with(&key, msg, sig_hex)
 }
@@ -339,26 +347,33 @@ impl std::fmt::Display for FetchError {
 }
 
 async fn get_capped(path: &str, cap: usize) -> Result<Vec<u8>, String> {
+    get_capped_from(&origin(), path, cap, "viper registry").await
+}
+
+/// One GET of `base/path` with no redirects, a 15 s timeout and a body cap.
+/// Shared with the raptor registry ([`crate::raptors::scripted::registry`]),
+/// which reads a different origin under the same keys.
+pub(crate) async fn get_capped_from(base: &str, path: &str, cap: usize, label: &str) -> Result<Vec<u8>, String> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
-        .user_agent(concat!("DRADIS/", env!("CARGO_PKG_VERSION"), " (viper registry)"))
+        .user_agent(concat!("DRADIS/", env!("CARGO_PKG_VERSION"), " (registry)"))
         .build()
         .map_err(|e| format!("registry client: {e}"))?;
-    let url = format!("{}/{path}", origin());
-    let mut resp = client.get(&url).send().await.map_err(|e| format!("could not reach the viper registry: {e}"))?;
+    let url = format!("{base}/{path}");
+    let mut resp = client.get(&url).send().await.map_err(|e| format!("could not reach the {label}: {e}"))?;
     let status = resp.status();
     if status == reqwest::StatusCode::NOT_FOUND {
         return Err(format!("the registry has no {path}"));
     }
     if !status.is_success() {
-        return Err(format!("the viper registry answered {status}"));
+        return Err(format!("the {label} answered {status}"));
     }
     if resp.content_length().is_some_and(|n| n as usize > cap) {
         return Err(format!("the registry's answer is over {} KB", cap / 1024));
     }
     let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("reading from the viper registry: {e}"))? {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("reading from the {label}: {e}"))? {
         buf.extend_from_slice(&chunk);
         if buf.len() > cap { return Err(format!("the registry's answer is over {} KB", cap / 1024)); }
     }
@@ -372,7 +387,7 @@ fn seen_path() -> std::path::PathBuf { super::store::dir().join(".registry-index
 /// Refuse an index older than the newest one seen (a rollback that would
 /// un-yank a version); remember a newer one. RFC 3339 UTC strings from the
 /// tool (`...Z`, whole seconds) order correctly as strings.
-fn check_fresh(generated_at: &str, seen: Option<&str>) -> Result<(), String> {
+pub(crate) fn check_fresh(generated_at: &str, seen: Option<&str>) -> Result<(), String> {
     match seen {
         Some(s) if generated_at < s => Err(format!(
             "the registry served an index from {generated_at}, older than the one this DRADIS already saw ({s}); refusing a rolled-back index"

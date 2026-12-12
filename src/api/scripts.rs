@@ -290,6 +290,9 @@ async fn save(Path(name): Path<String>, Query(q): Query<SaveQuery>, Json(b): Jso
         return bad(StatusCode::CONFLICT, vec![format!("a viper named '{name}' already exists; pick another name or open it to edit")]);
     }
     let new = current.is_none();
+    // Provenance is the engine's record, never the request's: a save keeps
+    // what the import stamped, so no PUT can claim a registry origin.
+    let stored_origin = current.as_ref().and_then(|c| c.manifest.origin.clone());
     // A viper is attached to squadrons by its classes and venues. Narrowing
     // them while it holds a real position would detach it at the next rebuild
     // and leave that position with no stop or take-profit.
@@ -306,7 +309,9 @@ async fn save(Path(name): Path<String>, Query(q): Query<SaveQuery>, Json(b): Jso
             }
         }
     }
-    match store::save(b.manifest, b.source) {
+    let mut manifest = b.manifest;
+    manifest.origin = stored_origin;
+    match store::save(manifest, b.source) {
         Ok(s) => Json(serde_json::json!({
             "ok": true,
             "version": s.hash,

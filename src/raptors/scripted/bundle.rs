@@ -57,8 +57,9 @@ pub struct RaptorBundle {
     #[serde(default = "default_api_version")]
     pub api_version: u32,
     pub sha256: String,
-    /// Reserved for the registry; a raptor bundle carrying one is refused by
-    /// this build, which trusts no raptor signer yet.
+    /// The registry's signature over the bundle's envelope
+    /// (`registry::verify_bundle`); none for a plain export. Checked by the
+    /// import routes, not here: `check_import` is pure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry_signature: Option<Value>,
 }
@@ -164,9 +165,6 @@ pub fn check_import(bundle: &RaptorBundle, local_name: Option<&str>, now: chrono
     if needs > API_VERSION {
         problems.push(format!("this raptor needs raptor API level {needs}; this DRADIS provides level {API_VERSION}. Update DRADIS to import it"));
     }
-    if bundle.registry_signature.is_some() {
-        problems.push("this build does not yet accept signed raptor bundles; import the raptor from a plain export".into());
-    }
     for (what, v, max) in [("publisher", bundle.publisher.as_deref(), 64), ("version", bundle.version.as_deref(), 64), ("license", Some(bundle.license.as_str()), 32)] {
         if v.is_some_and(|v| v.len() > max) { problems.push(format!("the {what} is over {max} characters")); }
     }
@@ -254,9 +252,10 @@ mod tests {
         let mut b = bundle();
         b.source = b.source.replace("num_live", "num_live2");
         assert!(check_import(&b, None, now).problems.iter().any(|p| p.contains("does not match")));
+        // A signature is the import route's business (`registry::verify_bundle`), not this pure check's.
         let mut b = bundle();
         b.registry_signature = Some(serde_json::json!({}));
-        assert!(check_import(&b, None, now).problems.iter().any(|p| p.contains("signed raptor")));
+        assert!(check_import(&b, None, now).problems.is_empty());
         let mut b = bundle();
         b.manifest.secret = Some(super::super::manifest::Secret { name: "KALSHI_PRIVATE_KEY".into(), header: "authorization".into(), scheme: Some("Bearer".into()) });
         b.sha256 = content_digest(&b.manifest, &b.source);

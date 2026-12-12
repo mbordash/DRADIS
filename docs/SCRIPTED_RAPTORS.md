@@ -52,13 +52,15 @@ again on every poll; a manifest that breaks one does not run.
   or `sleep`; an operation cap (two million, enough to walk a large body);
   a 64 KB cap on the `this` state kept between polls.
 
-Without a `raptors/` folder on the data volume none of this runs.
+Without a saved raptor in `data/raptors/` nothing polls (browsing the Community card only records the registry index time there).
 
 ## Quick start
 
-1. Open **Build a Raptor** in the Control Tower (beside Build a Viper), pick
-   the blank starter, and set the host, the paths, the fields and, if the
-   provider wants a key, the secret's name and header.
+1. Open **Build a Raptor** in the Control Tower (beside Build a Viper). Either
+   browse the **Community** card and review a published raptor (its host,
+   secret and cadence are listed before you open it), or pick the blank
+   starter and set the host, the paths, the fields and, if the provider wants
+   a key, the secret's name and header.
 2. Give the engine the key under the name the manifest uses. A `RAPTOR_...`
    key is set from the raptor's Health tab or from the Setup page's Raptor
    secrets panel (it is stored in the same managed secrets file as the venue
@@ -159,15 +161,32 @@ fn parse(ctx, body) {
   market helpers (`taker_fee`, `round_tick`, `norm_cdf`) are not here; a raptor
   has no market.
 
-## The templates
+## The template and the community registry
 
-- **Blank raptor**: the two functions, a placeholder host, two fields.
-- **Tennis Live Score** (`tennis_live`): one tracked live match from
-  livetennisapi.com (sets, games, serving side, break point, tiebreak, score
-  age, match label) with `RAPTOR_LIVETENNIS_KEY`. It replaced the compiled
-  tennis raptor that DRADIS carried until 1.9.9, field for field. Observe-only;
-  no viper trades on it. The same raptor is published in dradis-contrib under
-  `raptors/mbordash/tennis_live/`.
+The engine ships one starter, **Blank raptor**: the two functions, a
+placeholder host, two fields. Worked examples against real providers are
+community raptors, not templates: their source lives in
+[dradis-contrib](https://github.com/mbordash/dradis-contrib) under
+`raptors/<publisher>/<name>/`, a maintainer publishes each version signed to
+`https://dradis.live/api/raptors/`, and the **Community** card on Build a
+Raptor lists them. The first is **Tennis Live Score** (`mbordash/tennis_live`):
+one tracked live match from livetennisapi.com (sets, games, serving side,
+break point, tiebreak, score age, match label) with `RAPTOR_LIVETENNIS_KEY`.
+It replaced the compiled tennis raptor that DRADIS carried until 1.9.9, field
+for field; observe-only, no viper trades on it.
+
+The registry works like the viper one, under the same trusted keys, at its own
+origin: a signed `index.json` the engine refuses when older than one it has
+already seen, and an immutable signed bundle per version. Every signed raptor
+document carries `kind: raptor` inside what the signature covers, so a viper
+document can never be read as a raptor one or the other way round. The
+signature covers the content digest, and the digest covers the host, the path
+allowlist, the secret's name and header, the poll floor and the daily cap:
+a published raptor edited to call anywhere else no longer verifies. Browsing
+and reviewing fetch from the compiled-in origin only, on your action; the
+import itself goes through the same review, the same network confirmation and
+the same route as a file. A yanked version is refused with the registry's
+reason, and an installed copy of a withdrawn version is flagged in the card.
 
 ## What vipers see
 
@@ -203,8 +222,10 @@ restore beside the vipers. Export gives a bundle file
 (`<name>.dradis-raptor.json`, format 2); import shows the host, the paths, the
 secret it wants, the poll floor and the daily cap before anything is saved. A
 raptor bundle cannot be imported as a viper, and a build older than 2.0
-refuses it with a clear message. The community registry does not carry raptors
-yet.
+refuses it with a clear message. A bundle fetched from the community registry
+carries its signature; imported from a file, the same signature is checked
+against the same keys and the raptor is labeled signed, or refused if the file
+was changed after publishing.
 
 ## API
 
@@ -221,6 +242,8 @@ yet.
 | GET | `/api/raptors/scripts/{name}/export` | The raptor as a bundle file |
 | POST | `/api/raptors/import/check` | `{ bundle, name? }` → what an import would do, with the host, paths, secret and budget to confirm |
 | POST | `/api/raptors/import` | `{ bundle, name?, replace? }` → import; it polls within a second |
+| GET | `/api/raptors/registry` | The signed community index: each raptor's host, secret, cadence, fields and versions, the newest version this build can run, and the local copies imported from it |
+| GET | `/api/raptors/registry/{publisher}/{name}/{version}` | One published version, checked against its signature and the index (404 unlisted, 410 yanked, 502 unreachable or tampered). Read-only: import is the step above |
 
 ## Troubleshooting
 

@@ -985,3 +985,20 @@ export async function importRaptorBundle(bundle: import('./types').RaptorBundle,
   if (!res.ok) throw await scriptError(res, 'POST /api/raptors/import');
   return res.json();
 }
+
+/** [E123] The community raptor registry's index. The engine fetches it from
+ *  its compiled-in raptor registry and checks the signature; only on this call. */
+export async function fetchRaptorRegistry(): Promise<import('./types').RaptorRegistryListing> {
+  const res = await fetch(`${BASE}/api/raptors/registry`, { cache: 'no-store' });
+  if (!res.ok) throw await scriptError(res, 'GET /api/raptors/registry');
+  return res.json();
+}
+
+/** [E123] One published raptor version, signature and index checked by the
+ *  engine. Read-only: importing it is `importRaptorBundle`. */
+export async function fetchRaptorRegistryBundle(publisher: string, name: string, version: string): Promise<{ bundle: import('./types').RaptorBundle; signed: import('./types').RegistrySigned }> {
+  const path = [publisher, name, version].map(encodeURIComponent).join('/');
+  const res = await fetch(`${BASE}/api/raptors/registry/${path}`, { cache: 'no-store' });
+  if (!res.ok) throw await scriptError(res, `GET /api/raptors/registry/${path}`);
+  return res.json();
+}

@@ -31,7 +31,7 @@ The engine serves a REST API on `:9000`; the Control Tower, OpenClaw and the MCP
 | `/api/markets/{id}/prints` | GET | Recent tape (`?limit=`), where the venue publishes it |
 | `/api/markets/{id}/history` | GET | Price history per side (`?hours=`), where the venue publishes it |
 | `/api/vipers/scripts…`, `/api/vipers/import…`, `/api/vipers/registry…` | various | Build a Viper: the operator's scripted vipers and the community registry; every route in [Build a Viper](SCRIPTED_VIPERS.md#api) |
-| `/api/raptors/scripts…`, `/api/raptors/import…` | various | Build a Raptor: the operator's scripted raptors, their health rows and Fetch once; every route in [Build a Raptor](SCRIPTED_RAPTORS.md#api) |
+| `/api/raptors/scripts…`, `/api/raptors/import…`, `/api/raptors/registry…` | various | Build a Raptor: the operator's scripted raptors, their health rows, Fetch once and the community raptor registry; every route in [Build a Raptor](SCRIPTED_RAPTORS.md#api) |
 | `/api/taxonomy/raptors` | GET | Raptor kinds for market class |
 | `/api/taxonomy/vipers` | GET | Viper kinds for market class |
 | `/api/telemetry` | GET | Live Raptor signal snapshots |

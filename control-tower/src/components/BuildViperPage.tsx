@@ -252,7 +252,7 @@ function ManifestForm({ draft, setDraft, disabled }: { draft: Draft; setDraft: (
         {/* [E123] Which scripted raptors the script reads, for the viper card's
             "needs" line. Display only: the script reads () for a missing one. */}
         <label className={labelCls} htmlFor="viper-signals">Signals it reads (scripted raptors, comma-separated: raptor_name or raptor_name.field)</label>
-        <input id="viper-signals" className={inputCls} value={(m.requires_signals ?? []).join(', ')} disabled={disabled} placeholder="tennis_live.break_point"
+        <input id="viper-signals" className={inputCls} value={(m.requires_signals ?? []).join(', ')} disabled={disabled} placeholder="my_raptor.value"
                onChange={(e) => set({ requires_signals: e.target.value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean) })}
                title="Read in the script as ctx.signals.<raptor>.<field>, or () while that raptor has no fresh sample. Listing them here lets the viper card say which are provided on this instance." />
       </div>

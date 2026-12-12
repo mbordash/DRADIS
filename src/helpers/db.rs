@@ -5117,7 +5117,7 @@ pub(crate) fn forget_confirmation(token_id: &str) {
 ///
 /// Yes for `grace` after confirmation. A race the 2026-09-17 post-mortem
 /// exposed, NOT the cause of 2026-09-17: that incident was title routing (a
-/// tennis token the sweep could not assign to any asset, fixed in `98efbc1`; see
+/// tennis token the sweep could not assign to any asset, fixed in `bb56bc4`; see
 /// `sync_open_positions_with_chain`). This is the neighbouring hole. `live_ids`
 /// come only from the Data API, which indexes fills seconds behind the CLOB
 /// balance that confirms them (seconds of lag observed on 2026-10-06, trade

@@ -26,8 +26,17 @@
 //! cargo run --features registry-tool --bin viper-registry -- yank    <key file> <key id> <out dir> <publisher> <name> <version> <reason>
 //! cargo run --features registry-tool --bin viper-registry -- verify  <out dir>
 //! cargo run --features registry-tool --bin viper-registry -- check   <source dir>...
-//! cargo run --features registry-tool --bin viper-registry -- check-raptor <raptor source dir>...
+//! cargo run --features registry-tool --bin viper-registry -- check-raptor    <raptor source dir>...
+//! cargo run --features registry-tool --bin viper-registry -- publish-raptor  <key file> <key id> <out dir> <publisher> <version> <raptor source dir>
+//! cargo run --features registry-tool --bin viper-registry -- yank-raptor     <key file> <key id> <out dir> <publisher> <name> <version> <reason>
+//! cargo run --features registry-tool --bin viper-registry -- verify-raptors  <out dir>
 //! ```
+//!
+//! [E123] Raptors have their own registry at `https://dradis.live/api/raptors/`
+//! (dradis-web's `public/api/raptors`), signed with the same key: a separate
+//! index, and bundles whose envelope is marked `kind: raptor`, so neither
+//! registry's documents read as the other's. Sources live at
+//! `raptors/<publisher>/<name>/` in dradis-contrib.
 //!
 //! A source dir holds `manifest.json`, `script.rhai` and `README.md`, at
 //! `vipers/<publisher>/<name>/` in the dradis-contrib repository
@@ -43,7 +52,8 @@ use dradis::vipers::scripted::bundle::{self, Bundle};
 use dradis::vipers::scripted::manifest::{valid_name, Manifest};
 use dradis::vipers::scripted::registry::{self, Entry, Index, SignedIndex, Version};
 use dradis::vipers::scripted::store;
-use dradis::raptors::scripted::{bundle as raptor_bundle, manifest::RaptorManifest, store as raptor_store};
+use dradis::raptors::scripted::{bundle as raptor_bundle, manifest::RaptorManifest, registry as raptor_registry, store as raptor_store};
+use dradis::raptors::scripted::bundle::RaptorBundle;
 
 type R<T> = Result<T, String>;
 
@@ -58,6 +68,9 @@ fn main() {
         ["verify", out] => verify(Path::new(out)),
         ["check", dirs @ ..] if !dirs.is_empty() => check_all(dirs),
         ["check-raptor", dirs @ ..] if !dirs.is_empty() => check_raptors(dirs),
+        ["publish-raptor", key, key_id, out, publisher, version, src] => publish_raptor(Path::new(key), key_id, Path::new(out), publisher, version, Path::new(src)),
+        ["yank-raptor", key, key_id, out, publisher, name, version, reason] => yank_raptor(Path::new(key), key_id, Path::new(out), publisher, name, version, reason),
+        ["verify-raptors", out] => verify_raptors(Path::new(out)),
         _ => Err("usage: see the header of src/bin/viper_registry.rs".into()),
     };
     if let Err(e) = out {
@@ -164,21 +177,22 @@ fn check_all(dirs: &[&str]) -> R<()> {
 
 /// [E123] `check-raptor <dir>...`: the DRADIS save checks for a contributed
 /// scripted raptor laid out as `raptors/<publisher>/<name>/` with
-/// `manifest.json`, `script.rhai` and `README.md`. Read-only; raptors are not
-/// published to the registry yet (there is no trusted raptor signer), so this
-/// is the whole of what CI runs for them.
+/// `manifest.json`, `script.rhai` and `README.md`. Read-only: what the
+/// dradis-contrib CI runs, and what `publish-raptor` runs first.
 fn check_raptors(dirs: &[&str]) -> R<()> {
     let mut failed = Vec::new();
     for d in dirs {
         match load_raptor_source(Path::new(d)) {
-            Ok((m, src)) => println!("OK {d} (raptor digest {}…)", &raptor_bundle::content_digest(&m, &src)[..12]),
+            Ok(s) => println!("OK {d} (raptor digest {}…)", &raptor_bundle::content_digest(&s.manifest, &s.source)[..12]),
             Err(e) => { eprintln!("FAIL {e}"); failed.push(*d); }
         }
     }
     if failed.is_empty() { Ok(()) } else { Err(format!("{} raptor(s) failed the checks", failed.len())) }
 }
 
-fn load_raptor_source(src: &Path) -> R<(RaptorManifest, String)> {
+struct RaptorSource { manifest: RaptorManifest, source: String, readme: String }
+
+fn load_raptor_source(src: &Path) -> R<RaptorSource> {
     let read = |f: &str| std::fs::read_to_string(src.join(f)).map_err(|e| format!("{}: {e}", src.join(f).display()));
     let manifest: RaptorManifest = serde_json::from_str(&read("manifest.json")?).map_err(|e| format!("manifest.json: {e}"))?;
     let source = bundle::normalize_source(&read("script.rhai")?);
@@ -194,7 +208,140 @@ fn load_raptor_source(src: &Path) -> R<(RaptorManifest, String)> {
     if folder != name { problems.push(format!("the folder is '{folder}' but the manifest names '{name}'; they must match")); }
     if !registry::valid_publisher(publisher) { problems.push(format!("the parent folder '{publisher}' is not a valid publisher id (your GitHub login, lowercase)")); }
     if !problems.is_empty() { return Err(format!("{}:\n  {}", src.display(), problems.join("\n  "))); }
-    Ok((manifest, source))
+    Ok(RaptorSource { manifest, source, readme })
+}
+
+// ── [E123] The raptor registry ───────────────────────────────────────────────
+
+fn load_raptor_index(out: &Path, key: &ed25519_dalek::SigningKey) -> R<raptor_registry::Index> {
+    let p = index_path(out);
+    if !p.exists() {
+        return Ok(raptor_registry::Index::empty(now()));
+    }
+    let doc: SignedIndex = serde_json::from_slice(&std::fs::read(&p).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    // A key this build trusts, or the publishing key itself (before its public
+    // half is compiled into a release). Any other refusal (a viper index in
+    // this directory, a format this tool does not read) is reported as is.
+    match raptor_registry::verify_index(&doc) {
+        Ok(i) => Ok(i),
+        Err(e) if e.contains("does not trust") => raptor_registry::verify_index_with(&doc, &key.verifying_key()),
+        Err(e) => Err(e),
+    }
+}
+
+fn write_raptor_index(out: &Path, mut index: raptor_registry::Index, key: &ed25519_dalek::SigningKey, key_id: &str) -> R<()> {
+    index.generated_at = now();
+    index.raptors.sort_by(|a, b| (&a.name, &a.publisher).cmp(&(&b.name, &b.publisher)));
+    let doc = raptor_registry::sign_index(&index, key, key_id)?;
+    write_json(&index_path(out), &doc, true)
+}
+
+/// `publish-raptor`: the raptor counterpart of `publish`. The out dir is the
+/// raptor registry's own (`dradis-web/public/api/raptors`), never the viper
+/// one: the tool refuses an out dir whose index is a viper index.
+fn publish_raptor(key_path: &Path, key_id: &str, out: &Path, publisher: &str, version: &str, src: &Path) -> R<()> {
+    let key = load_key(key_path)?;
+    if !registry::valid_publisher(publisher) { return Err(format!("'{publisher}' is not a valid publisher id")); }
+    let parsed = registry::parse_version(version).ok_or("version must be MAJOR.MINOR.PATCH")?;
+    let RaptorSource { manifest, source, readme } = load_raptor_source(src)?;
+    let name = manifest.name.clone();
+
+    let mut index = load_raptor_index(out, &key)?;
+    if let Some(e) = index.raptors.iter().find(|e| e.name == name && e.publisher != publisher) {
+        return Err(format!("'{name}' is already published by {}; raptor names are unique across the registry", e.publisher));
+    }
+    if let Some(e) = index.entry(publisher, &name) {
+        if let Some(newest) = e.versions.iter().filter_map(|v| registry::parse_version(&v.version)).max() {
+            if parsed <= newest { return Err(format!("{version} is not newer than the published {}.{}.{}", newest.0, newest.1, newest.2)); }
+        }
+    }
+
+    let api_version = manifest.api_version.unwrap_or(1);
+    let published_at = now();
+    let mut b = RaptorBundle {
+        format: raptor_bundle::FORMAT,
+        sha256: raptor_bundle::content_digest(&manifest, &source),
+        manifest,
+        source,
+        readme,
+        license: "MIT".into(),
+        publisher: Some(publisher.into()),
+        version: Some(version.into()),
+        api_version,
+        registry_signature: None,
+    };
+    raptor_registry::sign_bundle(&mut b, &key, key_id, &published_at)?;
+    let bundle_path = out.join(publisher).join(&name).join(format!("{version}.json"));
+    write_json(&bundle_path, &b, false)?;
+
+    let v = Version { version: version.into(), sha256: b.sha256.clone(), api_version, published_at, yanked: None };
+    match index.raptors.iter_mut().position(|e| e.publisher == publisher && e.name == name) {
+        Some(i) => {
+            // The listing describes the newest version (host, secret, cadence,
+            // fields included), so an operator browsing sees what the version
+            // they would install does on the network.
+            let mut versions = std::mem::take(&mut index.raptors[i].versions);
+            versions.push(v);
+            index.raptors[i] = raptor_registry::entry_of(&b, versions);
+        }
+        None => index.raptors.push(raptor_registry::entry_of(&b, vec![v])),
+    }
+    write_raptor_index(out, index, &key, key_id)?;
+    println!("Published raptor {publisher}/{name} {version} (digest {}…) to {}", &b.sha256[..12], bundle_path.display());
+    println!("  host {}  secret {}  every {} s, cap {}/day", b.manifest.host,
+        b.manifest.secret.as_ref().map_or("none".to_string(), |s| s.name.clone()), b.manifest.poll_interval_secs(), b.manifest.cap());
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn yank_raptor(key_path: &Path, key_id: &str, out: &Path, publisher: &str, name: &str, version: &str, reason: &str) -> R<()> {
+    let key = load_key(key_path)?;
+    if reason.trim().is_empty() { return Err("a yank needs a reason".into()); }
+    let mut index = load_raptor_index(out, &key)?;
+    let i = index.raptors.iter().position(|e| e.publisher == publisher && e.name == name).ok_or("no such published raptor")?;
+    let v = index.raptors[i].versions.iter_mut().find(|v| v.version == version).ok_or("no such published raptor version")?;
+    v.yanked = Some(reason.trim().into());
+    // The listing (host, secret, cadence, fields) is what an operator reads
+    // before Review fetches the newest version they can run, so it must
+    // describe that version, not the one just withdrawn.
+    let newest_live = index.raptors[i].versions.iter()
+        .filter(|v| v.yanked.is_none())
+        .max_by_key(|v| registry::parse_version(&v.version))
+        .map(|v| v.version.clone());
+    match newest_live {
+        Some(live) => {
+            let p = out.join(publisher).join(name).join(format!("{live}.json"));
+            let b: RaptorBundle = serde_json::from_slice(&std::fs::read(&p).map_err(|x| format!("{}: {x}", p.display()))?).map_err(|x| format!("{}: {x}", p.display()))?;
+            let versions = std::mem::take(&mut index.raptors[i].versions);
+            index.raptors[i] = raptor_registry::entry_of(&b, versions);
+            println!("Yanked raptor {publisher}/{name} {version}: {reason}; the listing now describes {live}");
+        }
+        None => println!("Yanked raptor {publisher}/{name} {version}: {reason}; every version is withdrawn, the listing keeps describing {version}"),
+    }
+    write_raptor_index(out, index, &key, key_id)?;
+    Ok(())
+}
+
+/// Check a raptor registry dir the way an engine of this build would: the
+/// index and every listed bundle against `registry::TRUSTED_KEYS`.
+fn verify_raptors(out: &Path) -> R<()> {
+    let doc: SignedIndex = serde_json::from_slice(&std::fs::read(index_path(out)).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let index = raptor_registry::verify_index(&doc)?;
+    let mut n = 0;
+    for e in &index.raptors {
+        for v in &e.versions {
+            let p = out.join(&e.publisher).join(&e.name).join(format!("{}.json", v.version));
+            let b: RaptorBundle = serde_json::from_slice(&std::fs::read(&p).map_err(|x| format!("{}: {x}", p.display()))?).map_err(|x| format!("{}: {x}", p.display()))?;
+            let s = raptor_registry::verify_bundle(&b)?.ok_or_else(|| format!("{} is unsigned", p.display()))?;
+            if s.publisher != e.publisher || b.manifest.name != e.name || s.version != v.version || b.sha256 != v.sha256
+                || s.published_at != v.published_at || b.api_version != v.api_version {
+                return Err(format!("{} does not match its index entry", p.display()));
+            }
+            n += 1;
+        }
+    }
+    println!("OK: raptor index ({} raptors) and {n} bundle(s) verify against this build's trusted keys", index.raptors.len());
+    Ok(())
 }
 
 fn publish(key_path: &Path, key_id: &str, out: &Path, publisher: &str, version: &str, src: &Path) -> R<()> {
@@ -282,7 +429,8 @@ fn verify(out: &Path) -> R<()> {
             let p = out.join(&e.publisher).join(&e.name).join(format!("{}.json", v.version));
             let b: Bundle = serde_json::from_slice(&std::fs::read(&p).map_err(|x| format!("{}: {x}", p.display()))?).map_err(|x| format!("{}: {x}", p.display()))?;
             let s = registry::verify_bundle(&b)?.ok_or_else(|| format!("{} is unsigned", p.display()))?;
-            if s.publisher != e.publisher || b.manifest.name != e.name || s.version != v.version || b.sha256 != v.sha256 {
+            if s.publisher != e.publisher || b.manifest.name != e.name || s.version != v.version || b.sha256 != v.sha256
+                || s.published_at != v.published_at || b.api_version != v.api_version {
                 return Err(format!("{} does not match its index entry", p.display()));
             }
             n += 1;

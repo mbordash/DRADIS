@@ -19,7 +19,10 @@
 //! viper ones under `/api/raptors/` (no aliases), behind the API key like
 //! every other config write; the read-only middleware refuses every write.
 //!
-//! No registry routes yet: version one imports raptors from files only.
+//! The two registry routes fetch from the compiled-in raptor registry origin
+//! only, on the operator's action; a registry bundle is imported through the
+//! same `/api/raptors/import` as a file, and the engine checks its signature
+//! again there.
 
 use axum::extract::{Path, Query};
 use axum::http::StatusCode;
@@ -29,7 +32,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 
 use crate::api::server::ApiState;
-use crate::raptors::scripted::{bundle, manifest::RaptorManifest, scheduler, signals, store};
+use crate::raptors::scripted::{bundle, manifest::RaptorManifest, registry, scheduler, signals, store};
 
 pub fn routes() -> Router<ApiState> {
     Router::new()
@@ -42,6 +45,8 @@ pub fn routes() -> Router<ApiState> {
         .route("/api/raptors/scripts/{name}/export", get(export))
         .route("/api/raptors/import/check", post(import_check).layer(axum::extract::DefaultBodyLimit::max(IMPORT_BODY_LIMIT)))
         .route("/api/raptors/import", post(import).layer(axum::extract::DefaultBodyLimit::max(IMPORT_BODY_LIMIT)))
+        .route("/api/raptors/registry", get(registry_index))
+        .route("/api/raptors/registry/{publisher}/{name}/{version}", get(registry_bundle))
 }
 
 const IMPORT_BODY_LIMIT: usize = bundle::MAX_BUNDLE_BYTES + 4 * 1024;
@@ -129,11 +134,16 @@ async fn save(Path(name): Path<String>, Query(q): Query<SaveQuery>, Json(b): Jso
     if b.manifest.name != name {
         return bad(StatusCode::BAD_REQUEST, vec![format!("the manifest names '{}', the URL '{name}'", b.manifest.name)]);
     }
-    let exists = store::get(&name).is_some() || store::broken().iter().any(|x| x.name == name);
+    let current = store::get(&name);
+    let exists = current.is_some() || store::broken().iter().any(|x| x.name == name);
     if q.create && exists {
         return bad(StatusCode::CONFLICT, vec![format!("a raptor named '{name}' already exists; pick another name or open it to edit")]);
     }
-    match store::save(b.manifest, b.source) {
+    // Provenance is the engine's record, never the request's: a save keeps
+    // what the import stamped, so no PUT can claim a registry origin.
+    let mut manifest = b.manifest;
+    manifest.origin = current.and_then(|r| r.manifest.origin.clone());
+    match store::save(manifest, b.source) {
         Ok(r) => Json(serde_json::json!({
             "ok": true,
             "version": r.hash,
@@ -248,12 +258,29 @@ fn taken(name: &str) -> bool {
     store::get(name).is_some() || store::broken().iter().any(|b| b.name == name)
 }
 
+/// `bundle::check_import` plus the registry signature: a bundle that carries
+/// one must verify (else it was changed after publishing, and is refused); a
+/// verified one records the registry as its origin and its signed publisher.
+fn checked(b: &bundle::RaptorBundle, name: &str) -> (bundle::Checked, Option<registry::Signed>) {
+    let mut c = bundle::check_import(b, Some(name), chrono::Utc::now());
+    let signed = match registry::verify_bundle(b) {
+        Ok(s) => s,
+        Err(e) => { c.problems.push(e); None }
+    };
+    if let (Some(s), Some(o)) = (&signed, c.manifest.origin.as_mut()) {
+        o.source = registry::SOURCE.into();
+        o.publisher = Some(s.publisher.clone());
+        o.version = Some(s.version.clone());
+    }
+    (c, signed)
+}
+
 /// POST /api/raptors/import/check: what an import would do, with everything
 /// the operator should see before confirming: the host, the paths, the secret
-/// it wants, the poll floor and the daily cap.
+/// it wants, the poll floor and the daily cap, and who signed it.
 async fn import_check(Json(b): Json<ImportBody>) -> Response {
     let name = b.name.clone().unwrap_or_else(|| b.bundle.manifest.name.clone());
-    let c = bundle::check_import(&b.bundle, Some(&name), chrono::Utc::now());
+    let (c, signed) = checked(&b.bundle, &name);
     let current = store::get(&name);
     Json(serde_json::json!({
         "ok": c.problems.is_empty(),
@@ -268,6 +295,9 @@ async fn import_check(Json(b): Json<ImportBody>) -> Response {
         "license": b.bundle.license,
         "publisher": b.bundle.publisher,
         "version": b.bundle.version,
+        // The registry's signature, checked against this build's trusted
+        // keys whichever way the bundle arrived; null when it carries none.
+        "signed": signed,
         "network": {
             "host": c.manifest.host,
             "paths": c.manifest.paths,
@@ -285,7 +315,7 @@ async fn import_check(Json(b): Json<ImportBody>) -> Response {
 /// replacing one clears its memory.
 async fn import(Json(b): Json<ImportBody>) -> Response {
     let name = b.name.clone().unwrap_or_else(|| b.bundle.manifest.name.clone());
-    let c = bundle::check_import(&b.bundle, Some(&name), chrono::Utc::now());
+    let (c, signed) = checked(&b.bundle, &name);
     if !c.problems.is_empty() {
         return bad(StatusCode::UNPROCESSABLE_ENTITY, c.problems);
     }
@@ -299,7 +329,9 @@ async fn import(Json(b): Json<ImportBody>) -> Response {
     match store::save(c.manifest, c.source) {
         Ok(r) => {
             if exists { store::reset_state(&name); }
-            tracing::info!("📡 Imported raptor '{name}' from a bundle (digest {}…){}", &c.digest[..12], if exists { ", replacing the local one" } else { "" });
+            tracing::info!("📡 Imported raptor '{name}' from {} (digest {}…){}",
+                signed.as_ref().map_or("an unsigned bundle".to_string(), |s| format!("{}'s signed {} {}", registry::SOURCE, s.publisher, s.version)),
+                &c.digest[..12], if exists { ", replacing the local one" } else { "" });
             Json(serde_json::json!({
                 "ok": true,
                 "name": name,
@@ -309,5 +341,61 @@ async fn import(Json(b): Json<ImportBody>) -> Response {
             })).into_response()
         }
         Err(p) => bad(StatusCode::UNPROCESSABLE_ENTITY, p),
+    }
+}
+
+// ── The community raptor registry ───────────────────────────────────────────
+
+/// GET /api/raptors/registry: the signed index, with what this build can run
+/// and which entries it already has. Raptors are venue-neutral, so every
+/// entry runs here; whether its secret is set is shown per installed copy.
+async fn registry_index() -> Response {
+    let index = match registry::fetch_index().await {
+        Ok(i) => i,
+        Err(e) => return bad(StatusCode::BAD_GATEWAY, vec![e]),
+    };
+    let local = store::all();
+    let raptors: Vec<serde_json::Value> = index.raptors.iter().map(|e| {
+        let installed: Vec<serde_json::Value> = local.iter()
+            // Only signed imports: an unsigned file can claim any publisher.
+            .filter(|r| r.manifest.origin.as_ref().is_some_and(|o| o.source == registry::SOURCE
+                && o.publisher.as_deref() == Some(e.publisher.as_str()) && o.name == e.name))
+            .map(|r| serde_json::json!({
+                "name": r.manifest.name,
+                "version": r.manifest.origin.as_ref().and_then(|o| o.version.clone()),
+                "provenance": bundle::provenance(&r.manifest, &r.source),
+                "status": signals::status(&r.manifest.name),
+            }))
+            .collect();
+        serde_json::json!({
+            "entry": e,
+            "available": e.available().map(|v| v.version.clone()),
+            "installed": installed,
+        })
+    }).collect();
+    Json(serde_json::json!({
+        "registry": registry::SOURCE,
+        "generated_at": index.generated_at,
+        "api_version": bundle::API_VERSION,
+        "raptors": raptors,
+    })).into_response()
+}
+
+/// GET /api/raptors/registry/{publisher}/{name}/{version}: one published
+/// version, checked against its signature and the signed index (listed, same
+/// digest, not yanked). Read-only: the import is a separate step.
+async fn registry_bundle(Path((publisher, name, version)): Path<(String, String, String)>) -> Response {
+    match registry::fetch_bundle(&publisher, &name, &version).await {
+        Ok((b, signed)) => Json(serde_json::json!({ "bundle": b, "signed": signed })).into_response(),
+        Err(e) => {
+            use registry::FetchError::*;
+            let status = match &e {
+                Invalid(_) => StatusCode::BAD_REQUEST,
+                NotFound(_) => StatusCode::NOT_FOUND,
+                Yanked(_) => StatusCode::GONE,
+                Upstream(_) => StatusCode::BAD_GATEWAY,
+            };
+            bad(status, vec![e.to_string()])
+        }
     }
 }

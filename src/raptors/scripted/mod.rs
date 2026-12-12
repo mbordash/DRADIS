@@ -42,6 +42,7 @@ pub mod budget;
 pub mod bundle;
 pub mod manifest;
 pub mod net;
+pub mod registry;
 pub mod runtime;
 pub mod scheduler;
 pub mod signals;

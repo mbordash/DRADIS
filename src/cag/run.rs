@@ -398,7 +398,7 @@ where
             // identity and the `ctx.market` every hourly-venue viper reads, so
             // it has to carry it.
             //
-            // d90e18d set this to None to stop the squadron id flipping between
+            // 65e0b42 set this to None to stop the squadron id flipping between
             // `btc-hourly` and `btc-open` — the cadence component used to be
             // derived from whether this field was set, which split one logical
             // squadron across two config rows. That was a real defect, but the
