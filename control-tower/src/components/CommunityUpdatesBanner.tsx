@@ -26,7 +26,7 @@
  */
 
 import { useEffect, useState } from 'react';
-import type { CommunityNotice } from '@/lib/types';
+import type { CommunityNotice, EngineNotice } from '@/lib/types';
 
 const DISMISSED_KEY = 'dradis.community-updates.dismissed';
 
@@ -48,22 +48,34 @@ function writeDismissed(keys: string[]) {
   try { window.localStorage.setItem(DISMISSED_KEY, JSON.stringify(keys)); } catch { /* private window */ }
 }
 
-export function CommunityUpdatesBanner({ notices, onOpen }: {
+export function CommunityUpdatesBanner({ notices, engine, onOpen }: {
   notices: CommunityNotice[] | undefined;
+  /** [E97b] A newer DRADIS release, from the same six-hourly check. */
+  engine?: EngineNotice | null;
   /** Go to Build a Viper, where the Community card shows the diff. */
   onOpen: () => void;
 }) {
   const [dismissed, setDismissed] = useState<string[]>([]);
   useEffect(() => { setDismissed(readDismissed()); }, []);
 
-  if (!notices?.length) return null;
-  const withdrawn = notices.filter((n) => n.yanked);
-  const updates = notices.filter((n) => !n.yanked && n.available && !dismissed.includes(noticeKey(n)));
-  if (!withdrawn.length && !updates.length) return null;
+  const engineKey = engine ? `dradis@${engine.latest}` : null;
+  const engineShown = !!engine && !dismissed.includes(engineKey!);
+  if (!notices?.length && !engineShown) return null;
+  const withdrawn = (notices ?? []).filter((n) => n.yanked);
+  const updates = (notices ?? []).filter((n) => !n.yanked && n.available && !dismissed.includes(noticeKey(n)));
+  if (!withdrawn.length && !updates.length && !engineShown) return null;
+
+  const dismissEngine = () => {
+    if (!engineKey) return;
+    const next = Array.from(new Set([...dismissed, engineKey]));
+    writeDismissed(next);
+    setDismissed(next);
+  };
 
   const dismiss = () => {
     // Keep only keys still in play, so the list does not grow forever.
-    const live = new Set(notices.map(noticeKey));
+    const live = new Set((notices ?? []).map(noticeKey));
+    if (engineKey) live.add(engineKey);   // [E97b] a dismissed engine notice stays dismissed
     const next = Array.from(new Set([...dismissed.filter((k) => live.has(k)), ...updates.map(noticeKey)]));
     writeDismissed(next);
     setDismissed(next);
@@ -71,6 +83,20 @@ export function CommunityUpdatesBanner({ notices, onOpen }: {
 
   return (
     <div className="space-y-2">
+      {engineShown && engine && (
+        <div className="card px-4 py-2.5 border border-indigo-500/30 bg-indigo-500/5">
+          <div className="flex items-center gap-3">
+            <span className="text-base leading-none">⬆</span>
+            <p className="min-w-0 flex-1 text-xs font-mono text-indigo-200 truncate">
+              DRADIS {engine.latest} is available; this instance runs {engine.current}. Update from the Marketplace, or build the release from source.
+            </p>
+            {engine.url && (
+              <a href={engine.url} target="_blank" rel="noreferrer" className="text-[11px] font-mono text-indigo-200 hover:text-white underline shrink-0">Marketplace</a>
+            )}
+            <button onClick={dismissEngine} aria-label="Dismiss" className="text-[11px] font-mono text-gray-500 hover:text-gray-300 shrink-0">✕</button>
+          </div>
+        </div>
+      )}
       {withdrawn.length > 0 && (
         <div className="card px-4 py-3 border border-red-500/40 bg-red-500/10">
           <div className="flex items-start gap-3">

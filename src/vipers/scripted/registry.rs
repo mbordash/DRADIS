@@ -243,6 +243,25 @@ pub struct Index {
     pub format: u32,
     pub generated_at: String,
     pub vipers: Vec<Entry>,
+    /// [E97b] The newest DRADIS release, written by the publisher with
+    /// `viper-registry set-engine`, so an engine that reads the index can tell
+    /// its operator a newer build exists. Optional: an index without it reads
+    /// as before, and an older engine ignores it (the signature covers the
+    /// document as served, not this struct).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_engine: Option<LatestEngine>,
+}
+
+/// [E97b] The newest published engine, as the index states it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatestEngine {
+    /// `MAJOR.MINOR.PATCH`.
+    pub version: String,
+    /// RFC 3339.
+    pub published_at: String,
+    /// Where to get it (the Marketplace listing), if the publisher gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -518,6 +537,7 @@ pub(crate) mod tests {
                     Version { version: "1.10.0".into(), sha256: "c".into(), api_version: 99, published_at: "t".into(), yanked: None },
                 ],
             }],
+            latest_engine: None,
         };
         let doc = sign_index(&index, &key(), "test").unwrap();
         let msg = bundle::canonical_json(&doc.signed);

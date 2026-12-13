@@ -33,6 +33,17 @@
 //! and nothing that identifies the instance. The index's signature and
 //! freshness are checked as for every other read (`registry::fetch_index`).
 //!
+//! [E97b] Every engine makes the check, whether or not it has community
+//! scripts installed, because the index also names the newest DRADIS release
+//! (`latest_engine`) and the operator is told when a newer build exists. The
+//! same request is therefore the only thing DRADIS sends anywhere on its own:
+//! about four GETs a day of a public file (one more after a restart, and one
+//! per Community card open), carrying the version and nothing else. The
+//! registry's own access logs can count instances by address and version;
+//! that is the whole of the telemetry, and the switch turns it off. An engine
+//! with no route to the registry logs one failure per distinct error and the
+//! Community card shows it; it used to stay silent when nothing was imported.
+//!
 //! Notices are worked out when they are read, from the last index and the
 //! scripts on disk at that moment, so an update or a delete shows at once
 //! rather than at the next check.
@@ -90,6 +101,32 @@ pub struct Installed {
     pub version: String,
     pub edited: bool,
 }
+
+/// [E97b] A newer DRADIS than this build, as the index states it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EngineNotice {
+    pub current: String,
+    pub latest: String,
+    pub published_at: String,
+    pub url: Option<String>,
+}
+
+/// The engine notice for `index` against `current` (this build's version):
+/// `Some` only when the index names a strictly newer, parseable version.
+pub fn engine_notice(index: &Index, current: &str) -> Option<EngineNotice> {
+    let latest = index.latest_engine.as_ref()?;
+    let (have, newer) = (parse_version(current)?, parse_version(&latest.version)?);
+    (newer > have).then(|| EngineNotice {
+        current: current.to_string(),
+        latest: latest.version.clone(),
+        published_at: latest.published_at.clone(),
+        // The page renders this as a link: https only, whatever the index says.
+        url: latest.url.clone().filter(|u| u.starts_with("https://")),
+    })
+}
+
+/// This build's version, as Cargo stamps it.
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Signed registry imports on disk. A file import carries no publisher the
 /// registry vouched for, so it is never matched to a registry entry.
@@ -167,6 +204,8 @@ pub struct Snapshot {
     /// The last check's failure, when it failed (the last good index stays).
     pub error: Option<String>,
     pub notices: Vec<Notice>,
+    /// [E97b] A newer DRADIS release than this one, when the index names one.
+    pub engine: Option<EngineNotice>,
 }
 
 pub fn snapshot() -> Snapshot {
@@ -176,16 +215,24 @@ pub fn snapshot() -> Snapshot {
         checked_at: s.checked_at,
         error: s.error.clone(),
         notices: s.index.as_ref().map(|i| notices(i, &installed)).unwrap_or_default(),
+        engine: s.index.as_ref().and_then(|i| engine_notice(i, CURRENT_VERSION)),
     })
 }
 
-/// One check: fetch, keep, and log anything new. An engine with no community
-/// imports has nothing to hear about, so it does not contact the registry.
+/// One check: fetch, keep, and log anything new. [E97b] Every engine checks,
+/// community imports or not: the index also names the newest release.
 pub async fn check_now() {
-    if installed().is_empty() { return; }
     match registry::fetch_index().await {
         Ok(index) => {
             let found = notices(&index, &installed());
+            if let Some(e) = engine_notice(&index, CURRENT_VERSION) {
+                with_state(|s| {
+                    if s.logged.insert(format!("engine|{}", e.latest)) {
+                        tracing::info!("📜 DRADIS {} is available (this is {}){}", e.latest, e.current,
+                                       e.url.as_deref().map(|u| format!(": {u}")).unwrap_or_default());
+                    }
+                });
+            }
             remember(&index);
             with_state(|s| {
                 for n in &found {
@@ -251,7 +298,31 @@ mod tests {
                 display_name: "Late Favorite".into(), description: String::new(),
                 classes: vec![], venues: vec![], market: serde_json::Value::Null, versions,
             }],
+            latest_engine: None,
         }
+    }
+
+    /// [E97b] The engine notice fires only for a strictly newer, parseable
+    /// version; an index without the field, or an older one, says nothing.
+    #[test]
+    fn the_engine_notice_is_for_a_strictly_newer_release_only() {
+        use super::super::registry::LatestEngine;
+        let mut i = index(vec![]);
+        assert!(engine_notice(&i, "2.0.0").is_none(), "no field, no notice");
+        i.latest_engine = Some(LatestEngine { version: "2.0.1".into(), published_at: "2026-12-14T00:00:00Z".into(), url: Some("https://aws.amazon.com/marketplace/pp/x".into()) });
+        let n = engine_notice(&i, "2.0.0").expect("newer");
+        assert_eq!((n.current.as_str(), n.latest.as_str()), ("2.0.0", "2.0.1"));
+        assert_eq!(n.url.as_deref(), Some("https://aws.amazon.com/marketplace/pp/x"));
+        assert!(engine_notice(&i, "2.0.1").is_none(), "same version");
+        assert!(engine_notice(&i, "2.1.0").is_none(), "this build is newer than the index says");
+        i.latest_engine = Some(LatestEngine { version: "soon".into(), published_at: String::new(), url: None });
+        assert!(engine_notice(&i, "2.0.0").is_none(), "an unparseable version is not a notice");
+        i.latest_engine = Some(LatestEngine { version: "2.0.2".into(), published_at: String::new(), url: Some("http://example.com".into()) });
+        assert_eq!(engine_notice(&i, "2.0.0").unwrap().url, None, "a non-https url is dropped before it reaches the page");
+        assert!(parse_version(CURRENT_VERSION).is_some(), "Cargo's version parses");
+        // The serialized snapshot carries the field for the Control Tower.
+        let snap = serde_json::to_value(Snapshot { enabled: true, checked_at: None, error: None, notices: vec![], engine: engine_notice(&index(vec![]), "2.0.0") }).unwrap();
+        assert!(snap.get("engine").is_some_and(|e| e.is_null()));
     }
 
     fn have(version: &str) -> Installed {

@@ -1276,7 +1276,7 @@ export default function DashboardPage() {
 
         {/* Ghost mode banner */}
         {config?.ghost_mode && <GhostBanner ghost />}
-          <CommunityUpdatesBanner notices={communityUpdates?.notices} onOpen={() => navigate('vipers')} />
+          <CommunityUpdatesBanner notices={communityUpdates?.notices} engine={communityUpdates?.engine} onOpen={() => navigate('vipers')} />
           <VenueHaltBanner pause={status?.venue_trading_paused} />
           <DarkFeedBanner feeds={status?.dark_market_feeds} paused={!!status?.venue_trading_paused} />
           <StalledLoopBanner loops={status?.rotation_loops} />

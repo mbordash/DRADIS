@@ -4,6 +4,10 @@ Customer-facing notes, one entry per Marketplace version, newest first. The
 short form at the top of each entry is what goes in the AWS Marketplace
 version's release notes field; the detail below it is the full account.
 
+## 2.0.1 (unreleased)
+
+- Update notices for DRADIS itself. The six-hourly registry check now runs on every engine, community scripts installed or not, and the signed registry index names the newest DRADIS release; when it is newer than the one running, the dashboard shows an update line with the Marketplace link and the log says so once. The request is unchanged: an anonymous GET of the public index with the engine version in the User-Agent and nothing that identifies the instance. It is the only call DRADIS makes on its own, and the Setup switch COMMUNITY_UPDATE_CHECK turns it off. An engine with no route to dradis.live now logs one 'update check failed' line per distinct error and shows it on the Community card, where before it stayed silent unless a community viper was installed. Publishers record the release with 'viper-registry set-engine'.
+
 ## 2.0.0 (2026-12-12)
 
 - Anchor records a second never-traded lane, 'favored': once per hourly market, between minutes 30 and 55 whenever the anchor is readable (the squadron's entry window and vol cap do not apply to it), the side priced 0.60 to 0.80 that the model calls at least 4 cents cheap after fees with z between 1 and 2, together with the other side of the same moment as its complement. The viper card's lane line shows it as 'favored: N settled, +x.xc vs complement (M) +y.yc'. A pre-registered test of one finding from a tick-book replay; it changes nothing the viper trades.

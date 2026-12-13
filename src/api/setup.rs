@@ -138,7 +138,7 @@ const MANAGED_KEYS: &[(&str, &str, &str, &str, &str)] = &[
     // [E97] Not a credential: whether the engine checks the community registry
     // every six hours for new versions and withdrawals of imported vipers. On
     // unless set to false; read at each check, so no restart is needed.
-    ("COMMUNITY_UPDATE_CHECK",   "Check the community registry for viper updates (on unless turned off)", "shared", "integration", "bool"),
+    ("COMMUNITY_UPDATE_CHECK",   "Check dradis.live every six hours for viper and DRADIS updates: an anonymous GET of the signed registry index, the only call DRADIS makes on its own (on unless turned off)", "shared", "integration", "bool"),
     // [E102] Not a credential: the crypto underlyings the rotation flies, one
     // squadron each (`btc,eth,sol`; the first is the primary one). Read at
     // startup, so a change asks for a restart. Squadrons for new underlyings

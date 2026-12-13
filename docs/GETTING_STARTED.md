@@ -264,3 +264,8 @@ Dashboard: `http://YOUR_SERVER_IP:3002`
 API health: `http://YOUR_SERVER_IP:9000/api/health`
 
 Upgrading an existing install: [UPGRADING.md](UPGRADING.md). Something not working: [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+
+## What DRADIS sends out on its own
+
+Nothing, with one exception. Every six hours the engine fetches the public, signed community registry index from `https://dradis.live/api/vipers/index.json` to learn whether an imported community script has a new or withdrawn version and whether a newer DRADIS release exists. The request is an anonymous GET carrying the engine's version in the User-Agent header and nothing that identifies the instance, the operator or the venue account. The registry's access logs can therefore count running engines by address and version, which is the whole of DRADIS's telemetry. The check is on by default and is turned off on the Setup page (`COMMUNITY_UPDATE_CHECK`); with it off, DRADIS contacts dradis.live only when you open a Community card (Build a Viper or Build a Raptor) or install a community script. An engine without a route to dradis.live logs one "update check failed" line per distinct error and shows it on the Community card; nothing else is affected. Every other outbound connection is to the venue and its market-data feeds (Binance always; Alpaca, the Odds API and a Polygon RPC when configured), to Telegram or X if you set those keys, to any scripted raptor's provider you installed, and to a remote LLM provider if you pointed the advisor at one (the default is a local Ollama).
+

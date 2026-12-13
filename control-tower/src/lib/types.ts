@@ -1448,6 +1448,15 @@ export interface CommunityUpdates {
   checked_at: string | null;
   error: string | null;
   notices: CommunityNotice[];
+  /** [E97b] A newer DRADIS release than this engine, when the registry index names one. */
+  engine?: EngineNotice | null;
+}
+
+export interface EngineNotice {
+  current: string;
+  latest: string;
+  published_at: string;
+  url: string | null;
 }
 
 export interface RegistryListing {

@@ -268,8 +268,9 @@ function groupsForVenue(venue: VenueId) {
   groups.push(
     { title: 'Telegram Alerts', blurb: 'Bot token + chat ID for trade notifications (optional).', keys: ['TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'], test: 'telegram' },
     // [E97] Not a credential: whether the engine checks dradis.live every six
-    // hours for new or withdrawn versions of imported community vipers.
-    { title: 'Community Updates', blurb: 'Every six hours, checks dradis.live for new versions and withdrawals of vipers you imported, and shows them on the dashboard and on Build a Viper. It never changes a viper by itself. On unless turned off; takes effect at the next check.', keys: ['COMMUNITY_UPDATE_CHECK'] },
+    // hours for new or withdrawn versions of imported community vipers and
+    // [E97b] for a newer DRADIS release; the only self-initiated call.
+    { title: 'Community Updates', blurb: 'Every six hours the engine fetches the signed registry index from dradis.live: an anonymous GET carrying only the DRADIS version, the one call it makes on its own. From it the dashboard shows new or withdrawn versions of community vipers you imported, and a newer DRADIS release when one exists. It never changes a viper or the engine by itself. Off, DRADIS reaches dradis.live only when you open a Community card or install a community script.', keys: ['COMMUNITY_UPDATE_CHECK'] },
     { title: 'LLM Advisor', blurb: 'Optional. Pick a preset below — the fields shown adapt to it. Applies on restart.', keys: ['LLM_PROVIDER', 'OLLAMA_URL', 'OLLAMA_MODEL', 'LLM_API_BASE', 'LLM_API_KEY', 'LLM_MODEL'], test: 'llm' },
   );
   return groups;

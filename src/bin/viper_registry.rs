@@ -25,6 +25,7 @@
 //! cargo run --features registry-tool --bin viper-registry -- publish <key file> <key id> <out dir> <publisher> <version> <source dir>
 //! cargo run --features registry-tool --bin viper-registry -- yank    <key file> <key id> <out dir> <publisher> <name> <version> <reason>
 //! cargo run --features registry-tool --bin viper-registry -- verify  <out dir>
+//! cargo run --features registry-tool --bin viper-registry -- set-engine <key file> <key id> <out dir> <version> [<url>]
 //! cargo run --features registry-tool --bin viper-registry -- check   <source dir>...
 //! cargo run --features registry-tool --bin viper-registry -- check-raptor    <raptor source dir>...
 //! cargo run --features registry-tool --bin viper-registry -- publish-raptor  <key file> <key id> <out dir> <publisher> <version> <raptor source dir>
@@ -66,6 +67,8 @@ fn main() {
         ["publish", key, key_id, out, publisher, version, src] => publish(Path::new(key), key_id, Path::new(out), publisher, version, Path::new(src)),
         ["yank", key, key_id, out, publisher, name, version, reason] => yank(Path::new(key), key_id, Path::new(out), publisher, name, version, reason),
         ["verify", out] => verify(Path::new(out)),
+        ["set-engine", key, key_id, out, version, url] => set_engine(Path::new(key), key_id, Path::new(out), version, Some(url)),
+        ["set-engine", key, key_id, out, version] => set_engine(Path::new(key), key_id, Path::new(out), version, None),
         ["check", dirs @ ..] if !dirs.is_empty() => check_all(dirs),
         ["check-raptor", dirs @ ..] if !dirs.is_empty() => check_raptors(dirs),
         ["publish-raptor", key, key_id, out, publisher, version, src] => publish_raptor(Path::new(key), key_id, Path::new(out), publisher, version, Path::new(src)),
@@ -112,7 +115,7 @@ fn index_path(out: &Path) -> PathBuf { out.join("index.json") }
 fn load_index(out: &Path, key: &ed25519_dalek::SigningKey) -> R<Index> {
     let p = index_path(out);
     if !p.exists() {
-        return Ok(Index { format: registry::INDEX_FORMAT, generated_at: now(), vipers: vec![] });
+        return Ok(Index { format: registry::INDEX_FORMAT, generated_at: now(), vipers: vec![], latest_engine: None });
     }
     let doc: SignedIndex = serde_json::from_slice(&std::fs::read(&p).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     // A key this build trusts (so a new key can take over an index signed by
@@ -420,9 +423,28 @@ fn yank(key_path: &Path, key_id: &str, out: &Path, publisher: &str, name: &str, 
 
 /// Check everything under `out` the way an engine of this build would: the
 /// index and every listed bundle against `registry::TRUSTED_KEYS`.
+/// [E97b] `set-engine`: record the newest DRADIS release in the viper index,
+/// so every engine's six-hourly check can tell its operator. Run after each
+/// Marketplace publish; the other commands keep the field as they found it.
+fn set_engine(key_path: &Path, key_id: &str, out: &Path, version: &str, url: Option<&str>) -> R<()> {
+    registry::parse_version(version).ok_or_else(|| format!("'{version}' is not MAJOR.MINOR.PATCH"))?;
+    if let Some(u) = url {
+        if !u.starts_with("https://") { return Err("the url must start with https://".into()); }
+    }
+    let key = load_key(key_path)?;
+    let mut index = load_index(out, &key)?;
+    index.latest_engine = Some(registry::LatestEngine { version: version.into(), published_at: now(), url: url.map(Into::into) });
+    write_index(out, index, &key, key_id)?;
+    println!("index: latest engine {version}{}", url.map(|u| format!(" at {u}")).unwrap_or_default());
+    Ok(())
+}
+
 fn verify(out: &Path) -> R<()> {
     let doc: SignedIndex = serde_json::from_slice(&std::fs::read(index_path(out)).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let index = registry::verify_index(&doc)?;
+    if let Some(e) = &index.latest_engine {
+        println!("latest engine: {} (published {}){}", e.version, e.published_at, e.url.as_deref().map(|u| format!(" {u}")).unwrap_or_default());
+    }
     let mut n = 0;
     for e in &index.vipers {
         for v in &e.versions {
