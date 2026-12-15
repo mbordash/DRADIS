@@ -1251,8 +1251,15 @@ pub fn spawn_lifecycle_task(
                         // Close the open_positions row now that the flatten is booked, so a
                         // stale row can't linger until the next chain-sync purge and tempt
                         // ChainReconcile into inventing a second exit for the same leg.
+                        // [B153] A partial flatten keeps the unsold rest: the
+                        // lifecycle keeps the guard at it and retries, so the
+                        // row follows the guard instead of being closed.
                         if let Some(p) = db::pool_for(&asset) {
-                            db::close_open_position(&p, &leg.strategy, &tid_str).await;
+                            if leg.remaining > Decimal::ZERO {
+                                db::shrink_engine_position(&p, lifecycle.squadron_id(), &leg.strategy, &tid_str, leg.remaining, leg.remaining_entry_fee).await;
+                            } else {
+                                db::close_open_position(&p, &leg.strategy, &tid_str).await;
+                            }
                         }
                     }
                 }

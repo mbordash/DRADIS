@@ -126,6 +126,26 @@ impl KalshiVenue {
     }
 
     async fn place_one(&self, intent: &OrderIntent) -> Result<Fill> {
+        self.place_one_as(intent, &uuid_v4()).await
+    }
+
+    /// The order this account placed under `client_order_id` on `ticker`, if
+    /// Kalshi lists it: how an order whose POST answer was lost is found
+    /// [B154]. Two reads a moment apart, as a just-placed order may lag.
+    async fn find_by_client_id(&self, ticker: &str, client_order_id: &str) -> Result<Option<types::KalshiOrder>> {
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+            }
+            let resp: types::OrdersResponse = self.get_json(&format!("/portfolio/orders?ticker={ticker}&limit=200")).await?;
+            if let Some(o) = resp.orders.into_iter().find(|o| o.client_order_id == client_order_id) {
+                return Ok(Some(o));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn place_one_as(&self, intent: &OrderIntent, client_order_id: &str) -> Result<Fill> {
         let (ticker, side, price) = map_intent(intent);
         // Kalshi counts are submitted at 2dp, so this — not the raw intent
         // quantity — is what we actually asked for. Comparing fills against the
@@ -134,7 +154,7 @@ impl KalshiVenue {
         let submitted = intent.quantity.round_dp(2);
         let mut body = serde_json::json!({
             "ticker": ticker,
-            "client_order_id": uuid_v4(),
+            "client_order_id": client_order_id,
             "side": side,
             "count": format!("{:.2}", submitted),
             "price": format!("{:.4}", price),
@@ -154,6 +174,18 @@ impl KalshiVenue {
             .post_json("/portfolio/events/orders", &body)
             .await?;
         let o = types::order_from_response(&raw);
+        Ok(self.book_order(intent, &ticker, submitted, o, &raw.to_string(), false).await)
+    }
+
+    /// The fill an order answer (or a listed order) states, booked as the
+    /// venue reports it: fill count, price on the leg's own terms, fee.
+    ///
+    /// `listed`: the order was read from the orders list, not a create answer.
+    /// Its fill count is only what Kalshi stated, or the derivation while it
+    /// still rests: a canceled listed order reports nothing remaining, and
+    /// `requested − remaining` would call it fully filled [B74].
+    async fn book_order(&self, intent: &OrderIntent, ticker: &str, submitted: Decimal, o: types::KalshiOrder, raw: &str, listed: bool) -> Fill {
+        let ticker = ticker.to_string();
         if !o.order_id.is_empty() {
             self.order_tickers.insert(o.order_id.clone(), ticker.clone());
         }
@@ -161,7 +193,7 @@ impl KalshiVenue {
             tracing::warn!(
                 "⚠️ Kalshi order response carried no order_id — cancel/lifecycle tracking \
                  will not work for this order. Raw response: {}",
-                super::truncate(&raw.to_string(), 400)
+                super::truncate(raw, 400)
             );
         }
         let requested = submitted;
@@ -171,14 +203,15 @@ impl KalshiVenue {
         // stop-loss that returned `"fill_count":"0.00"` was booked as a closed
         // position while the real one sat on Kalshi until it expired worthless
         // (observed 2026-08-10, KXBTCD-26AUG1003). Unknown means zero.
-        let filled = match o.filled_count() {
+        let counted = if listed { listed_fill_count(&o) } else { o.filled_count() };
+        let filled = match counted {
             Some(f) => f,
             None => {
                 tracing::error!(
                     "🛑 Kalshi order response had no recognizable fill count — treating as \
                      UNFILLED. If the order did fill, lifecycle reconciliation must re-adopt \
                      it. Raw response: {}",
-                    super::truncate(&raw.to_string(), 400)
+                    super::truncate(raw, 400)
                 );
                 Decimal::ZERO
             }
@@ -215,7 +248,7 @@ impl KalshiVenue {
                 "⚠️ Kalshi avg fill ${:.4} is on the wrong side of limit ${:.4} by more than {:.2} on {} — \
                  keeping limit price for P&L. Raw response: {}",
                 p, intent.price, MAX_FILL_PRICE_DIVERGENCE, intent.market.as_str(),
-                super::truncate(&raw.to_string(), 400)
+                super::truncate(raw, 400)
             );
         }
         // Kalshi reports the fee per contract; P&L needs the total.
@@ -227,13 +260,13 @@ impl KalshiVenue {
                 fee_per_contract, filled, fee, intent.market.as_str(),
             );
         }
-        Ok(Fill {
+        Fill {
             order_id: OrderId(o.order_id),
             market: intent.market.clone(),
             filled,
             price,
             fee,
-        })
+        }
     }
 }
 
@@ -250,7 +283,32 @@ impl Execution for KalshiVenue {
         // Kalshi has no atomic two-leg endpoint; place sequentially
         // (network-atomic best effort, same contract as the US venue).
         let a = self.place_one(&legs[0]).await?;
-        let b = match self.place_one(&legs[1]).await {
+        let second_id = uuid_v4();
+        let mut second = self.place_one_as(&legs[1], &second_id).await;
+        // [B154] A second POST that failed without a refusal (a timeout, a
+        // 5xx, an answer that could not be read) may have placed the order.
+        // Treated as refused, the first leg was unwound while the second
+        // traded or rested untracked. It is looked up by its client id: found,
+        // the pair stands and the second leg is booked from what Kalshi lists.
+        if let Err(e) = &second {
+            if !super::post_refused(e) {
+                let (ticker, _) = split_market_id(legs[1].market.as_str());
+                match self.find_by_client_id(&ticker, &second_id).await {
+                    Ok(Some(o)) if o.explicit_fill_count().is_some_and(|f| f > Decimal::ZERO) || o.is_resting() == Some(true) => {
+                        tracing::warn!("Kalshi: second leg {} answered with an error ({e:#}) but was placed as order {} — keeping the pair", legs[1].market.as_str(), o.order_id);
+                        if !o.order_id.is_empty() {
+                            self.order_tickers.insert(o.order_id.clone(), ticker.clone());
+                        }
+                        let submitted = legs[1].quantity.round_dp(2);
+                        second = Ok(self.book_order(&legs[1], &ticker, submitted, o, "(listed order)", true).await);
+                    }
+                    Ok(Some(o)) => tracing::warn!("Kalshi: second leg {} failed ({e:#}); it was placed as order {} but ended ({}) with no stated fill — treated as not placed", legs[1].market.as_str(), o.order_id, o.status),
+                    Ok(None) => tracing::warn!("Kalshi: second leg {} failed ({e:#}) and is not listed under its client id — treated as not placed", legs[1].market.as_str()),
+                    Err(le) => tracing::error!("🛑 Kalshi: second leg {} failed ({e:#}) and the lookup by client id failed too ({le:#}) — if it was placed, the account sweep adopts it", legs[1].market.as_str()),
+                }
+            }
+        }
+        let b = match second {
             Ok(f) => f,
             Err(e) => {
                 // Second leg failed: cancel the first so it trades no further,
@@ -630,6 +688,14 @@ impl KalshiVenue {
     }
 }
 
+/// The fill count of an order read from the orders list: what Kalshi stated,
+/// or `requested − remaining` only while it still rests. A canceled listed
+/// order reports nothing remaining, so the derivation would book it as fully
+/// filled [B74, B154].
+fn listed_fill_count(o: &types::KalshiOrder) -> Option<Decimal> {
+    o.explicit_fill_count().or_else(|| if o.is_resting() == Some(true) { o.filled_count() } else { None })
+}
+
 /// Random v4-style UUID for client_order_id idempotency, from two OS-random
 /// u64s (`getrandom`, already in the tree under `rsa`).
 fn uuid_v4() -> String {
@@ -728,5 +794,25 @@ mod trusted_fill_price_tests {
         // Within the tolerance it is booked, as before.
         assert_eq!(trusted_fill_price(Side::Buy, dec!(0.40), Some(dec!(0.45))), dec!(0.45));
         assert_eq!(trusted_fill_price(Side::Buy, dec!(0.40), None), dec!(0.40));
+    }
+}
+
+#[cfg(test)]
+mod listed_fill_count_tests {
+    use super::{listed_fill_count, types};
+    use rust_decimal_macros::dec;
+
+    fn order(json: &str) -> types::KalshiOrder {
+        serde_json::from_str(json).unwrap()
+    }
+
+    /// [B154] A second leg found by its client id after a lost answer: a
+    /// canceled order with no stated count is no fill; a resting one may be
+    /// derived; a stated count is taken as stated.
+    #[test]
+    fn a_canceled_listed_order_is_not_a_fill() {
+        assert_eq!(listed_fill_count(&order(r#"{"status":"canceled","count_fp":"5.00","remaining_count_fp":"0.00"}"#)), None);
+        assert_eq!(listed_fill_count(&order(r#"{"status":"resting","count_fp":"5.00","remaining_count_fp":"3.00"}"#)), Some(dec!(2)));
+        assert_eq!(listed_fill_count(&order(r#"{"status":"executed","fill_count_fp":"5.00"}"#)), Some(dec!(5)));
     }
 }

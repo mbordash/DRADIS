@@ -172,6 +172,10 @@ impl LifecycleConfig {
     }
 }
 
+/// How long a leg a flatten sold part of waits before its rest is retried:
+/// long enough for the account's positions list to show the sale [B153].
+const FLATTEN_SETTLE: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// A resting order we placed and must reconcile. Only `Gtc`/`Gtd` buys are
 /// tracked; immediate (`Fak`/`Fok`) orders settle within their ack.
 #[derive(Clone, Debug)]
@@ -316,6 +320,11 @@ pub struct OrderLifecycle {
     /// recognizes; an intl order accepted into delayed matching reports zero),
     /// so such a leg is sold again only while the venue still shows it held.
     killed_flattens: Mutex<HashSet<String>>,
+    /// [B153] Tokens a flatten sold part of, and when. Their guard is kept at
+    /// the unsold rest and retried, but not until the account's positions list
+    /// has had time to show the sale: a list read too soon would size the
+    /// retry from the pre-sale holding and sell the sold part again.
+    recent_flattens: Mutex<HashMap<String, Instant>>,
     /// Quotes released without a fill since the caller last drained them.
     released: Mutex<Vec<ReleasedQuote>>,
     /// Tracked orders the fill feed confirmed since the caller last drained them.
@@ -384,6 +393,7 @@ impl OrderLifecycle {
             squadron_id: squadron_id.into(),
             tracked: Mutex::new(Vec::new()),
             killed_flattens: Mutex::new(HashSet::new()),
+            recent_flattens: Mutex::new(HashMap::new()),
             released: Mutex::new(Vec::new()),
             confirmed: Mutex::new(Vec::new()),
             rehedged: Mutex::new(Vec::new()),
@@ -1044,6 +1054,7 @@ impl OrderLifecycle {
         // pair locks the arb payout — otherwise flatten the exposed leg.
         // (strategy, leg, size to repair, market, avg entry, partner, guard
         // shares, guard fee).
+        let recent = self.recent_flattens.lock().await.clone();
         #[allow(clippy::type_complexity)]
         let orphans: Vec<(String, MarketId, Decimal, String, Decimal, MarketId, Decimal, Decimal)> = {
             let map = positions.lock().await;
@@ -1061,7 +1072,8 @@ impl OrderLifecycle {
                     let i_held          = held.get(t.as_str()).copied().unwrap_or_default() > Decimal::ZERO;
                     let partner_held    = held.get(partner.as_str()).copied().unwrap_or_default() > Decimal::ZERO;
                     let partner_resting = resting_tokens.contains(partner.as_str());
-                    if p.fill_confirmed_at.is_some() && i_held && !partner_held && !partner_resting {
+                    let settling = recent.get(t.as_str()).is_some_and(|at| at.elapsed() < FLATTEN_SETTLE);
+                    if p.fill_confirmed_at.is_some() && i_held && !partner_held && !partner_resting && !settling {
                         // Repaired at what the account holds, never past it. On a
                         // venue that nets YES against NO, a pair whose partner
                         // filled in part holds only the unhedged rest of this
@@ -1218,7 +1230,11 @@ impl OrderLifecycle {
                     // Against the whole guard: what this sale did not sell
                     // (a part the venue netted against the partner included)
                     // stays on the row for the pair pass or settlement.
-                    let sold = exit_shares.min(guard_shares);
+                    // A remainder under a hundredth of a contract is rounding
+                    // between the guard and the account's figure, not a holding:
+                    // the sale closes the guard and carries its whole fee.
+                    let dust = Decimal::new(1, 2);
+                    let sold = if guard_shares - exit_shares.min(guard_shares) < dust { guard_shares } else { exit_shares.min(guard_shares) };
                     let fee_sold = if guard_shares > Decimal::ZERO { guard_fee * sold / guard_shares } else { guard_fee };
                     flattened.push(FlattenedLeg {
                         strategy: strategy.clone(),
@@ -1233,11 +1249,43 @@ impl OrderLifecycle {
                         remaining_entry_fee: (guard_fee - fee_sold).max(Decimal::ZERO),
                     });
                 }
-                Err(e) => warn!("[{strategy}] flatten of {token} failed: {e} — will retry next reconcile"),
+                Err(e) => {
+                    // [B153] The guard stays: cleared here, the leg left the
+                    // orphan list (it needs the guard) and was never sold. If
+                    // the sale went through despite the error, the leg is no
+                    // longer shown and the killed-flatten path above clears
+                    // the guard without a second sale; if not, it is retried.
+                    warn!("[{strategy}] flatten of {token} failed: {e} — guard kept; retried next reconcile while the venue shows the leg");
+                    self.killed_flattens.lock().await.insert(token.as_str().to_string());
+                    // An errored sale may still execute late: the leg waits out
+                    // the settle window before it can be sold again, or a
+                    // positions list that has not caught up would sell it twice
+                    // (on a netting venue, opening the opposite leg).
+                    self.recent_flattens.lock().await.insert(token.as_str().to_string(), Instant::now());
+                    continue;
+                }
             }
-            // Clear the guard so we don't re-flatten before the sell settles.
-            clear_guard(positions, &self.squadron_id, &strategy, &token).await;
+            // A sale that left part of the guard (a partial fill, or contracts
+            // the venue netted against the partner) keeps the guard at the rest,
+            // matching the row `book_lifecycle_repairs` shrinks [B153]: cleared,
+            // the unsold part rode to settlement with nothing managing it. The
+            // retry waits out FLATTEN_SETTLE. A full sale clears the guard.
+            let rest = flattened.last().filter(|l| l.token_id == token).map(|l| (l.remaining, l.remaining_entry_fee));
+            match rest {
+                Some((remaining, fee)) if remaining > Decimal::ZERO => {
+                    let mut map = positions.lock().await;
+                    if let Some(g) = map.get_mut(&PositionKey::new(&self.squadron_id, strategy.clone(), token.clone())) {
+                        g.shares = remaining;
+                        g.entry_fee = fee;
+                    }
+                    drop(map);
+                    self.recent_flattens.lock().await.insert(token.as_str().to_string(), Instant::now());
+                    info!("[{strategy}] {token}: {remaining} left on the guard after the flatten — retried once the account shows the sale");
+                }
+                _ => clear_guard(positions, &self.squadron_id, &strategy, &token).await,
+            }
         }
+        self.recent_flattens.lock().await.retain(|_, at| at.elapsed() < FLATTEN_SETTLE);
         flattened
     }
 
@@ -1566,12 +1614,15 @@ mod resting_quote_tests {
         held: Vec<Held>,
         partner_ask: Option<Decimal>,
         sent: StdMutex<Vec<OrderIntent>>,
+        /// Every order errors (a transport failure on the sale).
+        fail: bool,
     }
 
     #[async_trait]
     impl Execution for RepairVenue {
         async fn place_order(&self, i: OrderIntent) -> anyhow::Result<Fill> {
             self.sent.lock().unwrap().push(i.clone());
+            if self.fail { anyhow::bail!("connection reset"); }
             let price = if i.side == Side::Sell { dec!(0.45) } else { i.price };
             Ok(Fill { order_id: OrderId(format!("o{}", self.sent.lock().unwrap().len())), market: i.market, filled: i.quantity, price, fee: dec!(0.01) })
         }
@@ -1626,7 +1677,7 @@ mod resting_quote_tests {
     #[tokio::test]
     async fn a_naked_leg_is_flattened_at_what_the_account_holds() {
         let (map, held) = half_netted_pair();
-        let venue = RepairVenue { held, partner_ask: None, sent: StdMutex::new(Vec::new()) };
+        let venue = RepairVenue { held, partner_ask: None, sent: StdMutex::new(Vec::new()), fail: false };
         let lc = OrderLifecycle::new(LifecycleConfig::us(), SQ);
         let flattened = lc.reconcile(&venue, &map).await;
         let sent = venue.sent.lock().unwrap().clone();
@@ -1636,6 +1687,29 @@ mod resting_quote_tests {
         let f = &flattened[0];
         assert_eq!((f.shares, f.exit_price, f.exit_fee), (dec!(6), dec!(0.45), dec!(0.01)));
         assert_eq!((f.entry_fee, f.remaining, f.remaining_entry_fee), (dec!(0.06), dec!(4), dec!(0.04)));
+        // [B153] The guard follows the row at the rest, not cleared...
+        let yes = map.lock().await.get(&PositionKey::new(SQ, "ArbitrageStrategy", MarketId::new("M#yes"))).cloned().unwrap();
+        assert_eq!((yes.shares, yes.entry_fee), (dec!(4), dec!(0.04)));
+        // ...and a positions list that still shows the sold 6 does not sell them again.
+        assert!(lc.reconcile(&venue, &map).await.is_empty());
+        assert_eq!(venue.sent.lock().unwrap().len(), 1, "no second sale inside the settle window");
+    }
+
+    /// [B153] A flatten the venue errored on keeps its guard for the retry,
+    /// which waits out the settle window: an errored sale may still execute.
+    #[tokio::test]
+    async fn a_failed_flatten_keeps_the_guard() {
+        let (map, held) = half_netted_pair();
+        let venue = RepairVenue { held, partner_ask: None, sent: StdMutex::new(Vec::new()), fail: true };
+        let lc = OrderLifecycle::new(LifecycleConfig::us(), SQ);
+        assert!(lc.reconcile(&venue, &map).await.is_empty());
+        let yes = map.lock().await.get(&PositionKey::new(SQ, "ArbitrageStrategy", MarketId::new("M#yes"))).cloned().unwrap();
+        assert_eq!(yes.shares, dec!(10), "nothing sold, nothing cleared");
+        lc.reconcile(&venue, &map).await;
+        assert_eq!(venue.sent.lock().unwrap().len(), 1, "not again inside the settle window");
+        lc.recent_flattens.lock().await.clear(); // the settle window has passed
+        lc.reconcile(&venue, &map).await;
+        assert_eq!(venue.sent.lock().unwrap().len(), 2, "retried once the window has passed");
     }
 
     /// A re-hedge buys only the unhedged part and adds it to the partner's
@@ -1643,7 +1717,7 @@ mod resting_quote_tests {
     #[tokio::test]
     async fn a_re_hedge_buys_the_unhedged_part_and_adds_to_the_partner() {
         let (map, held) = half_netted_pair();
-        let venue = RepairVenue { held, partner_ask: Some(dec!(0.50)), sent: StdMutex::new(Vec::new()) };
+        let venue = RepairVenue { held, partner_ask: Some(dec!(0.50)), sent: StdMutex::new(Vec::new()), fail: false };
         let lc = OrderLifecycle::new(LifecycleConfig::us(), SQ);
         assert!(lc.reconcile(&venue, &map).await.is_empty());
         let sent = venue.sent.lock().unwrap().clone();

@@ -745,10 +745,33 @@ const ULTRA_DISCOVERY_TIMEOUT_SECS: u64 = 20;
 
 #[derive(Debug)]
 enum MarketOutcome {
-    Closed,
+    /// The primary closed. Positions on the secondary (daily) market that is
+    /// still open ride along to the next run instead of being sold [B159].
+    Closed(Option<Box<Carry>>),
     BetterMarketFound,
     Cancelled,
 }
+
+/// [B159] Guards on a still-open secondary market, handed from one market run
+/// to the next at the primary's close. The hourly run used to sell them before
+/// standing down (a daily position has many hours left, and the next run
+/// bought the same leg back a minute later, paying the taker fee each way),
+/// because each run builds its own position map and nothing else would manage
+/// them. The rotation loop pins the next run's secondary market to this one,
+/// so the vipers keep managing them there.
+#[derive(Debug)]
+struct Carry {
+    maker_ticker: String,
+    guards: PositionMap,
+    /// The secondary market itself, as the closing run knew it: the next run
+    /// is pinned to it without a network call, so a failed lookup at the top
+    /// of the hour cannot strand the carried positions.
+    maker: Option<KalshiPair>,
+}
+
+/// A secondary market closing sooner than this is not carried into the next
+/// run: its positions are sold at the primary's close as before.
+const CARRY_MIN_SECS: i64 = 1800;
 
 /// Run the Kalshi trading loop until `cancel` fires: select the hottest
 /// tradeable crypto market across the configured series, trade it until close,
@@ -915,6 +938,8 @@ async fn run_rotation_loop(
     // selection waits for its successor to be listed instead of flying a worse
     // cadence for one rescan.
     let mut closed_rank: Option<u8> = None;
+    // [B159] Positions handed on from the last run's secondary market.
+    let mut carry: Option<Carry> = None;
 
     loop {
         if cancel.is_cancelled() {
@@ -933,10 +958,33 @@ async fn run_rotation_loop(
             continue;
         }
 
-        let selection = match select_market(&venue, &series, &filter, &cancel, &process_heartbeat_secs, closed_rank.take(), raptors.as_ref()).await {
+        let mut selection = match select_market(&venue, &series, &filter, &cancel, &process_heartbeat_secs, closed_rank.take(), raptors.as_ref()).await {
             Some(s) => s,
             None => return,
         };
+        // [B159] Carried positions keep their market: the secondary is pinned
+        // to it for this run, whatever the board would have picked.
+        if let Some(c) = &carry {
+            let already = selection.maker.as_ref().is_some_and(|m| m.ticker == c.maker_ticker) || selection.primary.ticker == c.maker_ticker;
+            if !already {
+                let now = Utc::now();
+                let known = c.maker.clone();
+                let found = match known {
+                    Some(p) => Some(p),
+                    None => match venue.market(&c.maker_ticker).await {
+                        Ok(m) => pair_from_market(&m),
+                        Err(e) => { warn!("📌 Kalshi [{underlying}] carried secondary {} could not be read: {e}", c.maker_ticker); None }
+                    },
+                };
+                match found {
+                    Some(p) if p.close_time.is_some_and(|t| t > now) => {
+                        info!("📌 Kalshi [{underlying}] secondary market pinned to \"{}\" — {} carried position(s) are managed there", p.question, c.guards.len());
+                        selection.maker = Some(p);
+                    }
+                    _ => warn!("📌 Kalshi [{underlying}] could not keep the carried secondary market {} (not listed or closed) — its {} position(s) are left to settle", c.maker_ticker, c.guards.len()),
+                }
+            }
+        }
         let wanted_after_close = successor_rank(&selection.primary);
 
         let market_cancel = cancel.child_token();
@@ -956,6 +1004,7 @@ async fn run_rotation_loop(
             None,
             Some(&mut last_rotation_squadron),
             None,
+            carry.take(),
         ).await;
         market_cancel.cancel();
 
@@ -964,7 +1013,8 @@ async fn run_rotation_loop(
             MarketOutcome::BetterMarketFound => {
                 info!("🔀 Kalshi rotation [{underlying}] — hotter market found, switching");
             }
-            MarketOutcome::Closed => {
+            MarketOutcome::Closed(carried) => {
+                carry = carried.map(|c| *c);
                 closed_rank = Some(wanted_after_close);
                 info!("🔁 Kalshi market closed [{underlying}] — rotating to next market");
                 if wait_or_cancel(&cancel, 10).await {
@@ -1066,6 +1116,7 @@ impl crate::venues::deployment::DeploymentRunner for KalshiDeploymentRunner {
             name,
             None,
             Some(dep.id.as_str()),
+            None,
         ).await;
         // The order-book feed for this market runs on this token and nothing
         // else cancels it: the rotation loop cancels its per-market token, but a
@@ -1617,6 +1668,9 @@ async fn trade_one_market(
     // learn which squadron it produced. `None` for the rotation loop, which
     // nobody queued.
     deployment_id: Option<&str>,
+    // [B159] Positions the last run carried on its still-open secondary
+    // market. `None` for pinned deployments and a first run.
+    carry_in: Option<Carry>,
 ) -> MarketOutcome {
     let asset = KALSHI_ASSET;
     let mut pair = selection.primary;
@@ -1790,7 +1844,21 @@ async fn trade_one_market(
         yes_fee_bps: KALSHI_FEE_BPS as u32,
         no_fee_bps: KALSHI_FEE_BPS as u32,
     });
-    let positions: Arc<Mutex<PositionMap>> = Arc::new(Mutex::new(HashMap::new()));
+    let mut initial: PositionMap = HashMap::new();
+    if let Some(c) = carry_in {
+        let here = maker_pair.as_ref().is_some_and(|m| m.ticker == c.maker_ticker) || pair.ticker == c.maker_ticker;
+        let ours = c.guards.keys().all(|k| k.squadron == squadron_id);
+        if here && ours {
+            info!("📌 [{squadron_id}] {} position(s) carried onto this run on {}", c.guards.len(), c.maker_ticker);
+            initial = c.guards;
+        } else {
+            warn!(
+                "📌 [{squadron_id}] {} carried position(s) on {} are not on this run's markets — left to settle (their rows stay; the sweep books them)",
+                c.guards.len(), c.maker_ticker,
+            );
+        }
+    }
+    let positions: Arc<Mutex<PositionMap>> = Arc::new(Mutex::new(initial));
     let lifecycle = OrderLifecycle::shared(LifecycleConfig::us(), squadron_id.clone());
     let _fill_listener = lifecycle.spawn_fill_listener(Arc::clone(venue), Arc::clone(&positions));
     let market_started_at = Utc::now();
@@ -2300,6 +2368,17 @@ async fn trade_one_market(
                 // how -$3.09 was lost on 2026-08-10, recorded in neither
                 // `trades` nor `entries`.
                 cancel_all_before_leaving(venue.as_ref(), &lifecycle, &positions, &pool, &market_cfg.market_name).await;
+                // [B159] A routine close carries what is held on a secondary
+                // market with time left; a retirement sells it as before.
+                let carried = if venue_retire.is_none() {
+                    carry_from(&squadron_id, &positions, maker_cfg.as_ref(), maker_pair.as_ref().map(|m| m.ticker.as_str()), Utc::now()).await
+                        .map(|c| Carry { maker: maker_pair.clone(), ..c })
+                } else {
+                    None
+                };
+                if let Some(c) = &carried {
+                    info!("📌 [{squadron_id}] carrying {} position(s) on \"{}\" into the next run instead of selling them", c.guards.len(), maker_cfg.as_ref().map(|m| m.market_name.as_str()).unwrap_or(""));
+                }
                 flatten_before_stand_down(
                     &squadron_id, venue, &hub, &pool, &scope, &positions, &lifecycle,
                     &market_cfg, maker_cfg.as_ref(), maker_pair.as_ref(), &raptors, status_scope, starting,
@@ -2310,7 +2389,7 @@ async fn trade_one_market(
                 // registry as RTB so the row stays put across the gap.
                 cag.update_state(&squadron_id, SquadronState::Rtb);
                 if pair.is_crypto() { publish_raptor_health(raptor_health_tx, pair.underlying, false); }
-                return MarketOutcome::Closed;
+                return MarketOutcome::Closed(carried.map(Box::new));
             }
             MarketPhase::WindingDown => {
                 if !winding_down {
@@ -2768,6 +2847,37 @@ async fn flatten_before_stand_down(
         };
         dispatch_signal(squadron_id, venue.as_ref(), pool, scope, positions, lifecycle, &strategy, status_scope, &signal, starting, crate::helpers::dynamic_config::EXIT_RETRY_COOLDOWN_FLOOR_SECS).await;
     }
+}
+
+/// [B159] Take out of the map the fill-confirmed guards this squadron holds on
+/// the secondary market, when that market closes at least [`CARRY_MIN_SECS`]
+/// after `now`: they ride into the next run. Nothing when there is no
+/// secondary, it closes soon, or nothing is held there.
+async fn carry_from(
+    squadron_id: &str,
+    positions: &Arc<Mutex<PositionMap>>,
+    maker_cfg: Option<&MarketConfig>,
+    maker_ticker: Option<&str>,
+    now: chrono::DateTime<Utc>,
+) -> Option<Carry> {
+    let (mcfg, ticker) = (maker_cfg?, maker_ticker?);
+    let close = mcfg.market_close_time?;
+    if (close - now).num_seconds() < CARRY_MIN_SECS {
+        return None;
+    }
+    let mut map = positions.lock().await;
+    let keys: Vec<PositionKey> = map.iter()
+        .filter(|(k, p)| k.squadron == squadron_id
+            && (k.market == mcfg.yes_token || k.market == mcfg.no_token)
+            && p.shares > Decimal::ZERO
+            && p.fill_confirmed_at.is_some())
+        .map(|(k, _)| k.clone())
+        .collect();
+    if keys.is_empty() {
+        return None;
+    }
+    let guards: PositionMap = keys.into_iter().filter_map(|k| map.remove(&k).map(|p| (k, p))).collect();
+    Some(Carry { maker_ticker: ticker.to_string(), guards, maker: None })
 }
 
 /// Cancel what the lifecycle tracks before leaving a market, trying again for
@@ -5434,5 +5544,57 @@ mod venue_status_tests {
         assert!(!viper_status::snapshot(Some(helm)).is_empty(), "another Helm squadron is still flying");
         drop(second);
         assert!(viper_status::snapshot(Some(helm)).is_empty(), "the last Helm loop clears the shared row");
+    }
+}
+
+#[cfg(test)]
+mod carry_tests {
+    use super::*;
+    use crate::state::Position;
+
+    fn cfg(close_in_secs: i64) -> MarketConfig {
+        MarketConfig {
+            yes_token: MarketId::new("KXDOGED-26DEC1517-T0.045#yes"),
+            no_token: MarketId::new("KXDOGED-26DEC1517-T0.045#no"),
+            market_name: "Dogecoin price on Dec 15, 2026?".into(),
+            market_close_time: Some(Utc::now() + chrono::Duration::seconds(close_in_secs)),
+            strike_price: None, window_secs: None, is_neg_risk: false, condition_id: String::new(),
+            yes_fee_bps: 0, no_fee_bps: 0,
+        }
+    }
+
+    fn guard(map: &mut PositionMap, sq: &str, strategy: &str, token: &str, confirmed: bool) {
+        map.insert(PositionKey::new(sq, strategy, MarketId::new(token)), Position {
+            shares: dec!(25.81), avg_entry: dec!(0.31), opened_at: Utc::now(), close_time: None,
+            market_name: "m".into(), pair_token_id: MarketId::new(token),
+            fill_confirmed_at: confirmed.then(Utc::now), paired_leg_token_id: None, entry_fee: Decimal::ZERO,
+        });
+    }
+
+    /// [B159] The 2026-12-14 Maker fill on the DOGE daily is carried into the
+    /// next run, not sold at the hourly close; the closing primary's leg, an
+    /// unfilled quote and another squadron's guard stay where they were.
+    #[tokio::test]
+    async fn a_daily_position_is_carried_past_the_hourly_close() {
+        let mut m = PositionMap::new();
+        guard(&mut m, "doge-open", "MakerStrategy", "KXDOGED-26DEC1517-T0.045#no", true);
+        guard(&mut m, "doge-open", "MomentumStrategy", "KXDOGE-26DEC1423#yes", true);
+        guard(&mut m, "doge-open", "FairValueStrategy", "KXDOGED-26DEC1517-T0.045#yes", false);
+        guard(&mut m, "btc-open", "MakerStrategy", "KXDOGED-26DEC1517-T0.045#no", true);
+        let positions = Arc::new(Mutex::new(m));
+        let c = carry_from("doge-open", &positions, Some(&cfg(18 * 3600)), Some("KXDOGED-26DEC1517-T0.045"), Utc::now()).await.expect("carried");
+        assert_eq!(c.guards.len(), 1);
+        assert!(c.guards.contains_key(&PositionKey::new("doge-open", "MakerStrategy", MarketId::new("KXDOGED-26DEC1517-T0.045#no"))));
+        assert_eq!(positions.lock().await.len(), 3, "the rest stays for the stand-down path");
+    }
+
+    /// A secondary market about to close is not carried: sold as before.
+    #[tokio::test]
+    async fn a_secondary_closing_soon_is_not_carried() {
+        let mut m = PositionMap::new();
+        guard(&mut m, "doge-open", "MakerStrategy", "KXDOGED-26DEC1517-T0.045#no", true);
+        let positions = Arc::new(Mutex::new(m));
+        assert!(carry_from("doge-open", &positions, Some(&cfg(600)), Some("KXDOGED-26DEC1517-T0.045"), Utc::now()).await.is_none());
+        assert_eq!(positions.lock().await.len(), 1);
     }
 }

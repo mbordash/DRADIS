@@ -185,6 +185,24 @@ const COMPILED_VENUE: &str = {
     { "kalshi" }
 };
 
+/// Take the engine's exclusive lock on `<data_dir>/engine.lock`, creating the
+/// directory and file if needed. An error names why it could not be taken; a
+/// held lock means another engine runs on this data directory.
+fn acquire_instance_lock(data_dir: &std::path::Path) -> std::result::Result<std::fs::File, String> {
+    std::fs::create_dir_all(data_dir).map_err(|e| format!("cannot create data directory {}: {e}", data_dir.display()))?;
+    let path = data_dir.join("engine.lock");
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "another DRADIS engine is already running on {} (it holds {}). Refusing to start a second one: it would trade the same account from the same ledger.",
+            data_dir.display(), path.display()
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("cannot lock {}: {e}", path.display())),
+    }
+}
+
 fn main() -> Result<()> {
     // [B105] The daily drawdown carry reads trades booked before this instant.
     dradis::vipers::mark_process_start();
@@ -200,6 +218,40 @@ fn main() -> Result<()> {
         println!("{COMPILED_VENUE}");
         return Ok(());
     }
+    // [B147] Any other argument used to fall through and boot a full engine:
+    // `docker exec dradis /app/bin/dradis-kalshi --version` started a SECOND
+    // live engine inside the production container on 2026-12-13, sharing the
+    // ledger and the Kalshi key. The engine takes no arguments; --version and
+    // --help answer and exit, anything else is refused before startup.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = args.first() {
+        match first.as_str() {
+            "--version" | "-V" => {
+                println!("dradis {} ({COMPILED_VENUE})", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--help" | "-h" => {
+                println!("dradis {} ({COMPILED_VENUE}): the DRADIS trading engine.\n\nRun with no arguments to start the engine (one per data directory).\n  --version     print the version and exit\n  --build-venue print the compiled venue and exit\n  --help        print this and exit", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            other => {
+                eprintln!("dradis: unknown argument '{other}'. The engine takes no arguments (see --help); nothing was started.");
+                std::process::exit(2);
+            }
+        }
+    }
+    // [B147] One engine per data directory. A second process on the same data
+    // volume would trade the same account from the same ledger; it is refused
+    // here, before any connection, by an exclusive lock the first engine holds
+    // for its whole life (released by the OS when it exits, crash included).
+    let data_dir = std::path::PathBuf::from(std::env::var("DRADIS_DATA_DIR").unwrap_or_else(|_| "./data".to_string()));
+    let _instance_lock = match acquire_instance_lock(&data_dir) {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("dradis: {e}");
+            std::process::exit(3);
+        }
+    };
 
     let host_cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -1310,3 +1362,21 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
+
+#[cfg(test)]
+mod instance_lock_tests {
+    use super::acquire_instance_lock;
+
+    /// [B147] A second engine on the same data directory is refused while the
+    /// first holds the lock, and starts once it has gone.
+    #[test]
+    fn a_second_engine_on_one_data_directory_is_refused() {
+        let dir = std::env::temp_dir().join(format!("dradis-lock-test-{}", std::process::id()));
+        let first = acquire_instance_lock(&dir).expect("the first engine takes the lock");
+        let second = acquire_instance_lock(&dir).expect_err("a second engine is refused");
+        assert!(second.contains("already running"), "{second}");
+        drop(first);
+        assert!(acquire_instance_lock(&dir).is_ok(), "free again once the first has gone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

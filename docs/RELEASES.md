@@ -4,7 +4,18 @@ Customer-facing notes, one entry per Marketplace version, newest first. The
 short form at the top of each entry is what goes in the AWS Marketplace
 version's release notes field; the detail below it is the full account.
 
-## 2.0.1 (unreleased)
+## 2.0.2 (unreleased)
+
+- Polymarket US runs on polymarket-us 0.12: NO orders are priced on the YES book as the venue expects, every fill is booked at the price and commission the venue reports, fractional fills and sells are handled, and the account's positions read as YES and NO legs. Polymarket US nets a YES and NO pair in one market into cash, as Kalshi does, and such a pair is now booked as one row at $1.00.
+- Pair entries (Arbitrage, Time Decay) on Kalshi and Polymarket US: when the second leg is refused after the first traded, the first leg is kept, guarded and repaired (re-hedged when economical, otherwise sold) instead of being lost track of. A second order whose answer is lost (a timeout or a server error) is looked up at the venue before it is counted as refused.
+- Naked-leg repairs on Kalshi and Polymarket US are sized at what the account holds, so a pair the venue netted in part no longer opens the opposite leg, and every repair is booked with both fees. A sale that fails or fills in part keeps the rest guarded and tries again.
+- Strategy exits and Close Now on Kalshi and Polymarket US sell no more than the account holds on the leg. Close Now refuses, with a message, a position whose contracts the venue netted against the other leg.
+- Positions on a longer-dated market (a daily traded beside an hourly one) are carried from one hourly market to the next instead of being sold at the hourly close and bought back. On 2026-12-14 a Maker fill on a DOGE daily was sold 18 minutes later at the top of the hour and the same leg re-bought a minute after, paying the taker fee.
+- Kalshi: the account's positions are read past the first page, and a fill on the favorable side of the limit is booked at its real price (a flatten at a $0.01 limit used to book the limit).
+- The engine binary answers --version and --help, refuses any other argument, and refuses to start while another engine runs on the same data directory. Before, any argument started a second engine trading the same account.
+- Trade Log: the strategy filter no longer lists GBoost when simulated rows are hidden and it has no live trades.
+
+2.0.1 was deployed to our own production engine but not published as an AMI; its changes ship here:
 
 - Update notices for DRADIS itself. The six-hourly registry check now runs on every engine, community scripts installed or not, and the signed registry index names the newest DRADIS release; when it is newer than the one running, the dashboard shows an update line with the Marketplace link and the log says so once. The request is unchanged: an anonymous GET of the public index with the engine version in the User-Agent and nothing that identifies the instance. It is the only call DRADIS makes on its own, and the Setup switch COMMUNITY_UPDATE_CHECK turns it off. An engine with no route to dradis.live now logs one 'update check failed' line per distinct error and shows it on the Community card, where before it stayed silent unless a community viper was installed. Publishers record the release with 'viper-registry set-engine'.
 

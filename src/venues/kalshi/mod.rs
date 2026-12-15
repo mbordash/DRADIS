@@ -233,7 +233,10 @@ impl KalshiVenue {
         let status = resp.status();
         let text = resp.text().await.context("Kalshi response read failed")?;
         if !status.is_success() {
-            anyhow::bail!("Kalshi POST {path} → HTTP {status}: {}", truncate(&text, 300));
+            return Err(anyhow::Error::new(HttpStatusError {
+                status: status.as_u16(),
+                message: format!("Kalshi POST {path} → HTTP {status}: {}", truncate(&text, 300)),
+            }));
         }
         serde_json::from_str(&text)
             .with_context(|| format!("Kalshi POST {path} JSON parse failed: {}", truncate(&text, 300)))
@@ -710,5 +713,44 @@ mod shared_collateral_reading_tests {
         assert!(!collateral_reading_is_shared(Duration::from_secs(3)));
         assert!(!collateral_reading_is_shared(Duration::from_secs(10)));
         assert!(super::COLLATERAL_SHARED_SECS < super::BALANCE_CACHE_SECS);
+    }
+}
+
+/// A Kalshi answer with a non-success HTTP status. A 4xx is a refusal: the
+/// request did nothing. Anything else on a POST (5xx, a transport error, an
+/// unreadable body) leaves it unknown whether the order was placed [B154].
+#[derive(Debug)]
+pub(crate) struct HttpStatusError {
+    pub status: u16,
+    pub message: String,
+}
+
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HttpStatusError {}
+
+/// Did a failed order POST certainly place nothing? Only a 4xx answer says so.
+pub(crate) fn post_refused(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<HttpStatusError>().is_some_and(|h| (400..500).contains(&h.status))
+}
+
+#[cfg(test)]
+mod post_refused_tests {
+    use super::{post_refused, HttpStatusError};
+
+    /// [B154] Only a 4xx says the order was not placed; a 5xx or a transport
+    /// failure leaves it unknown, so the second leg is looked up.
+    #[test]
+    fn only_a_4xx_is_a_refusal() {
+        let status = |s: u16| anyhow::Error::new(HttpStatusError { status: s, message: String::new() });
+        assert!(post_refused(&status(400)));
+        assert!(post_refused(&status(409)));
+        assert!(!post_refused(&status(503)));
+        assert!(!post_refused(&anyhow::anyhow!("Kalshi POST /portfolio/events/orders failed: operation timed out")));
+        assert!(post_refused(&status(400).context("wrapped")), "seen through context");
     }
 }

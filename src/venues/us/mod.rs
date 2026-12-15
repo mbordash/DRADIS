@@ -774,6 +774,37 @@ impl UsRetailVenue {
         Ok(req)
     }
 
+    /// The id of a live open order matching `body` (market, intent, price and
+    /// size), newest first: the order a POST whose answer was lost placed
+    /// [B154]. Two reads a moment apart, as a just-placed order may lag.
+    ///
+    /// Only an order created at or after `sent_at` (less a few seconds of clock
+    /// skew) qualifies: an older identical quote of this or another squadron
+    /// is not the one just sent. An order with no creation time is skipped.
+    async fn find_open_twin(&self, body: &types::PlaceOrderRequest, sent_at: chrono::DateTime<chrono::Utc>) -> Result<Option<String>> {
+        let earliest = sent_at - chrono::Duration::seconds(5);
+        let want_price = Decimal::from_str_exact(&body.price.value).ok();
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+            }
+            let resp = self.client.orders().open(None::<&()>).await.context("open orders read failed")?;
+            let twin = resp.orders.into_iter().rev().find(|o| {
+                o.market_slug == body.market_slug
+                    && o.intent.as_ref() == Some(&body.intent)
+                    && (o.quantity - body.quantity).abs() < 1e-9
+                    && o.price.as_ref().and_then(|p| Decimal::from_str_exact(&p.value).ok()) == want_price
+                    && o.create_time.as_deref()
+                        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                        .is_some_and(|t| t.with_timezone(&chrono::Utc) >= earliest)
+            });
+            if let Some(o) = twin {
+                return Ok(Some(o.id));
+            }
+        }
+        Ok(None)
+    }
+
     /// POST a single prepared order, returning the venue's order id.
     async fn create_order(&self, intent: &OrderIntent) -> Result<String> {
         let body = Self::build_order(intent)?;
@@ -900,7 +931,28 @@ impl Execution for UsRetailVenue {
         // on the book alone.
         let (body_a, body_b) = (Self::build_order(&a)?, Self::build_order(&b)?);
         let first_id = self.client.orders().create(&body_a).await.context("order POST failed")?.id;
-        match self.client.orders().create(&body_b).await.context("order POST failed").map(|r| r.id) {
+        let second_sent_at = chrono::Utc::now();
+        let mut second_ack = self.client.orders().create(&body_b).await.context("order POST failed").map(|r| r.id);
+        // [B154] A second POST that failed without a refusal (a timeout, a
+        // 5xx, an unreadable answer) may have placed the order. The venue takes
+        // no client id, so it is looked for among the market's open orders: a
+        // live order with this leg's intent, price and size found there is
+        // this one, and the pair stands. An immediate order that traded at
+        // once is not listed; the account holds its result, and the repair
+        // sizes at the holding.
+        if let Err(e) = &second_ack {
+            if !post_refused(e) {
+                match self.find_open_twin(&body_b, second_sent_at).await {
+                    Ok(Some(id)) => {
+                        warn!("US retail: second leg {} answered with an error ({e:#}) but rests as order {id} — keeping the pair", body_b.market_slug);
+                        second_ack = Ok(id);
+                    }
+                    Ok(None) => warn!("US retail: second leg {} failed ({e:#}) and no matching open order rests — treated as not placed", body_b.market_slug),
+                    Err(le) => tracing::error!("🛑 US retail: second leg {} failed ({e:#}) and the open-orders check failed too ({le:#}) — if it rests, the order sweep finds it", body_b.market_slug),
+                }
+            }
+        }
+        match second_ack {
             Ok(second_id) => {
                 let first = self.confirmed_fill(first_id, &a).await;
                 let second = self.confirmed_fill(second_id, &b).await;
@@ -1765,4 +1817,35 @@ async fn us_settlement_resolution_live_smoke() {
     let ghost = v.settlement_resolution("dradis-smoke-no-such-market#long").await;
     println!("unknown slug: {ghost:?}");
     assert_eq!(ghost, R::Unknown);
+}
+
+/// Did a failed order POST certainly place nothing? Only an answer that names
+/// a client-side refusal says so; a timeout, a server error or an unreadable
+/// answer leaves it unknown [B154].
+fn post_refused(e: &anyhow::Error) -> bool {
+    use polymarket_us::PolymarketUsError as E;
+    match e.downcast_ref::<E>() {
+        Some(E::BadRequest(_) | E::Authentication(_) | E::NotFound(_) | E::RateLimited { .. } | E::MissingAuth(_) | E::InvalidCredentials(_)) => true,
+        Some(E::Api { status, .. }) => (400..500).contains(status),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod post_refused_tests {
+    use super::post_refused;
+    use anyhow::Context;
+    use polymarket_us::PolymarketUsError as E;
+
+    /// [B154] A refusal the venue named is final; a server error or a broken
+    /// answer leaves the order's fate unknown.
+    #[test]
+    fn only_a_named_refusal_is_final() {
+        let wrap = |e: E| Err::<(), _>(e).context("order POST failed").unwrap_err();
+        assert!(post_refused(&wrap(E::BadRequest("insufficient buying power".into()))));
+        assert!(post_refused(&wrap(E::Api { status: 422, message: String::new() })));
+        assert!(!post_refused(&wrap(E::Server("bad gateway".into()))));
+        assert!(!post_refused(&wrap(E::Api { status: 504, message: String::new() })));
+        assert!(!post_refused(&anyhow::anyhow!("timed out")));
+    }
 }
