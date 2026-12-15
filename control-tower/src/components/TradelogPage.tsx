@@ -857,9 +857,19 @@ export default function TradelogPage({ availableAssets }: Props) {
   const strategies = useMemo(() => {
     const set = new Set<string>();
     for (const name of pageData?.strategies ?? []) set.add(shortStrategy(name));
-    for (const e of allEntries) set.add(shortStrategy(e.strategy));
+    // Hidden, a simulated row (ghost trade, shadow-lane or ghost open
+    // position, paper row) offers no pill: it could only filter to nothing.
+    for (const e of allEntries) if (showSim || !(e.ghost || e.paper)) set.add(shortStrategy(e.strategy));
     return ['all', ...Array.from(set).sort()];
-  }, [pageData, allEntries]);
+  }, [pageData, allEntries, showSim]);
+  // A selected strategy whose pill went away (Simulated hidden while it was
+  // picked, its only rows simulated) would filter the log to nothing with no
+  // pill lit: fall back to All once the page for the current choice is in.
+  useEffect(() => {
+    if (strategyFilter !== 'all' && pageData && !pageLoading && !strategies.includes(strategyFilter)) {
+      setStrategyFilter('all');
+    }
+  }, [strategyFilter, strategies, pageData, pageLoading]);
 
   // ── Apply filters ────────────────────────────────────────────────────────────
   const filtered = useMemo(() => {

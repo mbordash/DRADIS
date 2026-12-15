@@ -8332,9 +8332,12 @@ pub async fn trades_window_totals(pool: &SqlitePool, f: &TradeWindowFilter<'_>, 
 
 /// [E112] The distinct strategy names with a trade in the window, for the
 /// Trade Log's strategy pills (which otherwise would list only the page).
-pub async fn trades_window_strategies(pool: &SqlitePool, f: &TradeWindowFilter<'_>) -> Vec<String> {
+/// `real_only` leaves ghost rows out, for a log with Simulated hidden: a
+/// strategy whose only rows are simulated must not offer a pill there.
+pub async fn trades_window_strategies(pool: &SqlitePool, f: &TradeWindowFilter<'_>, real_only: bool) -> Vec<String> {
     let (where_sql, binds) = f.clause();
-    let sql = format!("SELECT DISTINCT strategy FROM trades WHERE {where_sql}");
+    let ghost_sql = if real_only { " AND COALESCE(ghost, 0) = 0" } else { "" };
+    let sql = format!("SELECT DISTINCT strategy FROM trades WHERE {where_sql}{ghost_sql}");
     match bind_all(sqlx::query(&sql), &binds).fetch_all(pool).await {
         Ok(rows) => rows.iter().filter_map(|r| r.try_get::<String, _>(0).ok()).collect(),
         Err(e) => { error!("❌ DB trades_window_strategies failed: {}", e); vec![] }

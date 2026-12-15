@@ -183,7 +183,9 @@ async fn page(Query(q): Query<TradelogQuery>) -> Response {
         }
         window.real.add(&db::trades_window_totals(pool, &tf, false).await);
         window.ghost.add(&db::trades_window_totals(pool, &tf, true).await);
-        names.extend(db::trades_window_strategies(pool, &tf_facets).await);
+        // Hidden, simulated rows offer no pill: ghost rows are left out here
+        // as paper scripts are below.
+        names.extend(db::trades_window_strategies(pool, &tf_facets, !with_paper).await);
         if with_paper {
             names.extend(paper::window_scripts(pool, &pf_facets).await.into_iter().map(|s| format!("Script:{s}")));
         }
@@ -323,9 +325,13 @@ mod tests {
         assert!((p.realized - 0.28).abs() < 1e-9);
 
         // Facets name every strategy in the window and nothing outside it.
-        let mut names = db::trades_window_strategies(&pool, &tf).await;
+        let mut names = db::trades_window_strategies(&pool, &tf, false).await;
         names.sort();
         assert_eq!(names, ["AnchorStrategy", "GBoostStrategy", "Script:my_closing_sniper"]);
+        // Simulated hidden: a strategy with only ghost rows offers no pill.
+        let mut names = db::trades_window_strategies(&pool, &tf, true).await;
+        names.sort();
+        assert_eq!(names, ["AnchorStrategy", "Script:my_closing_sniper"]);
         assert_eq!(paper::window_scripts(&pool, &pf).await, ["late_favorite"]);
 
         // A strategy filter on a built-in: the paper side matches nothing.
