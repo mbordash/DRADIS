@@ -658,8 +658,8 @@ impl ScriptedStrategy {
         let checked = check_buy(
             side, price, shares, tp, ask, ask_depth, paper, exposure, live.max_exposure, held,
             (!paper).then_some(ctx.available_collateral),
-            // Kalshi and Polymarket US trade whole contracts; only the intl CLOB
-            // takes fractional sizes.
+            // Kalshi trades whole contracts and Polymarket US buys go out whole;
+            // only the intl CLOB takes fractional entries.
             crate::venues::venue_name() != "intl_clob", crate::venues::min_order_shares(),
         );
         let b = match checked {

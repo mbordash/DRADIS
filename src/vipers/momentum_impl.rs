@@ -1759,7 +1759,7 @@ impl Strategy for MomentumStrategyImpl {
             // is the fallback for an ask that failed to rest.
             if dc.momentum_resting_tp_enabled
                 && position.fill_effective_at(dc.ghost_mode).is_some()
-                && position.shares >= config::MIN_ORDER_SHARES
+                && position.shares >= crate::venues::sellable_floor(config::MIN_ORDER_SHARES)
             {
                 let maker_floor = crate::venues::entry_only_fee_pct(avg_entry)
                     * dc.momentum_tp_fee_margin_mult;

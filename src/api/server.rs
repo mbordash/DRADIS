@@ -2176,6 +2176,27 @@ async fn manual_exit(
             return (StatusCode::GATEWAY_TIMEOUT, "Exchange lookup timed out").into_response();
         }
     };
+    // [NET] On a venue that nets YES against NO (Kalshi, Polymarket US) a row
+    // can outlive its holding: a pair the venue netted into cash waits for its
+    // booking. Selling past the holding opens the opposite leg, so a sale the
+    // account cannot cover in full is refused (the sale is all or nothing, see
+    // above). An unread account sells as before.
+    if db::venue_pair_netting(&db::venue_for_shard(&req.asset)) == db::PairNetting::Nets {
+        match tokio::time::timeout(ten, venue.positions()).await {
+            Ok(Ok(ps)) => {
+                let held = ps.iter().find(|p| p.market == market).map(|p| p.shares).unwrap_or_default();
+                if held < shares {
+                    warn!("Close Now: {} holds {} of the row's {} — netted against the other leg or already sold; refused", market, held, shares);
+                    return (
+                        StatusCode::CONFLICT,
+                        format!("The account holds {held} of this position's {shares} contracts: the rest was netted against the other leg and is booked as a pair by the settlement sweep. Nothing sold."),
+                    ).into_response();
+                }
+            }
+            Ok(Err(e)) => warn!("Close Now: positions read failed for {market} ({e}); selling the row's size"),
+            Err(_) => warn!("Close Now: positions read for {market} timed out; selling the row's size"),
+        }
+    }
     // One tick under the live bid, floored, so the FAK is marketable and clears
     // against the resting bid: the convention every automated exit path uses.
     let sell_price = round_to_tick_size(
@@ -2226,7 +2247,8 @@ async fn manual_exit(
           fill.filled, shares, fill.price, market, fill.order_id, fill.fee);
 
     // ── Step 5: book what filled, net of both legs' fees ──────────────────────
-    let booking = book_exit(entry_price, shares, entry_fee, fill.filled, fill.price, fill.fee, crate::config::MIN_ORDER_SHARES);
+    // A remainder the venue can still sell is a partial, not dust.
+    let booking = book_exit(entry_price, shares, entry_fee, fill.filled, fill.price, fill.fee, crate::venues::sellable_floor(crate::config::MIN_ORDER_SHARES));
     let partial = booking.partial();
     info!(" Close Now: {} — {:.2} of {:.2} shares | entry ${:.4} → exit ${:.4} | P&L ${:.4} (net of ${:.4} fees)",
           if partial { "PARTIAL" } else { "closed" },
@@ -2260,10 +2282,13 @@ async fn manual_exit(
         // chain-adoption path rewrites it; the full fee on a reduced row would
         // be charged a second time by whatever closes the remainder.
         if let Err(e) = sqlx::query(
-            "UPDATE open_positions SET shares = ?, entry_fee = ? WHERE token_id = ? AND strategy = ?"
+            // `resized_at`: the sale just booked is the part sold, not the
+            // rest's own (the netted-pair and per-row sweeps match from it).
+            "UPDATE open_positions SET shares = ?, entry_fee = ?, resized_at = ? WHERE token_id = ? AND strategy = ?"
         )
         .bind(booking.remaining.to_string())
         .bind(booking.remaining_entry_fee.to_string())
+        .bind(chrono::Utc::now().to_rfc3339())
         .bind(&req.token_id)
         .bind(&req.strategy)
         .execute(&pool)

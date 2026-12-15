@@ -41,6 +41,17 @@ pub fn bare_symbol(symbol: &str) -> &str {
     symbol.split('#').next().unwrap_or(symbol)
 }
 
+/// Convert between a leg's own price and the venue's YES-book price.
+///
+/// The venue keeps one YES book per market and quotes every order price on it,
+/// NO orders included: buying NO at $0.40 is an order at `0.60` (verified live
+/// 2026-12-15: a NO buy at `0.99` rested as a YES offer above a 0.97 bid). The
+/// long leg's price is the YES price; the short leg's is its complement. The
+/// mapping is its own inverse, so it serves both directions.
+pub fn yes_book_price(leg_price: Decimal, long: bool) -> Decimal {
+    if long { leg_price } else { Decimal::ONE - leg_price }
+}
+
 /// Which leg a suffixed symbol refers to. `None` when unsuffixed.
 pub fn leg_is_long(symbol: &str) -> Option<bool> {
     match symbol.split_once('#') {

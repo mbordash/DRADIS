@@ -46,7 +46,7 @@ use tungstenite::http::Uri;
 use tungstenite::ClientRequestBuilder;
 
 use crate::state::PriceState;
-use crate::venues::core::{FillEvent, MarketId, OrderId, Side};
+use crate::venues::core::{FillEvent, MarketId, OrderId};
 use crate::venues::us::auth::UsAuth;
 
 /// Market-data WS path appended to the venue's WS base URL.
@@ -339,6 +339,10 @@ async fn wait_or_cancel(cancel: &CancellationToken, secs: u64) -> bool {
     }
 }
 
+/// How long the private feed may go without any frame before it is treated as
+/// a dead socket. The gateway pings about every 10 s (observed 2026-12-15).
+const PRIVATE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Derive the `wss://…/v1/ws/private` account-feed URL from the REST base.
 pub fn private_ws_url_from_base(base_url: &str) -> String {
     let host = base_url
@@ -349,49 +353,71 @@ pub fn private_ws_url_from_base(base_url: &str) -> String {
     format!("{scheme}{host}{PRIVATE_WS_PATH}")
 }
 
-/// One `private_orders` execution event (spec §4.2). Numeric quantities arrive
-/// as JSON numbers; `fill_price` as a decimal string.
-#[derive(Debug, Clone, Deserialize)]
-struct PrivateOrderEvent {
-    #[serde(default)]
-    channel: String,
-    #[serde(default)]
-    event_type: String,
-    #[serde(default)]
-    order_id: String,
-    #[serde(default)]
-    symbol: String,
-    #[serde(default)]
-    side: String,
-    #[serde(default)]
-    fill_price: String,
-    #[serde(default)]
-    fill_quantity: u64,
-    #[serde(default)]
-    remaining_quantity: i64,
+/// What one private-stream message means for the fill feed.
+#[derive(Debug)]
+enum PrivateMessage {
+    /// A fill, mapped to the venue-neutral event.
+    Fill(FillEvent),
+    /// An order update that is not a fill (new, canceled, replaced, ...).
+    OrderEvent,
+    /// An order update whose execution could not be read.
+    Unreadable(String),
+    /// Anything else (acks, snapshots, other subscriptions).
+    Other,
 }
 
-/// Map a `private_orders` event to the venue-neutral [`FillEvent`], if it
-/// describes an actual match. Ack/cancel/reject lifecycle noise returns `None`.
-fn private_event_to_fill(ev: &PrivateOrderEvent) -> Option<FillEvent> {
-    if ev.channel != "private_orders" || ev.symbol.is_empty() {
+/// Read one private-stream message.
+///
+/// Order events arrive as `{"orderSubscriptionUpdate": {"execution": {...}}}`
+/// (captured live 2026-12-15, `testdata/us_stream_*.json`): the execution's
+/// type says whether it is a fill, and it carries the whole order as of the
+/// event. A fill becomes a [`FillEvent`] with the order's CUMULATIVE filled
+/// quantity (the field's contract; one order can fill in several messages,
+/// fractions included) and its average price, both converted from the YES
+/// book into the leg's terms.
+fn read_private_message(text: &str) -> PrivateMessage {
+    let Ok(frame) = serde_json::from_str::<serde_json::Value>(text) else {
+        return PrivateMessage::Other;
+    };
+    let Some(execution) = frame.get("orderSubscriptionUpdate").and_then(|u| u.get("execution")) else {
+        return PrivateMessage::Other;
+    };
+    let execution: polymarket_us::types::Execution = match serde_json::from_value(execution.clone()) {
+        Ok(e) => e,
+        Err(e) => return PrivateMessage::Unreadable(e.to_string()),
+    };
+    match execution_to_fill(&execution) {
+        Some(fill) => PrivateMessage::Fill(fill),
+        None if execution.execution_type.is_fill() || (!execution.order.state.is_live() && execution.order.cum_quantity > 0.0) => {
+            PrivateMessage::Unreadable(format!("fill on order {} has no readable leg, size or price", execution.order.id))
+        }
+        None => PrivateMessage::OrderEvent,
+    }
+}
+
+/// Map an execution to a [`FillEvent`]: every fill, and the event that ends a
+/// partly filled order (an IOC's unfilled rest canceled, a GTC expired), so
+/// the last word on such an order says `complete`. `None` for anything else.
+fn execution_to_fill(execution: &polymarket_us::types::Execution) -> Option<FillEvent> {
+    let order = &execution.order;
+    let ends_partial_fill = !order.state.is_live() && order.cum_quantity > 0.0;
+    if !execution.execution_type.is_fill() && !ends_partial_fill {
         return None;
     }
-    // Only match events carry fill state worth confirming.
-    let is_fill = matches!(
-        ev.event_type.as_str(),
-        "ORDER_FILLED" | "ORDER_PARTIALLY_FILLED" | "FILL" | "MATCH"
-    ) || ev.fill_quantity > 0;
-    if !is_fill || ev.fill_quantity == 0 {
-        return None;
-    }
+    let (long, side) = super::leg_and_side(order.intent)?;
+    let filled = Decimal::try_from(order.cum_quantity).ok().filter(|q| *q > Decimal::ZERO)?;
+    let yes_price = |m: &Option<polymarket_us::types::Money>| {
+        m.as_ref().and_then(|m| Decimal::from_str(m.value.trim()).ok()).filter(|p| *p > Decimal::ZERO)
+    };
+    let yes = yes_price(&order.avg_px).or_else(|| yes_price(&execution.last_px))?;
+    let leg = if long { super::markets::LEG_LONG } else { super::markets::LEG_SHORT };
     Some(FillEvent {
-        order_id: OrderId(ev.order_id.clone()),
-        market: MarketId::new(ev.symbol.clone()),
-        side: if ev.side.eq_ignore_ascii_case("sell") { Side::Sell } else { Side::Buy },
-        filled: Decimal::from(ev.fill_quantity),
-        price: Decimal::from_str(ev.fill_price.trim()).unwrap_or(Decimal::ZERO),
-        complete: ev.remaining_quantity <= 0,
+        order_id: OrderId(order.id.clone()),
+        market: MarketId::new(format!("{}{leg}", order.market_slug)),
+        side,
+        filled,
+        price: super::markets::yes_book_price(yes, long),
+        complete: !order.state.is_live() || order.leaves_quantity <= 0.0,
     })
 }
 
@@ -441,11 +467,8 @@ pub fn spawn_private_fill_feed(
             };
             let (mut write, mut read) = stream.split();
 
-            // Same correction as the market feed: a flat camelCase subscription
-            // object, and a channel the venue actually serves. "private_orders"
-            // is not one of them — order lifecycle is `order_update`. This
-            // failed exactly as silently, since the reply parses into an
-            // all-defaults event and is dropped.
+            // Account-wide order events. Verified live 2026-12-15: this frame
+            // (no `marketSlugs`) receives every order event on the account.
             let frame = PrivateSubscribeFrame {
                 subscribe: PrivateSubscribeBody {
                     request_id: "dradis-fills".to_string(),
@@ -466,13 +489,17 @@ pub fn spawn_private_fill_feed(
                 }
                 continue;
             }
-            info!("✅ US private WS order_update subscribe sent (fills feed)");
+            info!("✅ US private WS order subscription sent (fills feed)");
 
             loop {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return,
-                    msg = read.next() => {
+                    msg = tokio::time::timeout(PRIVATE_IDLE_TIMEOUT, read.next()) => {
+                        let Ok(msg) = msg else {
+                            warn!("⚠️ US private WS silent for {}s (the gateway pings every ~10 s). Reconnecting…", PRIVATE_IDLE_TIMEOUT.as_secs());
+                            break;
+                        };
                         let msg = match msg {
                             Some(Ok(m))  => m,
                             Some(Err(e)) => { warn!("⚠️ US private WS stream error: {e}. Restarting…"); break; }
@@ -481,20 +508,24 @@ pub fn spawn_private_fill_feed(
                         let text = match msg {
                             Message::Text(t)   => t.to_string(),
                             Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
-                            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
+                            // The gateway pings about every 10 s; answer explicitly.
+                            Message::Ping(p) => { let _ = write.send(Message::Pong(p)).await; continue; }
+                            Message::Pong(_) | Message::Frame(_) => continue,
                             Message::Close(_)  => { warn!("⚠️ US private WS close frame. Restarting…"); break; }
                         };
 
-                        let ev: PrivateOrderEvent = match serde_json::from_str(&text) {
-                            Ok(e)  => e,
-                            Err(_) => continue, // control/ack frame
-                        };
-                        if let Some(fill) = private_event_to_fill(&ev) {
-                            debug!("📥 US fill event: {} {} filled={} remaining={}",
-                                ev.event_type, fill.market, fill.filled, ev.remaining_quantity);
-                            // Send fails only when no lifecycle listener is
-                            // subscribed yet — safe to drop (reconcile backstop).
-                            let _ = tx.send(fill);
+                        match read_private_message(&text) {
+                            PrivateMessage::Fill(fill) => {
+                                debug!("📥 US fill event: order {} {} {:?} filled={} @ {} complete={}",
+                                    fill.order_id.0, fill.market, fill.side, fill.filled, fill.price, fill.complete);
+                                // Send fails only when no lifecycle listener is
+                                // subscribed yet — safe to drop (reconcile backstop).
+                                let _ = tx.send(fill);
+                            }
+                            PrivateMessage::Unreadable(why) => {
+                                warn!("⚠️ US private WS: order update not understood ({why}); the reconciler confirms it instead");
+                            }
+                            PrivateMessage::OrderEvent | PrivateMessage::Other => {}
                         }
                     }
                 }
@@ -629,3 +660,78 @@ mod tests {
     }
 }
 
+
+/// The private stream, read from messages captured live on 2026-12-15.
+#[cfg(test)]
+mod private_stream_tests {
+    use super::*;
+    use crate::venues::core::Side;
+    use rust_decimal_macros::dec;
+
+    fn fill(text: &str) -> FillEvent {
+        match read_private_message(text) {
+            PrivateMessage::Fill(f) => f,
+            other => panic!("expected a fill, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_partial_then_full_fill_reports_the_cumulative_quantity() {
+        // A 1-contract buy at the ask that filled as 0.1 then 0.9.
+        let part = fill(include_str!("testdata/us_stream_order_partial_fill.json"));
+        assert_eq!(part.order_id.0, "EB0G2WGG16T9");
+        assert_eq!(part.market.as_str(), "cpc-btc-above-wk-2026-12-18-52000#long");
+        assert_eq!(part.side, Side::Buy);
+        assert_eq!(part.filled, dec!(0.1));
+        assert_eq!(part.price, dec!(0.03));
+        assert!(!part.complete);
+
+        let done = fill(include_str!("testdata/us_stream_order_fill.json"));
+        assert_eq!(done.filled, dec!(1), "cumulative, not this message's 0.9");
+        assert!(done.complete);
+    }
+
+    #[test]
+    fn a_no_fill_lands_on_the_short_leg_at_the_no_price() {
+        // Bought 1 NO for $0.03: the venue reports a YES-book SELL at 0.97.
+        let f = fill(include_str!("testdata/us_stream_order_fill_short.json"));
+        assert_eq!(f.market.as_str(), "cpc-btc-above-wk-2026-12-18-25000#short");
+        assert_eq!(f.side, Side::Buy, "a NO buy is a buy, whatever the YES book calls it");
+        assert_eq!(f.price, dec!(0.03));
+        assert_eq!(f.filled, dec!(1));
+        assert!(f.complete);
+    }
+
+    #[test]
+    fn the_cancel_that_ends_a_partly_filled_order_completes_it() {
+        // Shaped from the capture: an IOC that filled 0.1, its rest canceled.
+        let mut v: serde_json::Value = serde_json::from_str(include_str!("testdata/us_stream_order_partial_fill.json")).unwrap();
+        let ex = &mut v["orderSubscriptionUpdate"]["execution"];
+        ex["type"] = "EXECUTION_TYPE_CANCELED".into();
+        ex["lastShares"] = "0.0000".into();
+        ex["order"]["state"] = "ORDER_STATE_CANCELED".into();
+        ex["order"]["leavesQuantity"] = 0.into();
+        let f = fill(&v.to_string());
+        assert_eq!((f.filled, f.complete), (dec!(0.1), true));
+    }
+
+    #[test]
+    fn order_events_that_are_not_fills_are_not_fills() {
+        assert!(matches!(read_private_message(include_str!("testdata/us_stream_order_new.json")), PrivateMessage::OrderEvent));
+        assert!(matches!(read_private_message(include_str!("testdata/us_stream_order_canceled.json")), PrivateMessage::OrderEvent));
+        assert!(matches!(read_private_message(r#"{"requestId":"x","subscriptionType":"SUBSCRIPTION_TYPE_ORDER","orderSubscriptionSnapshot":{"orders":[],"eof":true}}"#), PrivateMessage::Other));
+        assert!(matches!(read_private_message("not json"), PrivateMessage::Other));
+    }
+
+    #[test]
+    fn a_fill_that_cannot_be_read_is_reported_not_dropped() {
+        let mut v: serde_json::Value = serde_json::from_str(include_str!("testdata/us_stream_order_fill.json")).unwrap();
+        // Unknown intent: the leg and direction cannot be told.
+        v["orderSubscriptionUpdate"]["execution"]["order"]["intent"] = "ORDER_INTENT_SOMETHING_NEW".into();
+        assert!(matches!(read_private_message(&v.to_string()), PrivateMessage::Unreadable(_)));
+        // A missing cumulative quantity fails the order's parse.
+        let mut v: serde_json::Value = serde_json::from_str(include_str!("testdata/us_stream_order_fill.json")).unwrap();
+        v["orderSubscriptionUpdate"]["execution"]["order"].as_object_mut().unwrap().remove("cumQuantity");
+        assert!(matches!(read_private_message(&v.to_string()), PrivateMessage::Unreadable(_)));
+    }
+}

@@ -45,6 +45,26 @@ use super::{split_market_id, types, KalshiVenue};
 /// inside the limit, so anything wider means the field was misread.
 const MAX_FILL_PRICE_DIVERGENCE: Decimal = rust_decimal_macros::dec!(0.10);
 
+/// The price to book for a fill the venue reported at `reported` (leg terms)
+/// against a limit of `limit`. A price at or better than the limit is what a
+/// limit order guarantees, and is trusted however far it improved; one on the
+/// impossible side is trusted only within [`MAX_FILL_PRICE_DIVERGENCE`], past
+/// which the field was misread and the limit is kept. No report keeps the
+/// limit.
+fn trusted_fill_price(side: Side, limit: Decimal, reported: Option<Decimal>) -> Decimal {
+    let Some(p) = reported else { return limit };
+    let in_range = p > Decimal::ZERO && p < Decimal::ONE;
+    let improves = match side {
+        Side::Sell => p >= limit,
+        Side::Buy => p <= limit,
+    };
+    if (in_range && improves) || (p - limit).abs() <= MAX_FILL_PRICE_DIVERGENCE {
+        p
+    } else {
+        limit
+    }
+}
+
 /// Map a neutral intent onto Kalshi's single YES book.
 /// Returns `(ticker, book_side, price_on_yes_book)`.
 fn map_intent(intent: &OrderIntent) -> (String, &'static str, Decimal) {
@@ -180,20 +200,24 @@ impl KalshiVenue {
         // under us: a large divergence from the limit means we've misread the
         // field, and a corrupted entry price would poison every downstream
         // TP/SL calculation — keep the limit price and say so instead.
+        //
+        // A fill on the right side of the limit (a sell at or above it, a buy
+        // at or below it) is what a limit order guarantees and is trusted
+        // however far it improved: a lifecycle flatten sells at a 0.01 limit
+        // and fills near the bid, and booking the limit there overstated every
+        // such loss. Only a fill on the impossible side, past the tolerance,
+        // reads as a misread field.
         let (_, is_yes) = split_market_id(intent.market.as_str());
-        let price = match o.avg_fill_price_for_leg(is_yes) {
-            Some(p) if (p - intent.price).abs() <= MAX_FILL_PRICE_DIVERGENCE => p,
-            Some(p) => {
-                tracing::warn!(
-                    "⚠️ Kalshi avg fill ${:.4} diverges >{:.2} from limit ${:.4} on {} — \
-                     keeping limit price for P&L. Raw response: {}",
-                    p, MAX_FILL_PRICE_DIVERGENCE, intent.price, intent.market.as_str(),
-                    super::truncate(&raw.to_string(), 400)
-                );
-                intent.price
-            }
-            None => intent.price,
-        };
+        let reported = o.avg_fill_price_for_leg(is_yes);
+        let price = trusted_fill_price(intent.side, intent.price, reported);
+        if let Some(p) = reported.filter(|p| *p != price) {
+            tracing::warn!(
+                "⚠️ Kalshi avg fill ${:.4} is on the wrong side of limit ${:.4} by more than {:.2} on {} — \
+                 keeping limit price for P&L. Raw response: {}",
+                p, intent.price, MAX_FILL_PRICE_DIVERGENCE, intent.market.as_str(),
+                super::truncate(&raw.to_string(), 400)
+            );
+        }
         // Kalshi reports the fee per contract; P&L needs the total.
         let fee_per_contract = types::fp(&o.average_fee_paid).unwrap_or_default();
         let fee = (fee_per_contract * filled).max(Decimal::ZERO);
@@ -229,8 +253,35 @@ impl Execution for KalshiVenue {
         let b = match self.place_one(&legs[1]).await {
             Ok(f) => f,
             Err(e) => {
-                // Second leg failed — try to cancel the first so we're not naked.
-                let _ = self.cancel(a.order_id.clone()).await;
+                // Second leg failed: cancel the first so it trades no further,
+                // then read what it traded. A traded first leg is returned so
+                // the caller guards it for the naked-leg repair.
+                let mut may_still_work = false;
+                if let Err(ce) = self.cancel(a.order_id.clone()).await {
+                    tracing::warn!("Kalshi: second leg failed and canceling first leg {} failed too: {ce}", a.order_id.0);
+                    may_still_work = true;
+                }
+                let stated = match self.order_state(&a.order_id).await {
+                    Ok(Some(s)) => {
+                        if may_still_work && s.resting == Some(false) {
+                            may_still_work = false;
+                        }
+                        s.filled.unwrap_or(Decimal::ZERO)
+                    }
+                    _ => {
+                        tracing::warn!("Kalshi: second leg failed and reading first leg {} failed; tracking it as possibly working", a.order_id.0);
+                        may_still_work = true;
+                        Decimal::ZERO
+                    }
+                };
+                let filled = stated.max(a.filled);
+                if filled > Decimal::ZERO || may_still_work {
+                    return Err(anyhow::Error::new(crate::venues::core::FirstLegOnly {
+                        first: Fill { filled, ..a },
+                        second_error: format!("{e:#}"),
+                        may_still_work,
+                    }));
+                }
                 return Err(e);
             }
         };
@@ -339,11 +390,30 @@ impl Execution for KalshiVenue {
     }
 
     async fn positions(&self) -> Result<Vec<Position>> {
-        let resp: types::PositionsResponse = self
-            .get_json("/portfolio/positions?count_filter=position&limit=200")
-            .await?;
+        // Every page, as `open_orders` reads them: an exit is capped at what
+        // this list says is held, so a holding on a later page must not read
+        // as none. A list that ran past the page bound is an error, not a
+        // short answer.
+        let mut held = Vec::new();
+        let mut cursor = String::new();
+        let mut complete = false;
+        for _page in 0..LOOKUP_MAX_PAGES {
+            let path = if cursor.is_empty() {
+                "/portfolio/positions?count_filter=position&limit=200".to_string()
+            } else {
+                format!("/portfolio/positions?count_filter=position&limit=200&cursor={cursor}")
+            };
+            let resp: types::PositionsResponse = self.get_json(&path).await?;
+            let more = !resp.cursor.is_empty() && !resp.market_positions.is_empty();
+            cursor = resp.cursor;
+            held.extend(resp.market_positions);
+            if !more { complete = true; break; }
+        }
+        if !complete {
+            anyhow::bail!("positions list ran past {LOOKUP_MAX_PAGES} pages");
+        }
         let mut out = Vec::new();
-        for p in resp.market_positions {
+        for p in held {
             let signed = p.signed_contracts();
             if signed.is_zero() {
                 continue;
@@ -635,5 +705,28 @@ mod tests {
         assert_eq!(u.len(), 36);
         assert_eq!(u.chars().filter(|c| *c == '-').count(), 4);
         assert_eq!(&u[14..15], "4"); // version nibble
+    }
+}
+
+#[cfg(test)]
+mod trusted_fill_price_tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn a_fill_at_or_better_than_the_limit_is_booked() {
+        // A lifecycle flatten: sell at a 0.01 limit that filled at the 0.45 bid.
+        assert_eq!(trusted_fill_price(Side::Sell, dec!(0.01), Some(dec!(0.45))), dec!(0.45));
+        // A taker buy at 0.80 that filled at 0.52.
+        assert_eq!(trusted_fill_price(Side::Buy, dec!(0.80), Some(dec!(0.52))), dec!(0.52));
+    }
+
+    #[test]
+    fn an_impossible_fill_past_the_tolerance_keeps_the_limit() {
+        assert_eq!(trusted_fill_price(Side::Buy, dec!(0.40), Some(dec!(0.60))), dec!(0.40));
+        assert_eq!(trusted_fill_price(Side::Sell, dec!(0.60), Some(dec!(0.40))), dec!(0.60));
+        // Within the tolerance it is booked, as before.
+        assert_eq!(trusted_fill_price(Side::Buy, dec!(0.40), Some(dec!(0.45))), dec!(0.45));
+        assert_eq!(trusted_fill_price(Side::Buy, dec!(0.40), None), dec!(0.40));
     }
 }

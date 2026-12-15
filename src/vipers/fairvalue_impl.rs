@@ -2471,7 +2471,7 @@ impl Strategy for FairValueStrategyImpl {
             if !sports_hold
                 && dc.fairvalue_resting_tp_enabled
                 && position.fill_effective_at(dc.ghost_mode).is_some()
-                && position.shares >= crate::venues::min_order_shares()
+                && position.shares >= crate::venues::sellable_floor(crate::venues::min_order_shares())
             {
                 let settle_hold = self.settle_hold_for_position(
                     &ctx.crypto_filter, token_id.as_str(), position.opened_at,

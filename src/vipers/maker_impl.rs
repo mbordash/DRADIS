@@ -751,7 +751,7 @@ impl MakerStrategyImpl {
         // ghost fill owns simulated shares just as a live one owns real ones, so
         // the resting exit must be exercised in simulation too.
         position.fill_effective_at(dc.ghost_mode)?;
-        if position.shares < config::MIN_ORDER_SHARES || position.avg_entry <= dec!(0) {
+        if position.shares < crate::venues::sellable_floor(config::MIN_ORDER_SHARES) || position.avg_entry <= dec!(0) {
             return None;
         }
         // Never leave shares committed to a resting ask as the market runs into

@@ -2064,28 +2064,12 @@ async fn trade_one_market(
                 continue;
             }
             _ = lifecycle_tick.tick() => {
+                // A netted pair booked since the last tick may have shrunk a
+                // leg's row: repairs size from the guard, so it follows first.
+                apply_netted_resizes(&positions).await;
                 let flattened = lifecycle.reconcile(venue.as_ref(), &positions).await;
                 settle_lifecycle_reports(&pool, &lifecycle).await;
-                for leg in flattened {
-                    let pnl = (leg.exit_price - leg.avg_entry) * leg.shares;
-                    warn!(
-                        "📋 [{}] lifecycle flatten recorded: {} entry={:.4} exit={:.4} shares={} pnl={pnl:.4}",
-                        leg.strategy, leg.market_name, leg.avg_entry, leg.exit_price, leg.shares,
-                    );
-                    let strat  = leg.strategy.clone();
-                    let market = leg.market_name.clone();
-                    let (avg_entry, exit_price, shares) = (leg.avg_entry, leg.exit_price, leg.shares);
-                    let scope_t = scope.clone();
-                    tokio::spawn(async move {
-                        metrics::record_trade(
-                            // Lifecycle flatten legs don't surface a fee through
-                            // OrderLifecycle yet — booked gross, flagged here.
-                            &scope_t, Decimal::ZERO, strat, market, "Sell".to_string(),
-                            avg_entry, exit_price, shares, pnl,
-                            "LifecycleFlatten".to_string(),
-                        ).await;
-                    });
-                }
+                book_lifecycle_repairs(&pool, &scope, &lifecycle, flattened).await;
                 continue;
             }
             _ = price_tick.tick() => {}
@@ -2715,7 +2699,32 @@ async fn flatten_before_stand_down(
         return;
     };
 
+    // What the venue holds, leg by leg, counted down as guards are sold: on a
+    // venue that nets YES against NO a guard can outlive its holding (a pair
+    // the venue netted into cash), and selling past a holding opens the
+    // opposite leg there. Unread, the guards are sold as before. A simulated
+    // squadron's guards are not the account's, so they are never capped by it.
+    let mut venue_held: Option<HashMap<String, Decimal>> = if ghost { None } else { match account_positions(venue).await {
+        Ok(ps) => Some(ps.into_iter().map(|p| (p.market.as_str().to_string(), p.shares)).collect()),
+        Err(e) => {
+            warn!("🏁 stand-down: positions read failed ({e}); selling the guards as held");
+            None
+        }
+    } };
     for (strategy, token, shares) in held {
+        let shares = match venue_held.as_mut() {
+            Some(m) => {
+                let left = m.entry(token.as_str().to_string()).or_default();
+                let sell = shares.min(*left).max(Decimal::ZERO);
+                *left -= sell;
+                if sell <= Decimal::ZERO {
+                    info!("🏁 [{strategy}] {token}: the venue holds none of this guard's {shares} (netted or already sold) — nothing to flatten");
+                    continue;
+                }
+                sell
+            }
+            None => shares,
+        };
         let bid = if token == mcfg.yes_token {
             snap.yes_bid
         } else if token == mcfg.no_token {
@@ -2798,6 +2807,59 @@ async fn cancel_all_before_leaving<V: Execution + ?Sized>(
 /// its row sized to the venue's count and marked confirmed. The lifecycle has
 /// no database access, so the loop does this after every reconcile and every
 /// cancel-all [B74].
+/// Book what the lifecycle's naked-leg pass did. A flatten sale is booked net
+/// of both fees under the leg's side, and its row is closed, or shrunk to what
+/// the sale left: until 2026-12-15 the sale was booked as side "Sell", gross,
+/// and the row stayed open, so the account sweep later booked the same sale a
+/// second time at the mark. A re-hedge's partner leg gets its row, confirmed
+/// (the venue stated the fill), so the completed pair is booked from rows.
+async fn book_lifecycle_repairs(
+    pool: &Option<sqlx::SqlitePool>,
+    scope: &TradeScope,
+    lifecycle: &OrderLifecycle,
+    flattened: Vec<crate::venues::lifecycle::FlattenedLeg>,
+) {
+    let squadron = lifecycle.squadron_id().to_string();
+    for leg in flattened {
+        let fees = leg.entry_fee + leg.exit_fee;
+        let pnl = (leg.exit_price - leg.avg_entry) * leg.shares - fees;
+        warn!(
+            "📋 [{}] lifecycle flatten recorded: {} entry={:.4} exit={:.4} shares={} fees={fees:.4} pnl={pnl:.4}",
+            leg.strategy, leg.market_name, leg.avg_entry, leg.exit_price, leg.shares,
+        );
+        metrics::record_trade(
+            scope, fees, leg.strategy.clone(), leg.market_name.clone(),
+            side_label(leg.token_id.as_str()).to_string(),
+            leg.avg_entry, leg.exit_price, leg.shares, pnl,
+            "LifecycleFlatten".to_string(),
+        ).await;
+        if let Some(p) = pool {
+            if leg.remaining > Decimal::ZERO {
+                db::shrink_engine_position(p, &squadron, &leg.strategy, leg.token_id.as_str(), leg.remaining, leg.remaining_entry_fee).await;
+            } else {
+                db::close_open_position_for(p, &squadron, &leg.strategy, leg.token_id.as_str()).await;
+            }
+        }
+    }
+    for r in lifecycle.take_rehedged().await {
+        let side = side_label(r.token_id.as_str());
+        info!("📋 [{}] re-hedge recorded: {} {} bought {} @ {:.4}, leg now {} @ {:.4}",
+            r.strategy, r.market_name, side, r.bought, r.bought_price, r.shares, r.price);
+        metrics::record_entry(scope, r.strategy.clone(), r.token_id.to_string(), r.market_name.clone(), side.to_string(), r.bought_price, r.bought).await;
+        if let Some(p) = pool {
+            // Written if the leg has no row yet, then set to the guard's
+            // totals: a partner that filled in part already has one.
+            db::record_open_position_with_status(
+                p, scope, &squadron, &r.strategy, r.token_id.as_str(), &r.market_name,
+                side, r.price, r.shares, false, "confirmed",
+            ).await;
+            db::set_open_position_fill(p, &squadron, &r.strategy, r.token_id.as_str(), r.shares, r.price).await;
+            db::set_open_position_entry_fee_scoped(p, &squadron, &r.strategy, r.token_id.as_str(), r.fee).await;
+            db::confirm_position_status_for(p, &squadron, &r.strategy, r.token_id.as_str()).await;
+        }
+    }
+}
+
 async fn settle_lifecycle_reports(pool: &Option<sqlx::SqlitePool>, lifecycle: &OrderLifecycle) {
     let released = lifecycle.take_released().await;
     let confirmed = lifecycle.take_confirmed().await;
@@ -3065,11 +3127,52 @@ async fn dispatch_signal(
                     }
                     record_entry(squadron_id, pool, scope, strategy_name, params, if a_rests { &placed_a } else { &a }).await;
                     record_entry(squadron_id, pool, scope, strategy_name, pp, if b_rests { &placed_b } else { &b }).await;
+                    // [B82] A leg the venue says traded is confirmed now, guard
+                    // and row. A netting venue never lists a pair that crossed on
+                    // arrival, so neither the reconciler nor the sync could ever
+                    // confirm it, and the netted-pair pass books only confirmed
+                    // rows: the pair went unbooked and its guards were cleared
+                    // as stale.
+                    for (leg, f, rests) in [(params, &a, a_rests), (pp, &b, b_rests)] {
+                        if !rests && f.filled > Decimal::ZERO {
+                            crate::venues::lifecycle::confirm_guard(positions, squadron_id, strategy_name, &leg.token_id).await;
+                            if let Some(p) = pool { db::confirm_position_status_for(p, squadron_id, strategy_name, leg.token_id.as_str()).await; }
+                        }
+                    }
                     if let Some(p) = pool { sync_dashboard(squadron_id, venue, p, positions, Some(lifecycle), starting, None, crate::venues::core::DashboardSync::PostFill).await; }
                     true
                 }
                 Err(e) => {
-                    if !note_unfunded_rejection(venue, &e, strategy_name, status_scope, &params.token_id).await {
+                    // The venue's funding status is noted whichever way the
+                    // entry failed, a half-filled pair included.
+                    let noted = note_unfunded_rejection(venue, &e, strategy_name, status_scope, &params.token_id).await;
+                    // The first leg traded and the second was refused. Guard
+                    // and track the traded leg paired to the missing one, so
+                    // the lifecycle's naked-leg pass re-hedges or flattens it.
+                    if let Some(naked) = e.downcast_ref::<crate::venues::core::FirstLegOnly>() {
+                        warn!("[{strategy_name}] pair entry half-filled: {naked}; guarding {} for the naked-leg repair", params.token_id);
+                        let first = naked.first.clone();
+                        if naked.may_still_work {
+                            // Possibly still working, its fill unknown: tracked
+                            // as a quote at the size placed, unconfirmed, so the
+                            // lifecycle sizes it by order id as the venue
+                            // reports it, and cancels it as stale [B74].
+                            let placed = Fill { filled: params.shares.round_dp(2), ..first.clone() };
+                            record_guard(squadron_id, positions, strategy_name, params, Some(&pp.token_id), &placed).await;
+                            lifecycle.track_pair_leg(&placed, strategy_name, params.order_type, Some(pp.token_id.clone())).await;
+                            record_entry(squadron_id, pool, scope, strategy_name, params, &placed).await;
+                        } else {
+                            record_guard(squadron_id, positions, strategy_name, params, Some(&pp.token_id), &first).await;
+                            // The venue stated the fill: confirmed now [B82].
+                            crate::venues::lifecycle::confirm_guard(positions, squadron_id, strategy_name, &params.token_id).await;
+                            lifecycle.track(&first, strategy_name, params.order_type, Some(pp.token_id.clone())).await;
+                            record_entry(squadron_id, pool, scope, strategy_name, params, &first).await;
+                            if let Some(p) = pool { db::confirm_position_status_for(p, squadron_id, strategy_name, params.token_id.as_str()).await; }
+                        }
+                        if let Some(p) = pool { sync_dashboard(squadron_id, venue, p, positions, Some(lifecycle), starting, None, crate::venues::core::DashboardSync::PostFill).await; }
+                        return true;
+                    }
+                    if !noted {
                         warn!("[{strategy_name}] atomic entry failed: {e}");
                     }
                     false
@@ -3286,6 +3389,62 @@ async fn dispatch_signal(
                 }
             }
             info!("🚪 [{strategy_name}] exit ({reason}): {} @ {:.4}", params.token_id, params.price);
+            // [NET] Both this loop's venues net YES against NO in one market,
+            // so a guard can outlive its holding: a pair the venue netted into
+            // cash waits for its booking, or a leg was partly netted. Selling
+            // past the holding opens the opposite leg. A live exit sells at
+            // most what the account holds on the leg, and nothing when it holds
+            // none (the netted-pair booking releases or shrinks the guard). A
+            // simulated exit sells the simulation's guard; an unread account
+            // sells the guard, as before.
+            // A netted-pair booking may have shrunk this leg's row since the
+            // last dash tick: the guard follows it before the sale is sized
+            // and split, or the remainder left on the row is overstated.
+            apply_netted_resizes(positions).await;
+            let capped_params;
+            let params: &OrderParams = if params.ghost_mode {
+                params
+            } else {
+                // Read fresh, not from the shared sweep cache: a resting quote
+                // that just filled from the feed must read as held.
+                match account_positions(venue).await {
+                    Ok(ps) => {
+                        let held = ps.iter().find(|p| p.market == params.token_id).map(|p| p.shares).unwrap_or_default();
+                        if held <= Decimal::ZERO {
+                            // No row behind the guard either (its write failed,
+                            // or this loop has no database): nothing will ever
+                            // book and release it, so it is released here.
+                            let row = match pool { Some(p) => db::live_open_position_exists(p, squadron_id, strategy_name, params.token_id.as_str()).await, None => Some(false) };
+                            if row == Some(false) {
+                                warn!("🧾 [{strategy_name}] exit ({reason}) on {}: the account holds none and no row records it — guard released, nothing sold", params.token_id);
+                                positions.lock().await.remove(&PositionKey::new(squadron_id, strategy_name, params.token_id.clone()));
+                                db::clear_held_zero_exit(params.token_id.as_str());
+                                return true;
+                            }
+                            let n = db::note_held_zero_exit(params.token_id.as_str());
+                            if n >= db::HELD_ZERO_WARN_AFTER && n % db::HELD_ZERO_WARN_AFTER == 0 {
+                                warn!("⚠️ [{strategy_name}] exit ({reason}) on {}: the account has held none on {n} exits in a row while a row records it — a wrong positions list, or a row nothing books; nothing sold", params.token_id);
+                            } else {
+                                info!("↩️ [{strategy_name}] exit ({reason}) on {}: the account holds none (netted or already sold) — nothing sold; the sweep books and releases it", params.token_id);
+                            }
+                            arm_exit_retry_backoff(strategy_name, params.token_id.as_str());
+                            return false;
+                        }
+                        db::clear_held_zero_exit(params.token_id.as_str());
+                        if held < params.shares {
+                            info!("↩️ [{strategy_name}] exit ({reason}) on {}: the account holds {held} of the {} signalled — selling {held}", params.token_id, params.shares);
+                            capped_params = OrderParams { shares: held, ..params.clone() };
+                            &capped_params
+                        } else {
+                            params
+                        }
+                    }
+                    Err(e) => {
+                        warn!("[{strategy_name}] exit ({reason}) on {}: positions read failed ({e}); selling the guard's size", params.token_id);
+                        params
+                    }
+                }
+            };
             // Snapshot the entry BEFORE the sell so the round-trip can be booked
             // to the tradelog — the position is dropped from the map below and
             // there is no second chance to read its cost basis.
@@ -3329,7 +3488,7 @@ async fn dispatch_signal(
             let split = crate::venues::core::split_partial_exit(entered.map(|(_, s, f)| (s, f)), exit_fill.filled);
             let booked = entered.map(|(avg, _, _)| (avg, split.sold, split.fee_sold));
             let kept = (split.remaining > Decimal::ZERO).then(|| (split.remaining, entered.map(|(_, _, f)| (f - split.fee_sold).max(Decimal::ZERO)).unwrap_or(Decimal::ZERO)));
-            record_round_trip(pool, scope, squadron_id, strategy_name, params, booked, exit_fill.fee, reason, kept).await;
+            record_round_trip(pool, scope, squadron_id, strategy_name, params, booked, exit_fill.price, exit_fill.fee, reason, kept).await;
             clear_exit_retry_backoff(strategy_name, params.token_id.as_str());
             let mut map = positions.lock().await;
             let key = PositionKey::new(squadron_id, strategy_name, params.token_id.clone());
@@ -3788,6 +3947,9 @@ async fn record_round_trip(
     params: &OrderParams,
     // (average entry, shares SOLD, entry fee's share of them).
     entered: Option<(Decimal, Decimal, Decimal)>,
+    // The sale's average price as the venue reported it; the limit stands in
+    // when the fill carries none.
+    exit_price: Decimal,
     exit_fee: Decimal,
     reason: &str,
     // What stays held after a partial sell: (shares, entry fee kept) [B78].
@@ -3805,8 +3967,9 @@ async fn record_round_trip(
     // per round trip on a mid-priced contract, against a 20% TP / 10% SL — so a
     // gross figure systematically flatters every trade. Measured over the five
     // round trips on 2026-08-10: gross −$0.07, fees −$1.05, actual −$1.12.
+    let exit_price = if exit_price > Decimal::ZERO { exit_price } else { params.price };
     let fees = entry_fee + exit_fee;
-    let gross = (params.price - avg_entry) * shares;
+    let gross = (exit_price - avg_entry) * shares;
     let pnl = gross - fees;
     if !fees.is_zero() {
         info!("🧾 [{strategy_name}] round trip {}: gross ${:.4} − fees ${:.4} (entry ${:.4} + exit ${:.4}) = ${:.4}",
@@ -3819,7 +3982,7 @@ async fn record_round_trip(
         params.market_name.clone(),
         side_label(params.token_id.as_str()).to_string(),
         avg_entry,
-        params.price,
+        exit_price,
         shares,
         pnl,
         reason.to_string(),
@@ -3827,7 +3990,7 @@ async fn record_round_trip(
     if let Some(p) = pool {
         match kept {
             Some((remaining, fee_kept)) => db::shrink_engine_position(p, squadron_id, strategy_name, params.token_id.as_str(), remaining, fee_kept).await,
-            None => db::close_open_position(p, strategy_name, params.token_id.as_str()).await,
+            None => db::close_open_position_for(p, squadron_id, strategy_name, params.token_id.as_str()).await,
         }
     }
 }
@@ -4707,6 +4870,16 @@ async fn pull_partner_after_lone_leg_exit(
     settle_lifecycle_reports(pool, lifecycle).await;
 }
 
+/// The account's positions read fresh (not the sweep cache), bounded: a
+/// stalled GET must not hold a sale (a stop included) until the watchdog. A
+/// timeout is a failed read, which the callers treat as before.
+async fn account_positions(venue: &KalshiVenue) -> anyhow::Result<Vec<crate::venues::core::Position>> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(super::POSITIONS_FETCH_TIMEOUT_SECS),
+        crate::venues::core::Execution::positions(venue),
+    ).await.map_err(|_| anyhow::anyhow!("positions read timed out after {}s", super::POSITIONS_FETCH_TIMEOUT_SECS))?
+}
+
 /// Drop map entries for tokens whose `open_positions` row the settlement
 /// sweep in `sync_dashboard` has just booked and deleted. The sweep is
 /// DB-only; the map is this loop's to keep honest, or a settle-held leg keeps
@@ -4716,6 +4889,15 @@ async fn release_swept_positions(positions: &Arc<Mutex<PositionMap>>) {
     let dead = db::release_swept_from_map(&mut *positions.lock().await);
     for k in dead {
         info!("🧾 Released {}'s in-memory position on {} — the settlement sweep booked and closed the row", k.strategy, k.market);
+    }
+    apply_netted_resizes(positions).await;
+}
+
+/// A netted pair booked part of a leg still held: the guard follows its row.
+/// Run on the dash tick, before each reconcile and before each exit is sized.
+async fn apply_netted_resizes(positions: &Arc<Mutex<PositionMap>>) {
+    for (k, shares) in db::apply_netted_guard_resizes(&mut *positions.lock().await) {
+        info!("🧾 {}'s guard on {} shrunk to {shares} — the rest was booked as a netted pair", k.strategy, k.market);
     }
 }
 

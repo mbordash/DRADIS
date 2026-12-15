@@ -348,10 +348,26 @@ pub fn min_order_shares() -> Decimal { dec!(5) }
 #[cfg(feature = "kalshi")]
 pub fn min_order_shares() -> Decimal { dec!(1) }
 
-/// Polymarket US trades whole contracts (`map_quantity` rounds a quantity and
-/// refuses one that rounds to zero); one is the smallest order.
+/// Polymarket US buys go out in whole contracts (`map_quantity` rounds them
+/// and refuses one that rounds to zero); one is the smallest order DRADIS
+/// sizes. The venue itself fills and holds fractions, and a fractional sell
+/// is sent as is.
 #[cfg(feature = "us_retail")]
 pub fn min_order_shares() -> Decimal { dec!(1) }
+
+/// The smallest holding an exit can sell, given the caller's own minimum
+/// `floor`. Polymarket US markets publish a `minimumTradeQty` of 0.01 or 1
+/// (68 and 132 of 200 active markets on 2026-12-15). On a 0.01 market a
+/// 1-contract buy has filled as 0.1 + 0.9 and a 0.1 sell was accepted, so a
+/// fractional holding is sellable there and is not dust; a 1 market trades
+/// whole contracts, so it holds none. Hence 0.01 on this venue. On the other
+/// venues the caller's floor stands.
+#[cfg(feature = "us_retail")]
+pub fn sellable_floor(_floor: Decimal) -> Decimal { dec!(0.01) }
+
+/// See the `us_retail` variant: elsewhere the caller's floor stands.
+#[cfg(not(feature = "us_retail"))]
+pub fn sellable_floor(floor: Decimal) -> Decimal { floor }
 
 /// The venue's own sports catalog for the line ledger.
 ///

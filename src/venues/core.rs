@@ -437,7 +437,7 @@ pub struct AllocationTarget {
 /// This is the input the shared `OrderLifecycle` manager consumes (alongside
 /// [`Position`]) to confirm fills, cancel stale legs, and re-hedge/flatten naked
 /// legs — uniformly across venues. Intl sources it from the CLOB user feed /
-/// open-orders query; US from `/v1/trading/orders`. The manager never learns
+/// open-orders query; US from its private order stream (`/v1/ws/private`). The manager never learns
 /// which scheme produced it.
 /// What a venue states about one of this engine's own orders when asked by id.
 /// Every field is what the venue SAID; nothing here is derived.
@@ -495,6 +495,32 @@ pub struct FillEvent {
     pub complete: bool,
 }
 
+/// The error [`Execution::place_atomic`] returns when, on a venue that places
+/// the two legs one after the other, the first leg traded and the second was
+/// refused. `first` is what the first leg filled, as the venue states it after
+/// its cancel. The caller guards that leg paired to the missing one, so the
+/// lifecycle's naked-leg pass re-hedges or flattens it; any other error from
+/// `place_atomic` means neither leg holds anything.
+#[derive(Debug, Clone)]
+pub struct FirstLegOnly {
+    pub first: Fill,
+    pub second_error: String,
+    /// The first leg's cancel failed or its fill could not be read, so the
+    /// order may still be working and `first.filled` is only a lower bound.
+    /// The caller tracks it as a working quote at the size placed, and the
+    /// lifecycle sizes it by order id as the venue reports it.
+    pub may_still_work: bool,
+}
+
+impl std::fmt::Display for FirstLegOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "second leg refused ({}) after first leg {} traded {} on {}",
+            self.second_error, self.first.order_id.0, self.first.filled, self.first.market)
+    }
+}
+
+impl std::error::Error for FirstLegOnly {}
+
 /// Receiver half of a venue's fan-out fill-event feed.
 ///
 /// A `broadcast` channel so multiple lifecycle consumers can observe the same
@@ -513,6 +539,8 @@ pub trait Execution: Send + Sync {
     async fn place_order(&self, intent: OrderIntent) -> Result<Fill>;
 
     /// Place two legs in a single round-trip (network-atomic, not engine-atomic).
+    /// A venue that places them one after the other cancels the first when the
+    /// second is refused, and returns [`FirstLegOnly`] if it had already traded.
     async fn place_atomic(&self, legs: [OrderIntent; 2]) -> Result<[Fill; 2]>;
 
     /// Cancel a resting order by id.
@@ -1228,3 +1256,4 @@ mod failed_collateral_read_tests {
         assert_ne!(collateral_after_failed_read(Some(dec!(51.86)), dec!(52.86)), dec!(0));
     }
 }
+

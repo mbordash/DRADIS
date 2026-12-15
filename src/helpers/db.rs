@@ -551,6 +551,24 @@ pub(crate) async fn init_schema(pool: &SqlitePool) -> Result<()> {
         "ALTER TABLE open_positions ADD COLUMN current_price TEXT"
     ).execute(pool).await;
 
+    // When a sale last shrank the row to what it still holds (RFC 3339). A
+    // sale booked before it is the part already sold, not this row's sale:
+    // the netted-pair pass matches sales from here, so a half-netted leg whose
+    // remainder was sold at the size the netted half left is still booked as
+    // a pair.
+    let _ = sqlx::query(
+        "ALTER TABLE open_positions ADD COLUMN resized_at TEXT"
+    ).execute(pool).await;
+
+    // Polymarket US labeled every `{slug}#short` leg "YES" until 2026-12-15:
+    // its side was read from the last dash-separated word, which on a suffixed
+    // id is `<word>#short`. The netted-pair pass needs the NO label to find a
+    // pair, so rows written before the fix are relabeled from the suffix that
+    // decides it now. Idempotent; the suffix is Polymarket US's alone.
+    let _ = sqlx::query(
+        "UPDATE open_positions SET side = 'NO' WHERE token_id LIKE '%#short' AND side = 'YES'"
+    ).execute(pool).await;
+
     // Share count as it stood before a chain read of ZERO overwrote it.
     //
     // A settled position vanishes from the chain, so the drift corrector writes
@@ -5156,10 +5174,10 @@ pub enum PairNetting {
 /// |-----------------|------------|-------|
 /// | kalshi          | Nets       | 2026-11-17: two Time Decay pairs (YES, then NO, 5.15 contracts each) left the account flat and paid the $0.03 spread in cash within 9 s of the second fill |
 /// | polymarket-intl | Separate   | each leg is its own token; a pair is held to resolution or merged by an explicit on-chain call |
-/// | polymarket-us   | Unobserved | the gateway reports a quantity per leg symbol; selling past a holding opens the opposite leg there (see `exit_claims`), but a bought pair has not been seen netted |
+/// | polymarket-us   | Nets       | 2026-12-15: 1 YES at 0.255 then 1 NO at 0.746 on one market; the market left the positions list and buying power moved by the spread less fees (-$0.021) within 3 s of the second fill. The gateway keeps one signed quantity per market |
 pub fn venue_pair_netting(venue: &str) -> PairNetting {
     match venue {
-        crate::state::KALSHI_VENUE => PairNetting::Nets,
+        crate::state::KALSHI_VENUE | crate::state::US_VENUE => PairNetting::Nets,
         crate::state::INTL_VENUE => PairNetting::Separate,
         _ => PairNetting::Unobserved,
     }
@@ -5213,6 +5231,43 @@ pub async fn close_open_position(
     .execute(pool)
     .await {
         error!("❌ DB close_open_position failed: {}", e);
+    }
+}
+
+/// Does a live (non-simulated) row exist for this squadron's strategy on
+/// `token_id`? `None` when the read failed, so a caller never takes a failed
+/// read for "no row".
+pub async fn live_open_position_exists(pool: &SqlitePool, squadron_id: &str, strategy: &str, token_id: &str) -> Option<bool> {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM open_positions WHERE (squadron_id = ? OR squadron_id = '') AND strategy = ? AND token_id = ? AND ghost_mode = 0"
+    )
+    .bind(squadron_id).bind(strategy).bind(token_id)
+    .fetch_one(pool).await
+    .ok()
+    .map(|n| n > 0)
+}
+
+/// [`close_open_position`] for one squadron's row only. Two squadrons can
+/// run the same viper on the same leg; closing by strategy and token alone
+/// deleted the other squadron's row too, whose holding was then re-adopted at
+/// the wallet's size.
+pub async fn close_open_position_for(
+    pool: &SqlitePool,
+    squadron_id: &str,
+    strategy: &str,
+    token_id: &str,
+) {
+    note_recent_exit(token_id);
+    if let Err(e) = sqlx::query(
+        // A row from before the squadron column holds '' and is this one's.
+        "DELETE FROM open_positions WHERE (squadron_id = ? OR squadron_id = '') AND strategy = ? AND token_id = ?"
+    )
+    .bind(squadron_id)
+    .bind(strategy)
+    .bind(token_id)
+    .execute(pool)
+    .await {
+        error!("❌ DB close_open_position_for failed: {}", e);
     }
 }
 
@@ -5320,11 +5375,16 @@ pub async fn market_has_matching_trade(pool: &SqlitePool, market: &str, side: &s
     // the sale is the one case this narrows; `adoption_allowed` holds such a
     // re-adoption off for `CHAIN_ADOPT_EXIT_GRACE_SECS` first.
     let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT shares FROM trades WHERE market = ? AND side = ? AND COALESCE(ghost, 0) = 0 AND ts >= ?",
+        "SELECT shares FROM trades WHERE market = ? AND side = ? AND COALESCE(ghost, 0) = 0 AND ts >= ? AND reason <> ?",
     )
         .bind(market)
         .bind(side)
         .bind(since.unwrap_or(""))
+        // A netted pair's own row is filed "YES" at the pair size: it is not a
+        // sale of either leg. A leg kept after a pair booking at that same size
+        // read it as its own sale and the next pair went unbooked (release
+        // review D1). Pair rows are matched by `netted_pair_booked_since`.
+        .bind(NETTED_PAIR_REASON)
         .fetch_all(pool)
         .await
         .unwrap_or_default();
@@ -6386,8 +6446,8 @@ pub async fn follow_account_holding(token_id: &str, held: Decimal, avg_price: De
 /// a second time.
 pub async fn shrink_engine_position(pool: &SqlitePool, squadron_id: &str, strategy: &str, token_id: &str, shares: Decimal, entry_fee: Decimal) {
     if let Err(e) = sqlx::query(
-        "UPDATE open_positions SET shares = ?, entry_fee = ? WHERE squadron_id = ? AND strategy = ? AND token_id = ? AND strategy <> 'ChainAdopted'"
-    ).bind(shares.to_string()).bind(entry_fee.to_string()).bind(squadron_id).bind(strategy).bind(token_id).execute(pool).await {
+        "UPDATE open_positions SET shares = ?, entry_fee = ?, resized_at = ? WHERE squadron_id = ? AND strategy = ? AND token_id = ? AND strategy <> 'ChainAdopted'"
+    ).bind(shares.to_string()).bind(entry_fee.to_string()).bind(Utc::now().to_rfc3339()).bind(squadron_id).bind(strategy).bind(token_id).execute(pool).await {
         error!("❌ DB shrink_engine_position failed for {token_id}: {e}");
     }
 }
@@ -6632,6 +6692,78 @@ pub fn release_swept_from_map(map: &mut crate::state::PositionMap) -> Vec<crate:
     for k in &dead { map.remove(k); }
     dead
 }
+
+/// A netted pair booked part of a leg the account still holds the rest of
+/// (`Leg::Keep` in [`book_venue_netted_pairs`]): the row now holds the rest,
+/// and the in-memory guard must too, or an exit sized from it would sell the
+/// netted contracts again. Keyed by (squadron, strategy, token) with the row's
+/// new size and fee and when; a blank squadron (a row from before squadrons
+/// were recorded) matches any. Drained as applied: only the owning loop holds
+/// the key. Unapplied entries age out with [`RELEASED_POSITION_TTL_SECS`].
+#[allow(clippy::type_complexity)]
+fn netted_guard_resizes() -> &'static std::sync::Mutex<std::collections::HashMap<(String, String, String), (Decimal, Decimal, DateTime<Utc>)>> {
+    static REG: OnceLock<std::sync::Mutex<std::collections::HashMap<(String, String, String), (Decimal, Decimal, DateTime<Utc>)>>> = OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn note_netted_guard_resize(squadron: &str, strategy: &str, token: &str, shares: Decimal, fee: Decimal) {
+    if let Ok(mut reg) = netted_guard_resizes().lock() {
+        let now = Utc::now();
+        reg.retain(|_, (_, _, t)| (now - *t).num_seconds() < RELEASED_POSITION_TTL_SECS);
+        reg.insert((squadron.to_string(), strategy.to_string(), token.to_string()), (shares, fee, now));
+    }
+}
+
+/// Shrink this loop's guards to what a netted-pair booking left on their
+/// rows, for guards opened at or before the booking. Returns the keys
+/// resized, with their new size.
+pub fn apply_netted_guard_resizes(map: &mut crate::state::PositionMap) -> Vec<(crate::state::PositionKey, Decimal)> {
+    let Ok(mut reg) = netted_guard_resizes().lock() else { return Vec::new() };
+    if reg.is_empty() { return Vec::new(); }
+    let mut done = Vec::new();
+    let mut applied = Vec::new();
+    for ((squadron, strategy, token), (shares, fee, at)) in reg.iter() {
+        for (k, p) in map.iter_mut() {
+            if (squadron.is_empty() || k.squadron == *squadron)
+                && k.strategy == *strategy && k.market.as_str() == token && p.opened_at <= *at
+            {
+                if *shares < p.shares {
+                    p.shares = *shares;
+                    p.entry_fee = (*fee).min(p.entry_fee).max(Decimal::ZERO);
+                    applied.push((k.clone(), *shares));
+                }
+                done.push((squadron.clone(), strategy.clone(), token.clone()));
+            }
+        }
+    }
+    for key in done { reg.remove(&key); }
+    applied
+}
+
+/// Consecutive exits on a token that found the account holding none while a
+/// row still records it. Usually a netted pair awaiting its booking, cleared
+/// within a sweep; a count that keeps climbing is a wrong positions list or a
+/// row nothing will book, and is raised to a warning.
+fn held_zero_counts() -> &'static std::sync::Mutex<std::collections::HashMap<String, u32>> {
+    static REG: OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> = OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Count one more held-zero exit on `token`; returns the new count.
+pub fn note_held_zero_exit(token: &str) -> u32 {
+    let Ok(mut reg) = held_zero_counts().lock() else { return 0 };
+    let n = reg.entry(token.to_string()).or_insert(0);
+    *n = n.saturating_add(1);
+    *n
+}
+
+/// The account holds `token` again, or its guard is gone: reset the count.
+pub fn clear_held_zero_exit(token: &str) {
+    if let Ok(mut reg) = held_zero_counts().lock() { reg.remove(token); }
+}
+
+/// How many held-zero exits in a row before it is a warning, and how often after.
+pub const HELD_ZERO_WARN_AFTER: u32 = 12;
 
 /// Tokens with an exit in flight right now, by whoever is selling: a trading
 /// loop's own exit arm or the Trade Log's Close Now (`api::server::manual_exit`).
@@ -6931,9 +7063,10 @@ pub async fn purge_stale_open_positions_with_holdings(
     // leg written down to a remainder is read below at its new size.
     let (netted, pair_wait) = book_venue_netted_pairs(pool, live_token_ids, held_sizes, working_orders, redeemable_marks, defer_tokens).await;
 
-    let rows: Vec<(i64, String, Option<String>, String, String, String, String, String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)> = match sqlx::query_as(
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(i64, String, Option<String>, String, String, String, String, String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String)> = match sqlx::query_as(
         "SELECT id, token_id, status, ts, strategy, market, side, entry_price, shares, current_price, entry_fee, settled_shares,
-                venue, market_class, underlying
+                venue, market_class, underlying, COALESCE(resized_at, ts)
            FROM open_positions WHERE ghost_mode = 0"
     )
     .fetch_all(pool)
@@ -6944,7 +7077,7 @@ pub async fn purge_stale_open_positions_with_holdings(
 
     let now = Utc::now();
     let mut purged = netted;
-    for (id, token_id, status, ts, strategy, market, side, entry_price, shares, current_price, entry_fee, settled_shares, row_venue, row_class, row_underlying) in rows {
+    for (id, token_id, status, ts, strategy, market, side, entry_price, shares, current_price, entry_fee, settled_shares, row_venue, row_class, row_underlying, sales_since) in rows {
         // File the booking as the position was filed. The row carries the
         // squadron's own scope; a chain-adopted row may not, in which case the
         // market's other ledger rows are asked before settling for the shard's venue.
@@ -7208,7 +7341,9 @@ pub async fn purge_stale_open_positions_with_holdings(
             let qty   = shares.parse::<Decimal>().unwrap_or(Decimal::ZERO);
             let exit  = current_price.as_deref().and_then(|s| s.parse::<Decimal>().ok());
             if entry > Decimal::ZERO && qty > Decimal::ZERO {
-                if market_has_matching_trade(pool, &market, &side, qty, Some(&ts)).await {
+                // Sales since the row's last resize: one booked before it was
+                // the part already sold, not the rest that left now.
+                if market_has_matching_trade(pool, &market, &side, qty, Some(&sales_since)).await {
                     // Already booked (strategy close or settlement) — don't double-count.
                 } else if strategy == "ArbitrageStrategy" && market_has_settled_arb_pair(pool, &market, qty).await {
                     // A leftover leg of a pair booked as one row (see the
@@ -7406,11 +7541,12 @@ async fn book_venue_netted_pairs(
     use std::collections::{BTreeMap, HashMap, HashSet};
     let _one_sweep = NETTED_PAIR_SWEEP.lock().await;
     let mut waiting: HashSet<String> = HashSet::new();
-    // id, squadron, strategy, market, side, token, entry, shares, entry_fee, venue, class, underlying, status, ts, current_price
-    type Row = (i64, Option<String>, String, String, String, String, String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String, Option<String>);
+    // id, squadron, strategy, market, side, token, entry, shares, entry_fee, venue, class, underlying, status, ts, current_price,
+    // sales_since (the row's last resize, else its open time)
+    type Row = (i64, Option<String>, String, String, String, String, String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, String, Option<String>, String);
     let rows: Vec<Row> = match sqlx::query_as(
         "SELECT id, squadron_id, strategy, market, side, token_id, entry_price, shares, entry_fee, venue, market_class, underlying,
-                status, ts, current_price
+                status, ts, current_price, COALESCE(resized_at, ts)
            FROM open_positions
           WHERE ghost_mode = 0 AND COALESCE(engine_attributed, 0) = 1
           ORDER BY id"
@@ -7453,8 +7589,8 @@ async fn book_venue_netted_pairs(
                 if let (Some(y), Some(n)) = (yes, no) {
                     if absent(y) && absent(n)
                         && !redeemable_marks.contains_key(&y.5) && !redeemable_marks.contains_key(&n.5)
-                        && !market_has_matching_trade(pool, &market, "YES", dec(&y.7), Some(&y.13)).await
-                        && !market_has_matching_trade(pool, &market, "NO", dec(&n.7), Some(&n.13)).await
+                        && !market_has_matching_trade(pool, &market, "YES", dec(&y.7), Some(&y.15)).await
+                        && !market_has_matching_trade(pool, &market, "NO", dec(&n.7), Some(&n.15)).await
                         && anomaly_warn_due(&warn_key)
                     {
                         warn!(
@@ -7511,8 +7647,12 @@ async fn book_venue_netted_pairs(
         let (yes_entry, no_entry) = (dec(&yes.6), dec(&no.6));
         let (yes_qty, no_qty) = (dec(&yes.7), dec(&no.7));
         // Legs whose own exits are booked are stale rows, not a netted pair.
-        if market_has_matching_trade(pool, &market, "YES", yes_qty, Some(&yes.13)).await
-            || market_has_matching_trade(pool, &market, "NO", no_qty, Some(&no.13)).await
+        // Since the row's last resize: a sale that shrank a leg to what it
+        // still holds was booked before it, at the size it left, and is not
+        // this row's sale (a half-netted leg's remainder sold, the other half
+        // still the pair's).
+        if market_has_matching_trade(pool, &market, "YES", yes_qty, Some(&yes.15)).await
+            || market_has_matching_trade(pool, &market, "NO", no_qty, Some(&no.15)).await
         {
             debug!("🧾 Netted pair: {} \"{}\" — a leg's sale is already booked; left to the per-row sweep", strategy, market);
             continue;
@@ -7526,16 +7666,18 @@ async fn book_venue_netted_pairs(
         let pairs = match (yes_absent, no_absent) {
             (true, true) => yes_qty.min(no_qty),
             (true, false) => match over_claim(&no.5) {
-                Some(over) if over >= config::MIN_ORDER_SHARES => yes_qty.min(over),
+                Some(over) if over >= crate::venues::sellable_floor(config::MIN_ORDER_SHARES) => yes_qty.min(over),
                 over => { debug!("🧾 Netted pair: {} \"{}\" — the held NO leg claims {:?} beyond the account; not a netted pair", strategy, market, over); continue; }
             },
             (false, true) => match over_claim(&yes.5) {
-                Some(over) if over >= config::MIN_ORDER_SHARES => no_qty.min(over),
+                Some(over) if over >= crate::venues::sellable_floor(config::MIN_ORDER_SHARES) => no_qty.min(over),
                 over => { debug!("🧾 Netted pair: {} \"{}\" — the held YES leg claims {:?} beyond the account; not a netted pair", strategy, market, over); continue; }
             },
             (false, false) => unreachable!("one leg is absent"),
         };
-        if pairs < config::MIN_ORDER_SHARES || yes_entry <= Decimal::ZERO || no_entry <= Decimal::ZERO {
+        // A pair as small as the venue trades is a pair: Polymarket US fills
+        // and nets fractions (`venues::sellable_floor`).
+        if pairs < crate::venues::sellable_floor(config::MIN_ORDER_SHARES) || yes_entry <= Decimal::ZERO || no_entry <= Decimal::ZERO {
             warn!("🧾 Netted pair: {} \"{}\" cannot be booked as a pair (pairs={} yes={} @ {} no={} @ {}) — its legs go to the per-row sweep",
                   strategy, market, pairs, yes_qty, yes_entry, no_qty, no_entry);
             continue;
@@ -7552,7 +7694,7 @@ async fn book_venue_netted_pairs(
             fees += pair_fee;
             plan.push((row, if !leg_absent && rest > Decimal::ZERO {
                 Leg::Keep(rest, rest_fee)
-            } else if leg_absent && rest >= config::MIN_ORDER_SHARES {
+            } else if leg_absent && rest >= crate::venues::sellable_floor(config::MIN_ORDER_SHARES) {
                 Leg::BookRest(rest, rest_fee)
             } else {
                 // Gone, with at most dust beyond the pair: its fee rides the pair row.
@@ -7574,6 +7716,7 @@ async fn book_venue_netted_pairs(
             Err(e) => { error!("❌ DB book_venue_netted_pairs could not open a transaction: {}", e); continue; }
         };
         let mut deleted: Vec<String> = Vec::new();
+        let mut kept_legs: Vec<(String, String, String, Decimal, Decimal)> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
         let outcome: Result<(), sqlx::Error> = async {
             if !already {
@@ -7583,12 +7726,14 @@ async fn book_venue_netted_pairs(
                 match leg {
                     Leg::Keep(rest, rest_fee) => {
                         // The account still holds this much: the row follows it.
-                        sqlx::query("UPDATE open_positions SET shares = ?, entry_fee = ? WHERE id = ?")
+                        sqlx::query("UPDATE open_positions SET shares = ?, entry_fee = ?, resized_at = ? WHERE id = ?")
                             .bind(rest.to_string())
                             .bind((*rest_fee > Decimal::ZERO).then(|| rest_fee.to_string()))
+                            .bind(&now_ts)
                             .bind(row.0)
                             .execute(&mut *tx).await?;
                         notes.push(format!("{} keeps {} held contracts", row.5, rest));
+                        kept_legs.push((row.1.clone().unwrap_or_default(), row.2.clone(), row.5.clone(), *rest, *rest_fee));
                     }
                     Leg::BookRest(rest, rest_fee) => {
                         // Gone beyond the pair: an off-strategy exit of the rest, in
@@ -7619,6 +7764,9 @@ async fn book_venue_netted_pairs(
                 closed += deleted.len();
                 for tok in &deleted {
                     release_if_no_live_row(pool, tok).await;
+                }
+                for (squadron, strat, tok, rest, rest_fee) in &kept_legs {
+                    note_netted_guard_resize(squadron, strat, tok, *rest, *rest_fee);
                 }
                 info!(
                     "🧾 Netted pair: {} \"{}\" — the venue netted {} YES @ {:.4} against {} NO @ {:.4} into cash: {} {} pair(s) at $1.00, pnl ${:.4} (fees ${:.4}){}{}",
@@ -10942,6 +11090,59 @@ mod reconcile_tests {
         assert!(released_positions_snapshot().contains_key(no), "the NO leg is released; the YES leg is still held");
     }
 
+    /// A pair of 2 whose NO leg filled 1: the account held 1 YES, the
+    /// remainder was sold (booked "YES 1") and the YES row shrunk to the 1 the
+    /// venue netted. That sale is the remainder's, not this row's: the pair is
+    /// still booked as a pair at $1.00, not the YES row dropped as sold and the
+    /// NO row booked alone.
+    #[tokio::test]
+    async fn a_half_netted_leg_whose_remainder_was_sold_still_books_the_pair() {
+        let pool = mem_pool().await;
+        let scope = TradeScope::crypto("kalshi", "kalshi", "btc");
+        let market = "Bitcoin price on Dec 14, 2026? — $90,000 or above";
+        let (yes, no) = ("KXBTCD-26DEC1410-T89999.99#yes", "KXBTCD-26DEC1410-T89999.99#no");
+        record_open_position_with_status(&pool, &scope, "btc-open", "ArbitrageStrategy", yes, market, "YES", dec!(0.45), dec!(2), false, "confirmed").await;
+        record_open_position_with_status(&pool, &scope, "btc-open", "ArbitrageStrategy", no, market, "NO", dec!(0.50), dec!(1), false, "confirmed").await;
+        // The remainder's sale, then the shrink, in the order the loops write them.
+        record_trade_db(&pool, &scope, Decimal::ZERO, "ArbitrageStrategy", market, "YES", dec!(0.45), dec!(0.40), dec!(1), dec!(-0.05), "Flattened naked leg", None).await;
+        shrink_engine_position(&pool, "btc-open", "ArbitrageStrategy", yes, dec!(1), Decimal::ZERO).await;
+        forget_confirmation(yes);
+        forget_confirmation(no);
+
+        assert_eq!(purge_stale_open_positions(&pool, &HashSet::new(), &HashMap::new(), &HashSet::new()).await, 2);
+        let rows: Vec<(String, String, String)> = sqlx::query_as("SELECT shares, pnl, reason FROM trades ORDER BY id").fetch_all(&pool).await.unwrap();
+        assert_eq!(rows.len(), 2, "the sale and the pair: {rows:?}");
+        assert_eq!((dec_of(&rows[1].0), dec_of(&rows[1].1), rows[1].2.as_str()), (dec!(1), dec!(0.05), NETTED_PAIR_REASON));
+    }
+
+    /// Release review D1: YES 2 / NO 1 nets 1 and the YES row is kept at 1;
+    /// the kept YES is re-paired and nets again. The first pair's row ("YES 1")
+    /// is not the kept leg's sale: the second pair is booked too.
+    #[tokio::test]
+    async fn a_kept_leg_re_paired_books_its_second_pair() {
+        let pool = mem_pool().await;
+        let scope = TradeScope::crypto("kalshi", "kalshi", "btc");
+        let market = "Bitcoin price on Dec 14, 2026? — $91,000 or above";
+        let (yes, no) = ("KXBTCD-26DEC1411-T90999.99#yes", "KXBTCD-26DEC1411-T90999.99#no");
+        record_open_position_with_status(&pool, &scope, "btc-open", "TimeDecayStrategy", yes, market, "YES", dec!(0.45), dec!(2), false, "confirmed").await;
+        record_open_position_with_status(&pool, &scope, "btc-open", "TimeDecayStrategy", no, market, "NO", dec!(0.50), dec!(1), false, "confirmed").await;
+        forget_confirmation(yes);
+        forget_confirmation(no);
+        let live: HashSet<String> = [yes.to_string()].into_iter().collect();
+        let held: HashMap<String, Decimal> = [(yes.to_string(), dec!(1))].into_iter().collect();
+        purge_stale_open_positions_with_holdings(&pool, &live, &held, &HashSet::new(), &HashMap::new(), &HashSet::new()).await;
+        // The NO bid fills the second contract; the venue nets it with the kept YES.
+        record_open_position_with_status(&pool, &scope, "btc-open", "TimeDecayStrategy", no, market, "NO", dec!(0.50), dec!(1), false, "confirmed").await;
+        forget_confirmation(yes);
+        forget_confirmation(no);
+        purge_stale_open_positions(&pool, &HashSet::new(), &HashMap::new(), &HashSet::new()).await;
+        let rows: Vec<(String, String, String)> = sqlx::query_as("SELECT shares, pnl, reason FROM trades ORDER BY id").fetch_all(&pool).await.unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for r in &rows {
+            assert_eq!((dec_of(&r.0), dec_of(&r.1), r.2.as_str()), (dec!(1), dec!(0.05), NETTED_PAIR_REASON), "{rows:?}");
+        }
+    }
+
     /// [B119] The NO quote filled 2 of 5 and still works for the rest; the venue
     /// netted those 2. Booking now would release the NO leg while its order
     /// keeps filling, so nothing is booked and both legs are waited on, and the
@@ -13068,5 +13269,54 @@ mod pnl_snapshot_index_tests {
             assert!(p.contains("idx_pnl_snapshots_ts"), "{sql}: {p}");
             assert!(!p.contains("SCAN pnl_snapshots") || p.contains("USING"), "{sql}: {p}");
         }
+    }
+}
+
+#[cfg(test)]
+mod pair_netting_table_tests {
+    use super::*;
+
+    /// Both one-signed-holding venues net a bought pair into cash; observed
+    /// live on Kalshi 2026-11-17 and on Polymarket US 2026-12-15.
+    #[test]
+    fn netting_venues_are_marked_as_netting() {
+        assert!(matches!(venue_pair_netting(crate::state::KALSHI_VENUE), PairNetting::Nets));
+        assert!(matches!(venue_pair_netting(crate::state::US_VENUE), PairNetting::Nets));
+        assert!(matches!(venue_pair_netting(crate::state::INTL_VENUE), PairNetting::Separate));
+        assert!(matches!(venue_pair_netting("some-new-venue"), PairNetting::Unobserved));
+    }
+}
+
+#[cfg(test)]
+mod netted_guard_resize_tests {
+    use super::*;
+    use crate::state::{Position, PositionKey, PositionMap};
+    use crate::venues::core::MarketId;
+    use rust_decimal_macros::dec;
+
+    fn guard(map: &mut PositionMap, squadron: &str, token: &str, shares: Decimal) {
+        map.insert(PositionKey::new(squadron, "ArbitrageStrategy", MarketId::new(token)), Position {
+            shares, avg_entry: dec!(0.40), opened_at: Utc::now() - chrono::Duration::seconds(5), close_time: None,
+            market_name: "m".into(), pair_token_id: MarketId::new(token), fill_confirmed_at: Some(Utc::now()),
+            paired_leg_token_id: None, entry_fee: dec!(0.10),
+        });
+    }
+
+    /// A partly netted leg's guard shrinks to its row, in its own squadron
+    /// only, once; a guard opened after the booking is a new position.
+    #[test]
+    fn a_partly_netted_leg_shrinks_its_guard_once() {
+        let tok = "resize-test-M#yes";
+        let mut mine = PositionMap::new();
+        let mut other = PositionMap::new();
+        guard(&mut mine, "sq-a", tok, dec!(10));
+        guard(&mut other, "sq-b", tok, dec!(10));
+        note_netted_guard_resize("sq-a", "ArbitrageStrategy", tok, dec!(6), dec!(0.06));
+        assert!(apply_netted_guard_resizes(&mut other).is_empty(), "another squadron's guard is untouched");
+        let done = apply_netted_guard_resizes(&mut mine);
+        assert_eq!(done.len(), 1);
+        let g = mine.get(&PositionKey::new("sq-a", "ArbitrageStrategy", MarketId::new(tok))).unwrap();
+        assert_eq!((g.shares, g.entry_fee), (dec!(6), dec!(0.06)));
+        assert!(apply_netted_guard_resizes(&mut mine).is_empty(), "applied once");
     }
 }

@@ -753,7 +753,7 @@ impl Strategy for ConvergenceStrategyImpl {
                 // FAK is the fallback for an ask that failed to rest.
                 if dc.convergence_resting_tp_enabled
                     && !soft_exit_cooldown_active
-                    && position.shares >= config::MIN_ORDER_SHARES
+                    && position.shares >= crate::venues::sellable_floor(config::MIN_ORDER_SHARES)
                 {
                     let maker_floor = crate::venues::entry_only_fee_pct(avg_entry)
                         * dc.convergence_tp_fee_margin_mult;

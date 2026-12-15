@@ -143,7 +143,7 @@ pub(crate) fn collateral_reading_is_shared(age: std::time::Duration) -> bool {
     age < std::time::Duration::from_secs(COLLATERAL_SHARED_SECS)
 }
 /// [E102] Bound on one shared positions read (`positions_shared`).
-const POSITIONS_FETCH_TIMEOUT_SECS: u64 = 5;
+pub(crate) const POSITIONS_FETCH_TIMEOUT_SECS: u64 = 5;
 
 /// Bound on one balance request. The cache lock is held across it so concurrent
 /// callers share a single reading; without a bound one stalled connection would

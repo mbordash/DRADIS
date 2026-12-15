@@ -21,13 +21,17 @@
 //! SDK, no EIP-712 — all crypto identity is the portal API key in [`auth::UsAuth`].
 //!
 //! ## Market identity
-//! The neutral [`MarketId`] carries the instrument **symbol**
-//! (e.g. `tec-nfl-sbw-2026-02-08-kc-yes`) — the id the positions feed, the WS
-//! streams, and the batched-order token arrays all use. The live API accepts
-//! symbol-addressed orders via `outcomeSide` + `action` (the older
-//! `market_slug` + `intent` pairing is no longer required), so the venue derives
-//! the outcome leg directly from the symbol with a pure mapping — no network
-//! catalog round-trip (decision D5).
+//! The neutral [`MarketId`] carries the market slug plus a leg suffix
+//! (`{slug}#long` / `{slug}#short`, see [`markets::leg_is_long`]). An order
+//! sends the bare slug as `marketSlug` and the leg as one `intent`
+//! (`ORDER_INTENT_BUY_LONG` and so on), the documented body the gateway
+//! accepted live on 2026-12-15; the `symbol` + `outcomeSide: "LONG"` body
+//! polymarket-us sent before 0.11 was refused with "Market not found". The leg
+//! comes from the suffix with a pure mapping, no catalog round-trip (D5).
+//!
+//! The create reply carries only the order id; fills are read back from
+//! `GET /v1/order/{id}`. There is no atomic multi-order call, so
+//! `place_atomic` places its legs one after the other.
 //!
 //! Spec: `docs/us_retail_api.md` + live-API order-routing/auth update.
 
@@ -49,8 +53,8 @@ use std::str::FromStr;
 use tracing::{debug, info, warn};
 
 use crate::venues::core::{
-    Execution, Fill, FillStream, MarketFacts, MarketId, OpenOrder, OrderId, OrderIntent, Position,
-    Side, TimeInForce,
+    Execution, Fill, FillStream, MarketFacts, MarketId, OpenOrder, OrderId, OrderIntent, OrderState,
+    Position, Side, TimeInForce,
 };
 
 use auth::UsAuth;
@@ -110,11 +114,11 @@ pub fn live_taker_fee_rate() -> Decimal {
 /// `fee_bps`: a market publishing less than the account's tier (none does
 /// today; the gateway publishes Tier 1 on every market) is gated at its own
 /// figure but booked at the tier, which overstates that fill's fee.
-fn taker_fee_for(intent: &OrderIntent, filled: Decimal) -> Decimal {
+fn taker_fee_for(intent: &OrderIntent, price: Decimal, filled: Decimal) -> Decimal {
     if intent.post_only || filled <= Decimal::ZERO {
         return Decimal::ZERO;
     }
-    crate::venues::taker_fee_per_share(intent.price) * filled
+    crate::venues::taker_fee_per_share(price) * filled
 }
 
 /// The custodial US retail venue (web2 auth, no signer).
@@ -717,17 +721,24 @@ impl UsRetailVenue {
         }
     }
 
-    /// US contracts trade in whole units; convert a neutral `Decimal` quantity to
-    /// the integer share count the gateway expects (rejecting non-positive sizes).
-    fn map_quantity(quantity: Decimal) -> Result<u64> {
-        let rounded = quantity.round();
-        let n = rounded
-            .to_u64()
-            .ok_or_else(|| anyhow!("US retail: invalid order quantity {quantity}"))?;
-        if n == 0 {
+    /// Contracts to send. A buy goes out in whole contracts, rounded down so it
+    /// never exceeds what the viper sized (and budgeted) for.
+    /// A sell goes out in 0.01 steps, the finest `minimumTradeQty` a market
+    /// publishes (see `venues::sellable_floor`), rounded toward zero so an exit
+    /// never asks for more than is held: the venue fills and holds fractions (a
+    /// 1-contract order has filled as 0.1 + 0.9) and accepted a 0.1 sell, live
+    /// 2026-12-15. On a whole-contract market the holding, and so the sell, is
+    /// whole.
+    /// Zero is refused.
+    fn map_quantity(quantity: Decimal, side: Side) -> Result<f64> {
+        let q = match side {
+            Side::Buy => quantity.trunc(),
+            Side::Sell => quantity.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::ToZero),
+        };
+        if q <= Decimal::ZERO {
             bail!("US retail: order quantity rounds to zero ({quantity})");
         }
-        Ok(n)
+        q.to_f64().ok_or_else(|| anyhow!("US retail: invalid order quantity {quantity}"))
     }
 
     /// Build the JSON order body for one neutral intent (pure — no network).
@@ -736,43 +747,95 @@ impl UsRetailVenue {
         // the only form the venue recognizes.
         let outcome_side = Self::outcome_side_from_symbol(intent.market.as_str())?;
         let symbol = markets::bare_symbol(intent.market.as_str()).to_string();
-        let quantity = Self::map_quantity(intent.quantity)?;
-        let expires_at = if matches!(intent.tif, TimeInForce::Gtd) && intent.expiration_secs > 0 {
-            Some((chrono::Utc::now().timestamp() as u64).saturating_add(intent.expiration_secs))
+        let quantity = Self::map_quantity(intent.quantity, intent.side)?;
+        // `goodTillTime` is documented as a string with no stated format; the
+        // order record reports it as an RFC 3339 instant, so that is what is
+        // sent. Not yet exercised against the live API.
+        let good_till_time = if matches!(intent.tif, TimeInForce::Gtd) && intent.expiration_secs > 0 {
+            let secs = i64::try_from(intent.expiration_secs).unwrap_or(i64::MAX);
+            Some((chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
         } else {
             None
         };
 
-        Ok(types::PlaceOrderRequest {
+        // DRADIS prices a leg in its own terms; the venue reads every order
+        // price on the YES book, so a short-leg price goes out as its complement.
+        let long = matches!(outcome_side, types::OrderSide::Long);
+        let wire_price = markets::yes_book_price(intent.price, long);
+        let mut req = types::PlaceOrderRequest::limit(
             symbol,
-            action: Self::map_action(intent.side),
-            outcome_side: outcome_side,
-            order_type: polymarket_us::types::OrderType::Limit,
-            price: types::Money {
-                value: intent.price.normalize().to_string(),
-                currency: "USD".to_string(),
-            },
+            types::OrderIntent::new(Self::map_action(intent.side), outcome_side),
+            wire_price.normalize().to_string(),
             quantity,
-            tif: Self::map_tif(intent.tif),
-            client_order_id: None,
-            post_only: intent.post_only,
-            expires_at,
-        })
+            Self::map_tif(intent.tif),
+        );
+        req.post_only = intent.post_only;
+        req.good_till_time = good_till_time;
+        Ok(req)
     }
 
-    /// POST a single prepared order and map the ack to a neutral `Fill`.
-    async fn submit_order(&self, intent: &OrderIntent) -> Result<Fill> {
+    /// POST a single prepared order, returning the venue's order id.
+    async fn create_order(&self, intent: &OrderIntent) -> Result<String> {
         let body = Self::build_order(intent)?;
-        let ack = self.client.orders().place(&body).await.context("order POST failed")?;
+        let ack = self.client.orders().create(&body).await.context("order POST failed")?;
+        Ok(ack.id)
+    }
 
-        let filled = resolve_filled(ack.filled_quantity, intent);
-        Ok(Fill {
-            order_id: OrderId(ack.order_id),
-            market: intent.market.clone(),
-            filled,
-            price: intent.price,
-            fee: taker_fee_for(intent, filled),
-        })
+    /// POST a single prepared order and book what the venue says it filled.
+    async fn submit_order(&self, intent: &OrderIntent) -> Result<Fill> {
+        let id = self.create_order(intent).await?;
+        Ok(self.confirmed_fill(id, intent).await)
+    }
+
+    /// What the venue says an order just placed has filled, at what price and
+    /// for what fee.
+    ///
+    /// The create reply carries only the order id, so the fill is read back
+    /// from `GET /v1/order/{id}`. An immediate order (FAK / FOK) is read until
+    /// the venue reports it done, for at most [`IMMEDIATE_FILL_POLLS`] reads; a
+    /// resting order is read once, which catches the part of a GTC that crossed
+    /// on arrival. An immediate order still working after the last read is
+    /// canceled and read once more, so nothing booked as done can trade later.
+    ///
+    /// The price is the venue's average fill price, in the leg's terms; the
+    /// limit stands in only before any fill. The fee is the commission the
+    /// venue states, zero included, or the fee schedule at the fill price when
+    /// no read states one. A read that fails throughout books zero: the lifecycle reconciler
+    /// adopts any fill the venue later shows, which is the honest direction
+    /// [B43, B73].
+    async fn confirmed_fill(&self, order_id: String, intent: &OrderIntent) -> Fill {
+        let immediate = matches!(intent.tif, TimeInForce::Fak | TimeInForce::Fok);
+        let reads = if immediate { IMMEDIATE_FILL_POLLS } else { 1 };
+        let mut last: Option<types::Order> = None;
+        let mut done = false;
+        for attempt in 0..reads {
+            if attempt > 0 {
+                tokio::time::sleep(IMMEDIATE_FILL_POLL_INTERVAL).await;
+            }
+            match self.client.orders().retrieve(&order_id).await {
+                Ok(order) => {
+                    done = !order.state.is_live();
+                    last = Some(order);
+                    if !immediate || done {
+                        break;
+                    }
+                }
+                Err(e) => warn!("US retail: fill read for order {order_id} failed: {e}"),
+            }
+        }
+        if immediate && !done {
+            let slug = markets::bare_symbol(intent.market.as_str()).to_string();
+            let what = if last.is_some() { "still working" } else { "unreadable" };
+            warn!("US retail: immediate order {order_id} {what} after {reads} reads; canceling it");
+            if let Err(e) = self.client.orders().cancel(&order_id, &types::CancelOrderParams { market_slug: Some(slug) }).await {
+                warn!("US retail: cancel of immediate order {order_id} failed: {e}");
+            }
+            match self.client.orders().retrieve(&order_id).await {
+                Ok(order) => last = Some(order),
+                Err(e) => warn!("US retail: final fill read for order {order_id} failed: {e}; booking the last stated fill"),
+            }
+        }
+        fill_of(order_id, intent, last.as_ref())
     }
 
     /// Fetch account balances (`GET /v1/account/balances`) and return the
@@ -798,24 +861,19 @@ impl UsRetailVenue {
     /// Kept independent from [`fetch_balances`] so a transient `5xx` here only
     /// affects the positions view (dashboard sync skips its reconcile/purge
     /// pass on error) and never the auth/collateral path.
-    async fn fetch_positions(&self) -> Result<Vec<types::UsPosition>> {
+    async fn fetch_positions(&self) -> Result<Vec<(String, types::UsPosition)>> {
         let pos_data = self
             .client
             .portfolio()
             .positions()
             .await
             .context("portfolio positions request failed")?;
-
-        let mut positions = Vec::new();
-        // Positions map might have entries; also check availablePositions array.
-        for (symbol, mut pos) in pos_data.positions {
-            if pos.symbol.is_empty() {
-                pos.symbol = symbol;
-            }
-            positions.push(pos);
+        // A missing holding reads as "not held" to the lifecycle and the
+        // dashboard sweep, so a partial list is an error, which both skip.
+        if !pos_data.eof && !pos_data.next_cursor.is_empty() {
+            bail!("US retail: positions span more than one page; refusing a partial list");
         }
-        positions.extend(pos_data.available_positions);
-        Ok(positions)
+        Ok(pos_data.positions.into_iter().collect())
     }
 }
 
@@ -829,48 +887,66 @@ impl Execution for UsRetailVenue {
 
     async fn place_atomic(&self, legs: [OrderIntent; 2]) -> Result<[Fill; 2]> {
         crate::helpers::migration::refuse_if_retired()?;
-        // Engine-atomic two-leg placement via `/v1/orders/batched` (atomic=true):
-        // the gateway places both legs or neither, eliminating the single-sided
-        // orphan risk that a network-parallel pair of single POSTs would carry.
+        // The venue has no atomic two-leg order. `/v1/orders/batched` is not
+        // one either: the documented request has no atomic flag and each
+        // order's outcome arrives on the order stream, not in the reply. So
+        // both legs are sent back to back, as on Kalshi, and only then read,
+        // keeping the gap between them to one round trip. A second leg the
+        // venue refuses cancels the first; a first leg that traded before that
+        // cancel, or that may still be working, is returned as `FirstLegOnly`,
+        // so the caller guards it for the lifecycle's naked-leg repair.
         let [a, b] = legs;
-        let body = types::BatchedOrderRequest {
-            orders: vec![Self::build_order(&a)?, Self::build_order(&b)?],
-            atomic: true,
-        };
-        let ack = self
-            .client
-            .orders()
-            .place_batch(&body)
-            .await
-            .context("batched order POST failed")?;
-        if ack.orders.len() != 2 {
-            bail!(
-                "US retail batched order: expected 2 acks, got {}",
-                ack.orders.len()
-            );
-        }
-
-        let to_fill = |ack: &types::PlaceOrderResponse, intent: &OrderIntent| {
-            let filled = resolve_filled(ack.filled_quantity, intent);
-            Fill {
-                order_id: OrderId(ack.order_id.clone()),
-                market: intent.market.clone(),
-                filled,
-                price: intent.price,
-                fee: taker_fee_for(intent, filled),
+        // Both bodies first: a leg the builder refuses never leaves the other
+        // on the book alone.
+        let (body_a, body_b) = (Self::build_order(&a)?, Self::build_order(&b)?);
+        let first_id = self.client.orders().create(&body_a).await.context("order POST failed")?.id;
+        match self.client.orders().create(&body_b).await.context("order POST failed").map(|r| r.id) {
+            Ok(second_id) => {
+                let first = self.confirmed_fill(first_id, &a).await;
+                let second = self.confirmed_fill(second_id, &b).await;
+                Ok([first, second])
             }
-        };
-        Ok([to_fill(&ack.orders[0], &a), to_fill(&ack.orders[1], &b)])
+            Err(e) => {
+                let slug = markets::bare_symbol(a.market.as_str()).to_string();
+                let mut may_still_work = false;
+                if let Err(ce) = self.client.orders().cancel(&first_id, &types::CancelOrderParams { market_slug: Some(slug) }).await {
+                    warn!("US retail: second leg failed and canceling first leg {first_id} failed too: {ce}");
+                    may_still_work = true;
+                }
+                let order = match self.client.orders().retrieve(&first_id).await {
+                    Ok(order) => {
+                        // A refused cancel on an order the venue says is done
+                        // leaves nothing working.
+                        if may_still_work && !order.state.is_live() {
+                            may_still_work = false;
+                        }
+                        Some(order)
+                    }
+                    Err(re) => {
+                        warn!("US retail: second leg failed and reading first leg {first_id} failed too: {re}; tracking it as possibly working");
+                        may_still_work = true;
+                        None
+                    }
+                };
+                let first = fill_of(first_id, &a, order.as_ref());
+                if first.filled > Decimal::ZERO || may_still_work {
+                    return Err(anyhow::Error::new(crate::venues::core::FirstLegOnly {
+                        first,
+                        second_error: format!("{e:#}"),
+                        may_still_work,
+                    }));
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Resting orders as the VENUE reports them.
     ///
-    /// Implemented against `polymarket-us` 0.8, where `GET /v1/orders/open` now
-    /// deserializes into a full `OpenOrder`. Before that the SDK typed the response
-    /// as the place-order acknowledgement, which carries no market, side or price,
-    /// so this venue inherited the trait default and reported nothing — and the
-    /// startup order sweep silently swept nothing while logging that the account
-    /// was clean.
+    /// Read from `GET /v1/orders/open`. Leg and direction come from each
+    /// order's intent and the price is converted from the YES book, so a
+    /// resting NO buy reads as a buy on `#short` at the NO price (verified live
+    /// 2026-12-15).
     ///
     /// Orders whose market or side cannot be resolved are SKIPPED rather than
     /// guessed at: this list drives cancellation, and a wrong market id would
@@ -889,18 +965,13 @@ impl Execution for UsRetailVenue {
             if o.id.is_empty() || o.market_slug.is_empty() {
                 continue;
             }
-            // DRADIS names a US leg `{slug}#long` / `{slug}#short`; the API reports
-            // the outcome as YES / NO. See `markets::leg_is_long`.
-            let leg = match o.outcome_side {
-                Some(types::OutcomeSide::Yes) => markets::LEG_LONG,
-                Some(types::OutcomeSide::No) => markets::LEG_SHORT,
-                _ => continue,
+            // DRADIS names a US leg `{slug}#long` / `{slug}#short`. Leg and
+            // direction come from the order's intent: its `side` is the YES-book
+            // direction, which reports a NO buy as a sell.
+            let Some((long, side)) = leg_and_side(o.intent) else {
+                continue;
             };
-            let side = match o.side {
-                Some(types::OrderSideDirection::Buy) => Side::Buy,
-                Some(types::OrderSideDirection::Sell) => Side::Sell,
-                _ => continue,
-            };
+            let leg = if long { markets::LEG_LONG } else { markets::LEG_SHORT };
             let tif = match o.tif {
                 Some(types::TimeInForce::GoodTillCancel) => TimeInForce::Gtc,
                 Some(types::TimeInForce::GoodTillDate) => TimeInForce::Gtd,
@@ -911,10 +982,12 @@ impl Execution for UsRetailVenue {
                 // it visible to `is_resting`, so the sweep can still cancel it.
                 _ => TimeInForce::Gtc,
             };
+            // The venue reports the YES-book price; DRADIS holds the leg's own.
             let price = o
                 .price
                 .as_ref()
                 .and_then(|p| Decimal::from_str(&p.value).ok())
+                .map(|yes| markets::yes_book_price(yes, long))
                 .unwrap_or(Decimal::ZERO);
 
             out.push(OpenOrder {
@@ -931,23 +1004,38 @@ impl Execution for UsRetailVenue {
         Ok(out)
     }
 
-    // `order_state` stays at the trait default (`Ok(None)`): the SDK's
-    // `orders().retrieve` deserializes `/v1/order/{id}` into the create-order
-    // response type, whose `filled_quantity` defaults to zero when the field
-    // is spelled otherwise, and a zero that was never stated would release a
-    // quote that had in fact traded. Until one live call has shown the shape,
-    // the lifecycle treats this venue as not reporting single orders: a
-    // vanished quote waits out the fill-feed grace and is then released for
-    // the account sweep [B74].
-
-    async fn cancel(&self, id: OrderId) -> Result<()> {
-        let ack = self
+    /// One order's fill and whether it still works, from `GET /v1/order/{id}`
+    /// (B74). polymarket-us 0.11 types this read from captured responses and
+    /// refuses a reply without its quantities or state, so a zero here is one
+    /// the venue stated. A state the SDK does not know reports `resting: None`.
+    async fn order_state(&self, id: &OrderId) -> Result<Option<OrderState>> {
+        let order = self
             .client
             .orders()
-            .cancel_trading(&id.0)
+            .retrieve(&id.0)
             .await
-            .context("cancel DELETE failed")?;
-        debug!("US retail: order {} → {}", ack.order_id, ack.status);
+            .with_context(|| format!("order GET failed for {}", id.0))?;
+        Ok(Some(order_state_of(&order)))
+    }
+
+    /// Cancel by id. The order is read first for its market slug, which the
+    /// documented cancel body names and the one live cancel sent (2026-12-15);
+    /// when that read fails the cancel goes without it, which the API documents
+    /// as optional.
+    async fn cancel(&self, id: OrderId) -> Result<()> {
+        let market_slug = match self.client.orders().retrieve(&id.0).await {
+            Ok(order) => Some(order.market_slug),
+            Err(e) => {
+                warn!("US retail: cancel {}: order read failed ({e}); canceling without its market", id.0);
+                None
+            }
+        };
+        self.client
+            .orders()
+            .cancel(&id.0, &types::CancelOrderParams { market_slug })
+            .await
+            .context("cancel POST failed")?;
+        debug!("US retail: cancel accepted for order {}", id.0);
         Ok(())
     }
 
@@ -959,19 +1047,7 @@ impl Execution for UsRetailVenue {
 
     async fn positions(&self) -> Result<Vec<Position>> {
         let raw = self.fetch_positions().await?;
-        let mut out = Vec::with_capacity(raw.len());
-        for p in raw {
-            if p.quantity == 0 {
-                continue;
-            }
-            let avg_price = Decimal::from_str(p.avg_entry_price.trim()).unwrap_or(Decimal::ZERO);
-            out.push(Position {
-                market: MarketId::new(p.symbol),
-                shares: Decimal::from(p.quantity),
-                avg_price,
-            });
-        }
-        Ok(out)
+        Ok(raw.iter().filter_map(|(slug, p)| position_of(slug, p)).collect())
     }
 
     fn subscribe_fills(&self) -> Option<FillStream> {
@@ -1034,14 +1110,10 @@ impl Execution for UsRetailVenue {
             _ => None,
         };
 
-        // The legs are INSTRUMENT SYMBOLS from the record, not `{slug}#long`.
-        //
-        // A live symbol ends in the outcome (`...-kc-yes`); the `#long`/`#short`
-        // form is DRADIS's own synthetic id, used by the sports board lane. An
-        // order against the synthetic id would name a symbol the venue does not
-        // know. `pair_markets` is the one place that derives legs from
-        // `marketSides[].instrument.symbol`, so it is reused rather than
-        // re-derived here and left to drift from it.
+        // The legs are the ids `pair_markets` derives (`{slug}#long` /
+        // `{slug}#short` from `marketSides`), the same ids orders, positions and
+        // fill events use. It is the one place that derives them, so it is
+        // reused rather than re-derived here and left to drift from it.
         //
         // `close_time` comes from the pair too, which parses `endDate` — the
         // SETTLEMENT date on this venue, and for a game market that can fall well
@@ -1149,20 +1221,89 @@ impl UsRetailVenue {
     }
 }
 
-/// Resolve a venue-acknowledged fill quantity: what the ack says, never more.
-///
-/// Resting (`Gtc`/`Gtd`) orders report their **real** filled amount (0 = still
-/// resting on the book) so the US lifecycle reconciler confirms the actual fill
-/// later from the positions endpoint, never fabricating one. Immediate
-/// (`Fak`/`Fok`) acks report the same figure: an ack of zero used to fall back
-/// to the requested size on the argument that a 2xx on an immediate order means
-/// it took liquidity, which is not true of a fill-or-kill that was killed, and
-/// is exactly what booked an unfilled Close Now as a full exit ([B73]). If the
-/// gateway ever acks a filled immediate order with a zero quantity, the trader
-/// books nothing and the reconciler adopts the position from the venue, which
-/// is the honest direction (`#[B43]`).
-fn resolve_filled(filled_quantity: u64, _intent: &OrderIntent) -> Decimal {
-    Decimal::from(filled_quantity)
+/// Reads of an immediate (FAK/FOK) order's fill before giving up on it
+/// reaching a final state, and the pause between them.
+const IMMEDIATE_FILL_POLLS: usize = 6;
+const IMMEDIATE_FILL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Contracts the venue states an order has filled: its `cumQuantity`, never
+/// the requested size. Resting and killed orders alike report what they
+/// traded, zero included, so nothing is fabricated [B43, B73].
+fn filled_of(order: &types::Order) -> Decimal {
+    Decimal::try_from(order.cum_quantity).unwrap_or(Decimal::ZERO).max(Decimal::ZERO)
+}
+
+/// The [`Fill`] booked for an order from its last read: the stated fill,
+/// the venue's average price converted into the leg's terms, and the
+/// commission it states it collected. Without a read, or before any fill, the limit
+/// price stands in and nothing is filled.
+fn fill_of(order_id: String, intent: &OrderIntent, order: Option<&types::Order>) -> Fill {
+    let money = |m: &Option<types::Money>| {
+        m.as_ref().and_then(|m| Decimal::from_str(m.value.trim()).ok()).filter(|v| *v > Decimal::ZERO)
+    };
+    let filled = order.map(filled_of).unwrap_or(Decimal::ZERO);
+    // The leg the order was built for, read the way `build_order` reads it.
+    let long = !matches!(
+        UsRetailVenue::outcome_side_from_symbol(intent.market.as_str()),
+        Ok(types::OrderSide::Short)
+    );
+    let price = order
+        .filter(|_| filled > Decimal::ZERO)
+        .and_then(|o| money(&o.avg_px))
+        .map(|yes| markets::yes_book_price(yes, long))
+        .unwrap_or(intent.price);
+    // The venue's stated commission is what it charged, zero included: on
+    // 2026-12-15 an order stating $0.0000 moved buying power by exactly its
+    // cost. The fee schedule stands in only when the order states none.
+    let stated_fee = order
+        .and_then(|o| o.commission_notional_total_collected.as_ref())
+        .and_then(|m| Decimal::from_str(m.value.trim()).ok());
+    let fee = stated_fee.unwrap_or_else(|| taker_fee_for(intent, price, filled));
+    Fill { order_id: OrderId(order_id), market: intent.market.clone(), filled, price, fee }
+}
+
+/// The venue-neutral view of one order: its stated fill, and whether it can
+/// still trade. A state the SDK does not recognize is `resting: None`, so the
+/// lifecycle waits rather than treating an unknown order as gone.
+fn order_state_of(order: &types::Order) -> OrderState {
+    let resting = match order.state {
+        types::OrderState::Unknown => None,
+        state => Some(state.is_live()),
+    };
+    OrderState { filled: Some(filled_of(order)), resting }
+}
+
+/// An order's leg (`true` for long/YES) and its own direction, from its
+/// intent. The order's `side` cannot stand in: it is the YES-book direction,
+/// which reports a NO buy as a sell. `None` without a known intent.
+pub(crate) fn leg_and_side(intent: Option<types::OrderIntent>) -> Option<(bool, Side)> {
+    use types::OrderIntent as I;
+    match intent? {
+        I::BuyLong => Some((true, Side::Buy)),
+        I::SellLong => Some((true, Side::Sell)),
+        I::BuyShort => Some((false, Side::Buy)),
+        I::SellShort => Some((false, Side::Sell)),
+        _ => None,
+    }
+}
+
+/// One venue holding as a leg position. The venue reports a single signed
+/// quantity per market (positive YES, negative NO, verified live 2026-12-15),
+/// which becomes `{slug}#long` or `{slug}#short`, the ids guards are keyed by.
+/// The average price is the venue's `avgPx`, already in the held leg's terms,
+/// falling back to cost over size. A flat market is `None`.
+fn position_of(slug: &str, p: &types::UsPosition) -> Option<Position> {
+    let shares = Decimal::try_from(p.contracts()).ok()?;
+    if shares <= Decimal::ZERO {
+        return None;
+    }
+    let leg = if p.net_position > 0.0 { markets::LEG_LONG } else { markets::LEG_SHORT };
+    let money = |m: &Option<types::Money>| m.as_ref().and_then(|m| Decimal::from_str(m.value.trim()).ok());
+    let avg_price = money(&p.avg_px)
+        .filter(|px| *px > Decimal::ZERO)
+        .or_else(|| money(&p.cost).map(|cost| cost / shares))
+        .unwrap_or(Decimal::ZERO);
+    Some(Position { market: MarketId::new(format!("{slug}{leg}")), shares, avg_price })
 }
 
 #[cfg(test)]
@@ -1281,8 +1422,8 @@ mod tests {
             is_neg_risk: false,
         };
         let req = UsRetailVenue::build_order(&intent).expect("order must build");
-        assert_eq!(req.symbol, base, "leg suffix leaked onto the wire");
-        assert_eq!(req.outcome_side, polymarket_us::types::OrderSide::Short);
+        assert_eq!(req.market_slug, base, "leg suffix leaked onto the wire");
+        assert_eq!(req.intent, polymarket_us::types::OrderIntent::BuyShort);
     }
 
     /// The fee booked on a fill is the published schedule, `Θ · p · (1 − p)`
@@ -1307,14 +1448,14 @@ mod tests {
         };
         // At the default rate, Tier 1 (0.095): Θ · p · (1 − p) per share.
         assert_eq!(crate::config::US_TAKER_FEE_RATE, dec!(0.095));
-        assert_eq!(taker_fee_for(&intent(dec!(0.50), false), dec!(100)), dec!(2.375));
-        assert_eq!(taker_fee_for(&intent(dec!(0.10), false), dec!(1000)), dec!(8.55));
-        assert_eq!(taker_fee_for(&intent(dec!(0.65), false), dec!(1000)), dec!(21.6125));
+        assert_eq!(taker_fee_for(&intent(dec!(0.50), false), dec!(0.50), dec!(100)), dec!(2.375));
+        assert_eq!(taker_fee_for(&intent(dec!(0.10), false), dec!(0.10), dec!(1000)), dec!(8.55));
+        assert_eq!(taker_fee_for(&intent(dec!(0.65), false), dec!(0.65), dec!(1000)), dec!(21.6125));
         // A post-only order never crosses: no fee (it is paid a rebate instead).
-        assert_eq!(taker_fee_for(&intent(dec!(0.50), true), dec!(100)), Decimal::ZERO);
+        assert_eq!(taker_fee_for(&intent(dec!(0.50), true), dec!(0.50), dec!(100)), Decimal::ZERO);
         // Nothing filled, nothing charged — a rested GTC pays on its later
         // maker fills nothing either.
-        assert_eq!(taker_fee_for(&intent(dec!(0.50), false), Decimal::ZERO), Decimal::ZERO);
+        assert_eq!(taker_fee_for(&intent(dec!(0.50), false), dec!(0.50), Decimal::ZERO), Decimal::ZERO);
     }
 
     #[test]
@@ -1332,91 +1473,206 @@ mod tests {
     }
 
     #[test]
-    fn quantity_rounds_and_rejects_zero() {
+    fn buys_are_whole_and_sells_keep_fractions() {
         use rust_decimal_macros::dec;
-        assert_eq!(UsRetailVenue::map_quantity(dec!(100)).unwrap(), 100);
-        assert_eq!(UsRetailVenue::map_quantity(dec!(99.6)).unwrap(), 100);
-        assert!(UsRetailVenue::map_quantity(dec!(0)).is_err());
-        assert!(UsRetailVenue::map_quantity(dec!(0.2)).is_err());
+        let (buy, sell) = (Side::Buy, Side::Sell);
+        // Buys: whole contracts.
+        assert_eq!(UsRetailVenue::map_quantity(dec!(100), buy).unwrap(), 100.0);
+        assert_eq!(UsRetailVenue::map_quantity(dec!(99.6), buy).unwrap(), 99.0);
+        assert_eq!(UsRetailVenue::map_quantity(dec!(1.5), buy).unwrap(), 1.0);
+        assert!(UsRetailVenue::map_quantity(dec!(0.6), buy).is_err());
+        // Sells: the venue's 0.01 steps, rounded toward zero.
+        assert_eq!(UsRetailVenue::map_quantity(dec!(0.1), sell).unwrap(), 0.1);
+        assert_eq!(UsRetailVenue::map_quantity(dec!(0.1299), sell).unwrap(), 0.12);
+        assert!(UsRetailVenue::map_quantity(dec!(0.0099), sell).is_err());
+        assert!(UsRetailVenue::map_quantity(dec!(0), sell).is_err());
     }
 
+    /// The body the gateway accepted on 2026-12-15 (order EB04ESTG16T5), as
+    /// polymarket-us 0.11 sends it: `marketSlug` and one `intent`, where the
+    /// SDK used to send `symbol` and `outcomeSide: "LONG"` and every order was
+    /// refused with "Market not found".
     #[test]
-    fn build_order_produces_symbol_addressed_body() {
+    fn build_order_produces_the_documented_body() {
         use rust_decimal_macros::dec;
         let intent = OrderIntent {
-            market: MarketId::new("tec-nfl-sbw-2026-02-08-kc-yes"),
+            market: MarketId::new("cpc-btc-above-wk-2026-12-18-53000#long"),
             side: Side::Buy,
-            quantity: dec!(100),
-            price: dec!(0.55),
+            quantity: dec!(1),
+            price: dec!(0.02),
             tif: TimeInForce::Gtc,
-            post_only: true,
+            post_only: false,
             expiration_secs: 0,
             is_neg_risk: false,
             fee_bps: 0,
         };
         let body = UsRetailVenue::build_order(&intent).unwrap();
-        assert_eq!(body.symbol, "tec-nfl-sbw-2026-02-08-kc-yes");
-        assert_eq!(body.action, sdk::OrderAction::Buy);
-        assert_eq!(body.outcome_side, sdk::OrderSide::Long);
-        assert_eq!(body.order_type, sdk::OrderType::Limit);
-        assert_eq!(body.quantity, 100);
-        assert_eq!(body.price.value, "0.55");
-        assert!(body.post_only);
-        assert!(body.expires_at.is_none());
+        assert_eq!(
+            serde_json::to_value(&body).unwrap(),
+            serde_json::json!({
+                "marketSlug": "cpc-btc-above-wk-2026-12-18-53000",
+                "intent": "ORDER_INTENT_BUY_LONG",
+                "type": "ORDER_TYPE_LIMIT",
+                "price": {"value": "0.02", "currency": "USD"},
+                "quantity": 1.0,
+                "tif": "TIME_IN_FORCE_GOOD_TILL_CANCEL",
+            })
+        );
     }
 
     #[test]
-    fn batched_pair_serializes_atomic_with_two_legs() {
+    fn post_only_and_expiry_use_the_documented_fields() {
         use rust_decimal_macros::dec;
-        let mk = |sym: &str, px| OrderIntent {
-            market: MarketId::new(sym),
-            side: Side::Buy,
+        let intent = OrderIntent {
+            market: MarketId::new("game-yes#short"),
+            side: Side::Sell,
             quantity: dec!(10),
-            price: px,
-            tif: TimeInForce::Fok,
-            post_only: false,
-            expiration_secs: 0,
+            price: dec!(0.55),
+            tif: TimeInForce::Gtd,
+            post_only: true,
+            expiration_secs: 600,
             is_neg_risk: false,
             fee_bps: 0,
         };
-        let body = types::BatchedOrderRequest {
-            orders: vec![
-                UsRetailVenue::build_order(&mk("game-yes", dec!(0.55))).unwrap(),
-                UsRetailVenue::build_order(&mk("game-no", dec!(0.42))).unwrap(),
-            ],
-            atomic: true,
-        };
-        let json = serde_json::to_value(&body).unwrap();
-        assert_eq!(json["atomic"], true);
-        assert_eq!(json["orders"].as_array().unwrap().len(), 2);
-        assert_eq!(json["orders"][0]["outcomeSide"], "LONG");
-        assert_eq!(json["orders"][1]["outcomeSide"], "SHORT");
+        let v = serde_json::to_value(UsRetailVenue::build_order(&intent).unwrap()).unwrap();
+        assert_eq!(v["intent"], "ORDER_INTENT_SELL_SHORT");
+        assert_eq!(v["participateDontInitiate"], true);
+        assert_eq!(v["tif"], "TIME_IN_FORCE_GOOD_TILL_DATE");
+        let gtt = v["goodTillTime"].as_str().expect("expiry sent");
+        let at = chrono::DateTime::parse_from_rfc3339(gtt).expect("RFC 3339");
+        let ahead = at.timestamp() - chrono::Utc::now().timestamp();
+        assert!((590..=610).contains(&ahead), "expiry {ahead}s ahead");
+        // No expiry without GTD.
+        let gtc = OrderIntent { tif: TimeInForce::Gtc, ..intent };
+        let v = serde_json::to_value(UsRetailVenue::build_order(&gtc).unwrap()).unwrap();
+        assert!(v.get("goodTillTime").is_none());
+    }
+
+    /// An order as `GET /v1/order/{id}` returns it, trimmed to the fields the
+    /// SDK requires (shape from the 2026-12-15 captures).
+    fn order(state: &str, cum: f64, leaves: f64) -> types::Order {
+        serde_json::from_value(serde_json::json!({
+            "id": "EB04ESTG16T5",
+            "marketSlug": "cpc-btc-above-wk-2026-12-18-53000",
+            "state": state,
+            "quantity": 1,
+            "cumQuantity": cum,
+            "leavesQuantity": leaves,
+        }))
+        .unwrap()
     }
 
     #[test]
-    fn resting_orders_never_fabricate_fills() {
+    fn a_fill_is_what_the_venue_states_never_the_requested_size() {
         use rust_decimal_macros::dec;
-        let intent = |tif| OrderIntent {
-            market: MarketId::new("game-yes"),
-            side: Side::Buy,
-            quantity: dec!(100),
-            price: dec!(0.55),
-            tif,
+        // Resting, untouched: zero, not the size asked for.
+        assert_eq!(filled_of(&order("ORDER_STATE_NEW", 0.0, 1.0)), dec!(0));
+        // Killed fill-or-kill: zero [B73].
+        assert_eq!(filled_of(&order("ORDER_STATE_CANCELED", 0.0, 0.0)), dec!(0));
+        // Filled, and partially filled, as stated.
+        assert_eq!(filled_of(&order("ORDER_STATE_FILLED", 1.0, 0.0)), dec!(1));
+        assert_eq!(filled_of(&order("ORDER_STATE_PARTIALLY_FILLED", 0.4, 0.6)), dec!(0.4));
+    }
+
+    /// Every order price is on the YES book, NO orders included (verified
+    /// live 2026-12-15): a short-leg price goes out as its complement.
+    #[test]
+    fn a_short_leg_order_is_priced_on_the_yes_book() {
+        use rust_decimal_macros::dec;
+        let intent = |market: &str, side| OrderIntent {
+            market: MarketId::new(market),
+            side,
+            quantity: dec!(1),
+            price: dec!(0.03),
+            tif: TimeInForce::Fak,
             post_only: false,
             expiration_secs: 0,
             is_neg_risk: false,
             fee_bps: 0,
         };
-        // Resting (GTC/GTD) acks reporting 0 filled stay 0 — no fabricated fill.
-        assert_eq!(resolve_filled(0, &intent(TimeInForce::Gtc)), dec!(0));
-        assert_eq!(resolve_filled(0, &intent(TimeInForce::Gtd)), dec!(0));
-        // Resting partial fill is reported as-is.
-        assert_eq!(resolve_filled(40, &intent(TimeInForce::Gtc)), dec!(40));
-        // Immediate (FAK/FOK) acks report what the venue says, zero included:
-        // a killed fill-or-kill sold nothing, whatever size it asked for [B73].
-        assert_eq!(resolve_filled(0, &intent(TimeInForce::Fok)), dec!(0));
-        assert_eq!(resolve_filled(0, &intent(TimeInForce::Fak)), dec!(0));
-        assert_eq!(resolve_filled(25, &intent(TimeInForce::Fak)), dec!(25));
+        let v = serde_json::to_value(UsRetailVenue::build_order(&intent("m#short", Side::Buy)).unwrap()).unwrap();
+        assert_eq!((v["intent"].as_str(), v["price"]["value"].as_str()), (Some("ORDER_INTENT_BUY_SHORT"), Some("0.97")));
+        let v = serde_json::to_value(UsRetailVenue::build_order(&intent("m#short", Side::Sell)).unwrap()).unwrap();
+        assert_eq!((v["intent"].as_str(), v["price"]["value"].as_str()), (Some("ORDER_INTENT_SELL_SHORT"), Some("0.97")));
+        let v = serde_json::to_value(UsRetailVenue::build_order(&intent("m#long", Side::Buy)).unwrap()).unwrap();
+        assert_eq!(v["price"]["value"], "0.03");
+    }
+
+    /// Books the venue's average price, in the leg's terms, never the limit.
+    #[test]
+    fn a_fill_is_booked_at_the_venue_price() {
+        use rust_decimal_macros::dec;
+        let order = |intent: &str, cum: &str, avg: &str, fee: &str| -> types::Order {
+            serde_json::from_value(serde_json::json!({
+                "id": "X", "marketSlug": "m", "state": "ORDER_STATE_FILLED", "intent": intent,
+                "quantity": 1, "cumQuantity": cum.parse::<f64>().unwrap(), "leavesQuantity": 0,
+                "avgPx": {"value": avg, "currency": "USD"},
+                "commissionNotionalTotalCollected": {"value": fee, "currency": "USD"},
+            })).unwrap()
+        };
+        let intent = |market: &str, price| OrderIntent {
+            market: MarketId::new(market), side: Side::Buy, quantity: dec!(1), price,
+            tif: TimeInForce::Fak, post_only: false, expiration_secs: 0, is_neg_risk: false, fee_bps: 0,
+        };
+        // YES bought under the limit: the fill price, and the venue's stated
+        // zero commission (verified against buying power 2026-12-15).
+        let f = fill_of("X".into(), &intent("m#long", dec!(0.60)), Some(&order("ORDER_INTENT_BUY_LONG", "1", "0.5200", "0.0000")));
+        assert_eq!((f.filled, f.price, f.fee), (dec!(1), dec!(0.52), Decimal::ZERO));
+        // NO: the venue's YES-side 0.97 is a NO price of 0.03; its stated fee wins.
+        let f = fill_of("X".into(), &intent("m#short", dec!(0.05)), Some(&order("ORDER_INTENT_BUY_SHORT", "1", "0.9700", "0.0030")));
+        assert_eq!((f.price, f.fee), (dec!(0.03), dec!(0.003)));
+        // Nothing read: nothing filled, at the limit.
+        let f = fill_of("X".into(), &intent("m#long", dec!(0.60)), None);
+        assert_eq!((f.filled, f.price, f.fee), (Decimal::ZERO, dec!(0.60), Decimal::ZERO));
+    }
+
+    #[test]
+    fn an_order_reads_its_leg_and_direction_from_its_intent() {
+        use types::OrderIntent as I;
+        assert_eq!(leg_and_side(Some(I::BuyLong)), Some((true, Side::Buy)));
+        assert_eq!(leg_and_side(Some(I::SellLong)), Some((true, Side::Sell)));
+        assert_eq!(leg_and_side(Some(I::BuyShort)), Some((false, Side::Buy)));
+        assert_eq!(leg_and_side(Some(I::SellShort)), Some((false, Side::Sell)));
+        assert_eq!(leg_and_side(Some(I::Unknown)), None);
+        assert_eq!(leg_and_side(None), None);
+    }
+
+    /// Captured live 2026-12-15: 2 YES on one market, 1 NO on another.
+    #[test]
+    fn venue_holdings_become_leg_positions() {
+        use rust_decimal_macros::dec;
+        let page: types::PortfolioPositionsResponse =
+            serde_json::from_str(include_str!("testdata/us_positions_long_and_short.json")).unwrap();
+        let mut got: Vec<Position> = page.positions.iter().filter_map(|(slug, p)| position_of(slug, p)).collect();
+        got.sort_by(|a, b| a.market.as_str().cmp(b.market.as_str()));
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].market.as_str(), "cpc-btc-above-wk-2026-12-18-25000#short");
+        assert_eq!((got[0].shares, got[0].avg_price), (dec!(1), dec!(0.03)));
+        assert_eq!(got[1].market.as_str(), "cpc-btc-above-wk-2026-12-18-53000#long");
+        assert_eq!((got[1].shares, got[1].avg_price), (dec!(2), dec!(0.02)));
+        // A flat market is no position.
+        let flat: types::UsPosition = serde_json::from_str(r#"{"netPositionDecimal":"0.0000"}"#).unwrap();
+        assert!(position_of("m", &flat).is_none());
+        // No average price: cost over size.
+        let p: types::UsPosition = serde_json::from_str(r#"{"netPositionDecimal":"-4","cost":{"value":"1.20","currency":"USD"}}"#).unwrap();
+        let pos = position_of("m", &p).unwrap();
+        assert_eq!((pos.market.as_str(), pos.shares, pos.avg_price), ("m#short", dec!(4), dec!(0.30)));
+    }
+
+    #[test]
+    fn order_state_reports_fill_and_whether_the_order_still_works() {
+        use rust_decimal_macros::dec;
+        let s = order_state_of(&order("ORDER_STATE_NEW", 0.0, 1.0));
+        assert_eq!((s.filled, s.resting), (Some(dec!(0)), Some(true)));
+        let s = order_state_of(&order("ORDER_STATE_PARTIALLY_FILLED", 0.4, 0.6));
+        assert_eq!((s.filled, s.resting), (Some(dec!(0.4)), Some(true)));
+        let s = order_state_of(&order("ORDER_STATE_FILLED", 1.0, 0.0));
+        assert_eq!((s.filled, s.resting), (Some(dec!(1)), Some(false)));
+        let s = order_state_of(&order("ORDER_STATE_CANCELED", 0.0, 0.0));
+        assert_eq!((s.filled, s.resting), (Some(dec!(0)), Some(false)));
+        // A state the SDK does not know: fill still stated, resting unknown.
+        let s = order_state_of(&order("ORDER_STATE_SOMETHING_NEW", 0.0, 1.0));
+        assert_eq!((s.filled, s.resting), (Some(dec!(0)), None));
     }
 }
 
