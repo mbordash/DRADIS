@@ -97,17 +97,9 @@ tools/cleanup-phantom-single-leg-settlements.sh
 tools/dedupe-duplicate-settlements.sh
 /ROADMAP.md
 /ROADMAP-DETAILS.md
-# Private roadmap design docs: unbuilt features, their shape and their open
-# questions. Research spikes in docs/spikes/ that report on work already done
-# are public; a design doc for something not yet built is strategy, not record.
-docs/spikes/helm-design.md
-docs/spikes/scripted-viper-spike.md
-docs/spikes/ultra-short-market-spike.md
-docs/spikes/community-vipers-spike.md
-docs/spikes/multi-underlying-kalshi-design.md
-docs/spikes/b114-at-the-money-hourly-design.md
-docs/spikes/time-decay-complete-pair-design.md
-docs/spikes/scripted-raptor-spike.md
+# Spikes and design docs are private: research results, unbuilt features,
+# their shape and their open questions are strategy, not public record.
+docs/spikes/
 
 # Private keys
 *.pem
@@ -142,4 +134,3 @@ deploy/ami/debuginfo/
 
 # Per-instance debug symbol bundles snapshotted by start-local.sh.
 *.dSYM/
-docs/spikes/sniper-cushion-replay/
