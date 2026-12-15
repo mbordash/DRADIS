@@ -4,7 +4,11 @@ Customer-facing notes, one entry per Marketplace version, newest first. The
 short form at the top of each entry is what goes in the AWS Marketplace
 version's release notes field; the detail below it is the full account.
 
-## 2.0.2 (unreleased)
+## 2.0.3 (unreleased)
+
+- GBoost trains from a debiased market price: before the model learns anything, the mid is recalibrated separately for YES and NO (on Kalshi BTC hourlies the YES mid at the money overstated the outcome by 3 to 8 points), and the model predicts only what remains. The holdout still scores it against the raw mid, and the training report shows how much of any skill the correction alone accounts for. The first cycle after the upgrade retrains at once; the new model serves in the shadow lane until it earns real money.
+
+## 2.0.2 (2026-12-15)
 
 - Polymarket US runs on polymarket-us 0.12: NO orders are priced on the YES book as the venue expects, every fill is booked at the price and commission the venue reports, fractional fills and sells are handled, and the account's positions read as YES and NO legs. Polymarket US nets a YES and NO pair in one market into cash, as Kalshi does, and such a pair is now booked as one row at $1.00.
 - Pair entries (Arbitrage, Time Decay) on Kalshi and Polymarket US: when the second leg is refused after the first traded, the first leg is kept, guarded and repaired (re-hedged when economical, otherwise sold) instead of being lost track of. A second order whose answer is lost (a timeout or a server error) is looked up at the venue before it is counted as refused.

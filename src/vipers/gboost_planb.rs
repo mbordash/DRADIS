@@ -124,22 +124,62 @@ pub const MID_COLUMN: usize = 3;
 /// booster predicts `y - mid`, and the probability is the mid plus that deviation.
 /// A model with nothing to add returns the price and never clears the margin, and
 /// the trainer's gate measures skill over the mid rather than over the base rate.
+///
+/// `ResidualBase` keeps the residual form but starts from a debiased price: the
+/// mid recalibrated per side ([`MidBase`], a logistic fit of the outcome on
+/// logit(mid), one for YES and one for NO, on the fit slice). On Kalshi BTC
+/// hourlies the YES mid at the money overstated the outcome by 3 to 8 points
+/// (2026-12-05 study), and a residual over the raw mid had to relearn that bias
+/// from 29 inputs on every retrain. The holdout still scores the result against
+/// the raw mid, so the correction has to earn its place out of sample.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelForm {
     Logit,
     ResidualMid,
+    ResidualBase,
+}
+
+/// Column of the scored side (`side`): 0 for YES, 1 for NO.
+pub const SIDE_COLUMN: usize = 0;
+
+/// The debiased market price a `ResidualBase` model predicts a deviation from:
+/// `calibrate(mid, a, b)` with `(a, b)` fitted per side. `(1, 0)` is the mid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MidBase {
+    pub yes: (f64, f64),
+    pub no: (f64, f64),
+}
+
+impl MidBase {
+    /// The base probability for one row: its side's recalibration of its mid.
+    pub fn apply(&self, row: &[f64; N_FEATURES]) -> f64 {
+        let (a, b) = if row[SIDE_COLUMN] >= 0.5 { self.no } else { self.yes };
+        let mid = row[MID_COLUMN];
+        if !mid.is_finite() { return mid; }
+        calibrate(mid, a, b)
+    }
+}
+
+/// The price a residual model's deviation is added to: the raw mid, or under
+/// `ResidualBase` the side-debiased mid.
+pub fn residual_base_of(form: ModelForm, base: Option<&MidBase>, row: &[f64; N_FEATURES]) -> f64 {
+    match (form, base) {
+        (ModelForm::ResidualBase, Some(m)) => m.apply(row),
+        _ => row[MID_COLUMN],
+    }
 }
 
 impl ModelForm {
     /// The word stamped on a model file as `model_form` and compared by `plan_mismatch`.
     pub fn stamp(self) -> &'static str {
-        match self { ModelForm::Logit => "logit", ModelForm::ResidualMid => "residual_mid" }
+        match self { ModelForm::Logit => "logit", ModelForm::ResidualMid => "residual_mid", ModelForm::ResidualBase => "residual_base" }
     }
     /// A stamp read back. A model without one predates the stamp and is `Logit`.
     pub fn from_stamp(stamp: Option<&str>) -> Option<Self> {
         match stamp {
             None | Some("") | Some("logit") => Some(ModelForm::Logit),
             Some("residual_mid") => Some(ModelForm::ResidualMid),
+            Some("residual_base") => Some(ModelForm::ResidualBase),
             Some(_) => None,
         }
     }
@@ -148,12 +188,13 @@ impl ModelForm {
         match self {
             ModelForm::Logit => "the outcome directly from its features",
             ModelForm::ResidualMid => "the outcome's deviation from the market mid",
+            ModelForm::ResidualBase => "the outcome's deviation from the side-debiased market mid",
         }
     }
 }
 
 /// The form this build trains and trades.
-pub const TRAINED_FORM: ModelForm = ModelForm::ResidualMid;
+pub const TRAINED_FORM: ModelForm = ModelForm::ResidualBase;
 
 /// The raw probability of a residual model: the mid plus the predicted deviation,
 /// kept inside the open interval `calibrate` works on.
@@ -1032,6 +1073,9 @@ pub struct PlanBModel {
     /// (`residual_shrink` stamp, fitted out of sample by the trainer; 1 when
     /// absent). Unused by the log-loss form.
     pub residual_shrink: f64,
+    /// The per-side recalibration of the mid a `ResidualBase` model adds its
+    /// deviation to (`None` for the other forms).
+    pub mid_base: Option<MidBase>,
     /// `[tp, sl, min_ask, max_ask]` the labels were built with, when stamped.
     pub plan: Option<[f64; 4]>,
     /// The exit the labels assumed (`plan_posture`: "gates" or "settlement").
@@ -1113,6 +1157,8 @@ pub fn gate_from_stamp(
         crate::config::GBOOST_PLANB_GATE_MIN_TRADES.max(0) as usize,
         crate::config::GBOOST_PLANB_GATE_MIN_WIN_RATE.to_f64().unwrap_or(0.53),
         None,
+        // Only files from before the gate stamp reach here, and those are all logit.
+        false,
     ).passed
 }
 
@@ -1155,6 +1201,15 @@ pub fn load_model(path: &std::path::Path) -> std::result::Result<PlanBModel, Str
     let form = ModelForm::from_stamp(meta("model_form").as_deref())
         .ok_or_else(|| format!("model has an unknown form '{}'", meta("model_form").unwrap_or_default()))?;
     let residual_shrink = num("residual_shrink").unwrap_or(1.0);
+    // A debiased-base model is meaningless without its base: refused rather than
+    // silently scored against the raw mid.
+    let mid_base = match form {
+        ModelForm::ResidualBase => match (num("base_yes_a"), num("base_yes_b"), num("base_no_a"), num("base_no_b")) {
+            (Some(ya), Some(yb), Some(na), Some(nb)) => Some(MidBase { yes: (ya, yb), no: (na, nb) }),
+            _ => return Err("residual_base model has no usable base_yes_a/b and base_no_a/b".to_string()),
+        },
+        _ => None,
+    };
     // The four futures columns are zeroed whatever the stamp says: no engine has ever
     // computed them. Any other zeroed column must be a known input.
     let mut zeroed: Vec<usize> = vec![23, 24, 25, 26];
@@ -1222,7 +1277,7 @@ pub fn load_model(path: &std::path::Path) -> std::result::Result<PlanBModel, Str
             num("holdout_win"),
         ),
     };
-    Ok(PlanBModel { booster, platt_a, platt_b, version, trees, zeroed, form, residual_shrink, plan, posture, entry_rule, trained_by, created_at, calibrated_through, holdout_summary, gate_passed, trained_venue, trained_denomination })
+    Ok(PlanBModel { booster, platt_a, platt_b, version, trees, zeroed, form, residual_shrink, mid_base, plan, posture, entry_rule, trained_by, created_at, calibrated_through, holdout_summary, gate_passed, trained_venue, trained_denomination })
 }
 
 impl PlanBModel {
@@ -1290,8 +1345,8 @@ impl PlanBModel {
         let matrix = Matrix::new(&data, n, N_FEATURES);
         let raw: Vec<f64> = match self.form {
             ModelForm::Logit => self.booster.predict_proba(&matrix, false, false),
-            ModelForm::ResidualMid => self.booster.predict(&matrix, false).into_iter().zip(rows)
-                .map(|(deviation, row)| residual_probability(row[MID_COLUMN], self.residual_shrink * deviation))
+            ModelForm::ResidualMid | ModelForm::ResidualBase => self.booster.predict(&matrix, false).into_iter().zip(rows)
+                .map(|(deviation, row)| residual_probability(residual_base_of(self.form, self.mid_base.as_ref(), row), self.residual_shrink * deviation))
                 .collect(),
         };
         raw.into_iter()
@@ -2841,7 +2896,7 @@ mod tests {
             let matrix = Matrix::new(&data, 4, 2);
             let mut b = PerpetualBooster::default().set_iteration_limit(Some(1)).set_num_threads(Some(1));
             b.fit(&matrix, &[0.0, 1.0, 0.0, 1.0], None, None).unwrap();
-            PlanBModel { booster: b, platt_a: 1.0, platt_b: 0.0, version: "t".into(), trees: 1, zeroed: vec![23, 24, 25, 26], form: TRAINED_FORM, residual_shrink: 1.0, plan: Some([0.20, 0.11, 0.43, 0.75]), posture: Some(plan.posture_stamp().to_string()), entry_rule: Some(entry_rule.to_string()), trained_by: None, created_at: None, calibrated_through: None, holdout_summary: None, gate_passed: true, trained_venue: venue.map(str::to_string), trained_denomination: denomination.map(str::to_string) }
+            PlanBModel { booster: b, platt_a: 1.0, platt_b: 0.0, version: "t".into(), trees: 1, zeroed: vec![23, 24, 25, 26], form: TRAINED_FORM, residual_shrink: 1.0, mid_base: None, plan: Some([0.20, 0.11, 0.43, 0.75]), posture: Some(plan.posture_stamp().to_string()), entry_rule: Some(entry_rule.to_string()), trained_by: None, created_at: None, calibrated_through: None, holdout_summary: None, gate_passed: true, trained_venue: venue.map(str::to_string), trained_denomination: denomination.map(str::to_string) }
         };
         let here = crate::venues::ledger_venue();
         let denom = expected_kline_denomination();
@@ -2869,7 +2924,7 @@ mod tests {
             let matrix = Matrix::new(&data, 4, 2);
             let mut b = PerpetualBooster::default().set_iteration_limit(Some(1)).set_num_threads(Some(1));
             b.fit(&matrix, &[0.0, 1.0, 0.0, 1.0], None, None).unwrap();
-            PlanBModel { booster: b, platt_a: 1.0, platt_b: 0.0, version: "t".into(), trees: 1, zeroed: vec![23, 24, 25, 26], form: TRAINED_FORM, residual_shrink: 1.0, plan, posture: Some("gates".to_string()), entry_rule, trained_by: None, created_at: None, calibrated_through: None, holdout_summary: None, gate_passed: true, trained_venue: None, trained_denomination: None }
+            PlanBModel { booster: b, platt_a: 1.0, platt_b: 0.0, version: "t".into(), trees: 1, zeroed: vec![23, 24, 25, 26], form: TRAINED_FORM, residual_shrink: 1.0, mid_base: None, plan, posture: Some("gates".to_string()), entry_rule, trained_by: None, created_at: None, calibrated_through: None, holdout_summary: None, gate_passed: true, trained_venue: None, trained_denomination: None }
         };
         let m = |plan: Option<[f64; 4]>| m_with(plan, Some("e2".to_string()));
         assert!(m(Some(REFERENCE_PLAN)).plan_mismatch(0.20, 0.11, 0.43, 0.75, "e2", "gates", TRAINED_FORM).is_none());
@@ -2923,11 +2978,30 @@ mod tests {
 
         // The form is part of the stamp: a model of the other form is refused, by name.
         let why = m(Some(REFERENCE_PLAN)).plan_mismatch(0.20, 0.11, 0.43, 0.75, "e2", "gates", ModelForm::Logit).expect("a residual model is refused by a logit build");
-        assert!(why.contains("the outcome directly from its features") && why.contains("deviation from the market mid"), "{why}");
+        assert!(why.contains("the outcome directly from its features") && why.contains(TRAINED_FORM.describe()), "{why}");
         assert_eq!(ModelForm::from_stamp(None), Some(ModelForm::Logit), "an unstamped model is the original form");
         assert_eq!(ModelForm::from_stamp(Some("residual_mid")), Some(ModelForm::ResidualMid));
         assert_eq!(ModelForm::from_stamp(Some("something_else")), None);
         assert_eq!(ModelForm::ResidualMid.stamp(), "residual_mid");
+        assert_eq!(ModelForm::from_stamp(Some("residual_base")), Some(ModelForm::ResidualBase));
+        assert_eq!(ModelForm::ResidualBase.stamp(), "residual_base");
+    }
+
+    /// The debiased base is the side's recalibration of its own mid: `(1, 0)` is
+    /// the mid, each side uses its own pair, and a missing mid stays missing.
+    #[test]
+    fn the_mid_base_recalibrates_each_side_from_its_own_pair() {
+        let row = |side: f64, mid: f64| { let mut r = [0.0f64; N_FEATURES]; r[SIDE_COLUMN] = side; r[MID_COLUMN] = mid; r };
+        let identity = MidBase { yes: (1.0, 0.0), no: (1.0, 0.0) };
+        assert!((identity.apply(&row(0.0, 0.55)) - 0.55).abs() < 1e-12);
+        assert!((identity.apply(&row(1.0, 0.45)) - 0.45).abs() < 1e-12);
+        // YES shifted down by a negative intercept, NO left at the mid.
+        let shifted = MidBase { yes: (1.0, -0.25), no: (1.0, 0.0) };
+        assert!(shifted.apply(&row(0.0, 0.55)) < 0.50, "YES is lowered");
+        assert!((shifted.apply(&row(1.0, 0.55)) - 0.55).abs() < 1e-12, "NO keeps its mid");
+        assert!(shifted.apply(&row(0.0, f64::NAN)).is_nan());
+        assert!((residual_base_of(ModelForm::ResidualMid, Some(&shifted), &row(0.0, 0.55)) - 0.55).abs() < 1e-12, "only the base form uses it");
+        assert!(residual_base_of(ModelForm::ResidualBase, Some(&shifted), &row(0.0, 0.55)) < 0.50);
     }
 
     #[test]
@@ -3612,7 +3686,7 @@ mod shadow_promotion_tests {
         let matrix = Matrix::new(&data, 4, 2);
         let mut b = PerpetualBooster::default().set_objective(Objective::SquaredLoss).set_iteration_limit(Some(1)).set_num_threads(Some(1));
         b.fit(&matrix, &[0.2, 0.2, 0.2, 0.2], None, None).unwrap();
-        let model = |b: PerpetualBooster, shrink: f64| PlanBModel { booster: b, platt_a: 1.0, platt_b: 0.0, version: "r".into(), trees: 1, zeroed: vec![23, 24, 25, 26], form: ModelForm::ResidualMid, residual_shrink: shrink, plan: None, posture: Some("settlement".into()), entry_rule: Some("e2".into()), trained_by: None, created_at: None, calibrated_through: None, holdout_summary: None, gate_passed: false, trained_venue: None, trained_denomination: None };
+        let model = |b: PerpetualBooster, shrink: f64| PlanBModel { booster: b, platt_a: 1.0, platt_b: 0.0, version: "r".into(), trees: 1, zeroed: vec![23, 24, 25, 26], form: ModelForm::ResidualMid, residual_shrink: shrink, mid_base: None, plan: None, posture: Some("settlement".into()), entry_rule: Some("e2".into()), trained_by: None, created_at: None, calibrated_through: None, holdout_summary: None, gate_passed: false, trained_venue: None, trained_denomination: None };
         let mut row = [0.0f64; N_FEATURES];
         row[MID_COLUMN] = 0.37;
         let (raw, p) = model(b.clone(), 1.0).predict(&[row])[0];

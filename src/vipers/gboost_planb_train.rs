@@ -91,7 +91,7 @@ use tracing::{info, warn};
 
 use crate::helpers::dynamic_config::DynamicConfig;
 use crate::vipers::gboost_planb::{
-    break_even, build_features, calibrate, load_model, model_path, residual_probability, Bar, DecisionInputs, ModelForm, PlanBModel,
+    break_even, build_features, calibrate, load_model, model_path, residual_base_of, residual_probability, Bar, DecisionInputs, MidBase, ModelForm, PlanBModel,
     FEATURE_NAMES, MID_COLUMN, N_FEATURES, TRAINED_FORM, TRAINED_VENUE,
 };
 
@@ -1268,14 +1268,15 @@ pub fn fit_threads() -> usize {
 /// the price (`residual_probability`). The library offers a scalar base score and
 /// no per-row offset, so the residual is taken in probability space rather than
 /// in log-odds.
-pub fn fit_booster(x: &[[f64; N_FEATURES]], y: &[bool], zeroed: &[usize], budget: f32, threads: usize, memory_limit_gb: f32, form: ModelForm) -> Result<PerpetualBooster, String> {
+#[allow(clippy::too_many_arguments)]
+pub fn fit_booster(x: &[[f64; N_FEATURES]], y: &[bool], zeroed: &[usize], budget: f32, threads: usize, memory_limit_gb: f32, form: ModelForm, base: Option<&MidBase>) -> Result<PerpetualBooster, String> {
     let data = column_major(x, zeroed);
     let m = Matrix::new(&data, x.len(), N_FEATURES);
     let (objective, yy): (Objective, Vec<f64>) = match form {
         ModelForm::Logit => (Objective::LogLoss, y.iter().map(|&v| if v { 1.0 } else { 0.0 }).collect()),
-        ModelForm::ResidualMid => (
+        ModelForm::ResidualMid | ModelForm::ResidualBase => (
             Objective::SquaredLoss,
-            y.iter().zip(x).map(|(&v, row)| (if v { 1.0 } else { 0.0 }) - row[MID_COLUMN]).collect(),
+            y.iter().zip(x).map(|(&v, row)| (if v { 1.0 } else { 0.0 }) - residual_base_of(form, base, row)).collect(),
         ),
     };
     let mut b = PerpetualBooster::default()
@@ -1303,7 +1304,7 @@ fn predict_deviation(b: &PerpetualBooster, x: &[[f64; N_FEATURES]], zeroed: &[us
 
 /// The raw probability of each row, as `PlanBModel::predict` computes it for the
 /// form: the log-loss booster's probability, or the mid plus the shrunk deviation.
-fn predict_raw(b: &PerpetualBooster, x: &[[f64; N_FEATURES]], zeroed: &[usize], form: ModelForm, shrink: f64) -> Vec<f64> {
+fn predict_raw(b: &PerpetualBooster, x: &[[f64; N_FEATURES]], zeroed: &[usize], form: ModelForm, shrink: f64, base: Option<&MidBase>) -> Vec<f64> {
     if x.is_empty() { return Vec::new(); }
     match form {
         ModelForm::Logit => {
@@ -1311,8 +1312,8 @@ fn predict_raw(b: &PerpetualBooster, x: &[[f64; N_FEATURES]], zeroed: &[usize], 
             let m = Matrix::new(&data, x.len(), N_FEATURES);
             b.predict_proba(&m, false, false)
         }
-        ModelForm::ResidualMid => predict_deviation(b, x, zeroed).into_iter().zip(x)
-            .map(|(deviation, row)| residual_probability(row[MID_COLUMN], shrink * deviation))
+        ModelForm::ResidualMid | ModelForm::ResidualBase => predict_deviation(b, x, zeroed).into_iter().zip(x)
+            .map(|(deviation, row)| residual_probability(residual_base_of(form, base, row), shrink * deviation))
             .collect(),
     }
 }
@@ -1340,6 +1341,29 @@ pub fn fit_residual_shrink(deviation: &[f64], y: &[bool], mid: &[f64]) -> f64 {
     if den > 0.0 { (num / den).clamp(0.0, 1.0) } else { 0.0 }
 }
 
+/// The side-debiased market price for a `ResidualBase` model: per side, a
+/// logistic fit of the outcome on logit(mid) over the fit rows (Platt on the mid).
+/// A side with too few rows, or with only one outcome, keeps the mid (`(1, 0)`).
+/// Under the gates posture the label is take-profit-before-stop rather than the
+/// settlement outcome, so there the base is a recalibration toward that label.
+///
+/// Fitted on the fit slice only, so the calibration slice and the holdout judge
+/// it out of sample. Minutes of one market are near-duplicate rows, which leaves
+/// the point estimate fine and its noise understated; the holdout's market
+/// bootstrap is what decides whether it helps.
+pub fn fit_mid_base(x: &[[f64; N_FEATURES]], y: &[bool]) -> MidBase {
+    let side = |s: usize| -> (f64, f64) {
+        let (mut m, mut yy) = (Vec::new(), Vec::new());
+        for (row, &v) in x.iter().zip(y) {
+            let is_no = row[crate::vipers::gboost_planb::SIDE_COLUMN] >= 0.5;
+            if (s == 1) == is_no && row[MID_COLUMN].is_finite() { m.push(row[MID_COLUMN]); yy.push(v); }
+        }
+        if m.len() < MIN_CAL_ROWS { return (1.0, 0.0); }
+        fit_platt(&m, &yy).unwrap_or((1.0, 0.0))
+    };
+    MidBase { yes: side(0), no: side(1) }
+}
+
 /// What turns a booster's output into the calibrated probability: Platt scaling
 /// for the log-loss form, the deviation shrink for the residual form (whose Platt
 /// is the identity, so the mid passes through untouched).
@@ -1359,16 +1383,17 @@ pub struct Calibration {
 
 /// Fit the form's calibration on the calibration slice. `wc` is each row's
 /// market (window start), for the interval; an empty `wc` yields none.
-pub fn calibrate_candidate(b: &PerpetualBooster, xc: &[[f64; N_FEATURES]], yc: &[bool], wc: &[i64], zeroed: &[usize], form: ModelForm) -> Result<Calibration, String> {
+pub fn calibrate_candidate(b: &PerpetualBooster, xc: &[[f64; N_FEATURES]], yc: &[bool], wc: &[i64], zeroed: &[usize], form: ModelForm, base: Option<&MidBase>) -> Result<Calibration, String> {
     match form {
         ModelForm::Logit => {
-            let pc = predict_raw(b, xc, zeroed, form, 1.0);
+            let pc = predict_raw(b, xc, zeroed, form, 1.0, None);
             let (platt_a, platt_b) = fit_platt(&pc, yc).ok_or_else(|| "Platt calibration did not converge".to_string())?;
             Ok(Calibration { platt_a, platt_b, residual_shrink: 1.0, residual_shrink_lo: 1.0, residual_shrink_hi: 1.0 })
         }
-        ModelForm::ResidualMid => {
+        ModelForm::ResidualMid | ModelForm::ResidualBase => {
             let dev = predict_deviation(b, xc, zeroed);
-            let mid: Vec<f64> = xc.iter().map(|r| r[MID_COLUMN]).collect();
+            // The deviation is measured from the price it is added to.
+            let mid: Vec<f64> = xc.iter().map(|r| residual_base_of(form, base, r)).collect();
             let shrink = fit_residual_shrink(&dev, yc, &mid);
             let (lo, hi) = residual_shrink_interval(&dev, yc, &mid, wc).unwrap_or((shrink, shrink));
             Ok(Calibration { platt_a: 1.0, platt_b: 0.0, residual_shrink: shrink, residual_shrink_lo: lo, residual_shrink_hi: hi })
@@ -1435,7 +1460,12 @@ pub struct GateResult {
 /// residual form's believed deviation (`None` for the log-loss form): at zero the
 /// model returns the price and the rule cannot take a trade, which is one
 /// finding, not three.
-pub fn gate(trees: usize, stats: &FoldStats, min_trades: usize, min_win: f64, shrink: Option<f64>) -> GateResult {
+///
+/// `require_skill_interval` asks for the 90% lower bound of the skill over the mid
+/// to be positive, not just the point. Set for `ResidualBase`: its side-debiased
+/// base can supply a positive point on one regime's fold by itself, and a passing
+/// gate is what lets a model's shadow record buy real contracts.
+pub fn gate(trees: usize, stats: &FoldStats, min_trades: usize, min_win: f64, shrink: Option<f64>, require_skill_interval: bool) -> GateResult {
     let mut reasons = Vec::new();
     if trees < STRUCTURAL_MIN_TREES {
         reasons.push(format!("{trees} trees, below the structural minimum {STRUCTURAL_MIN_TREES}"));
@@ -1449,6 +1479,13 @@ pub fn gate(trees: usize, stats: &FoldStats, min_trades: usize, min_win: f64, sh
             _ => String::new(),
         };
         reasons.push(format!("log-loss skill over the market mid {:+.4}{interval} is not positive: the model knows less than the price", stats.market_skill));
+    }
+    if require_skill_interval && stats.market_skill > 0.0 && !stats.market_skill_lo.is_some_and(|lo| lo > 0.0) {
+        reasons.push(format!(
+            "log-loss skill over the market mid {:+.4} is positive but its 90% lower bound {} is not: not distinguishable from the price",
+            stats.market_skill,
+            stats.market_skill_lo.map(|lo| format!("{lo:+.4}")).unwrap_or_else(|| "was not measured".into()),
+        ));
     }
     if shrink.is_some_and(|s| !(s > 0.0)) {
         reasons.push("no deviation signal: the residual over the market mid is believed at 0.00, so the model returns the price and the rule takes no trade".to_string());
@@ -1694,6 +1731,19 @@ pub fn serve_decision(
     }
 }
 
+/// The debiased base's own line for a cycle summary: its fit and its skill over
+/// the raw mid on the holdout fold.
+pub fn base_note(rep: &CycleReport) -> String {
+    let fit = rep.mid_base.map(|[ya, yb, na, nb]| format!("; base YES calibrate(mid, {ya:.3}, {yb:+.3}), NO calibrate(mid, {na:.3}, {nb:+.3})")).unwrap_or_default();
+    let skill = match (rep.base_market_skill, rep.base_market_skill_lo, rep.base_market_skill_hi) {
+        (Some(s), Some(lo), Some(hi)) => format!(", alone {s:+.4} over the market mid (90% interval {lo:+.4} to {hi:+.4})"),
+        (Some(s), _, _) => format!(", alone {s:+.4} over the market mid"),
+        _ => String::new(),
+    };
+    let cal = rep.base_cal_skill.map(|c| format!(", {c:+.4} on the calibration slice")).unwrap_or_default();
+    format!("{fit}{skill}{cal}")
+}
+
 /// The outcome of one training cycle, persisted as a report.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct CycleReport {
@@ -1733,6 +1783,22 @@ pub struct CycleReport {
     #[serde(default)]
     pub residual_shrink_hi: f64,
     pub zeroed_features: Vec<String>,
+    /// A `ResidualBase` candidate's side recalibration of the mid,
+    /// `[yes_a, yes_b, no_a, no_b]` (`calibrate(mid, a, b)`); `None` otherwise.
+    #[serde(default)]
+    pub mid_base: Option<[f64; 4]>,
+    /// That base alone scored on the holdout fold: its log-loss skill over the raw
+    /// mid and the 90% market-bootstrap interval.
+    #[serde(default)]
+    pub base_market_skill: Option<f64>,
+    #[serde(default)]
+    pub base_market_skill_lo: Option<f64>,
+    #[serde(default)]
+    pub base_market_skill_hi: Option<f64>,
+    /// The base alone on the calibration slice (also out of sample for it): its
+    /// log-loss skill over the raw mid there.
+    #[serde(default)]
+    pub base_cal_skill: Option<f64>,
     pub candidate: Option<FoldStats>,
     pub incumbent: Option<FoldStats>,
     pub incumbent_version: Option<String>,
@@ -1920,7 +1986,11 @@ pub fn run_cycle_blocking(inputs: &CycleInputs) -> CycleReport {
     }
     zeroed.sort_unstable();
     rep.zeroed_features = zeroed.iter().map(|&j| FEATURE_NAMES[j].to_string()).collect();
-    let booster = match fit_booster(&xf, &yf, &zeroed, inputs.budget as f32, inputs.threads, inputs.fit_memory_limit_gb, TRAINED_FORM) {
+    let mid_base: Option<MidBase> = matches!(TRAINED_FORM, ModelForm::ResidualBase).then(|| fit_mid_base(&xf, &yf));
+    if let Some(mb) = &mid_base {
+        rep.mid_base = Some([mb.yes.0, mb.yes.1, mb.no.0, mb.no.1]);
+    }
+    let booster = match fit_booster(&xf, &yf, &zeroed, inputs.budget as f32, inputs.threads, inputs.fit_memory_limit_gb, TRAINED_FORM, mid_base.as_ref()) {
         Ok(b) => b,
         Err(e) => return finish(rep, "error", e),
     };
@@ -1928,7 +1998,7 @@ pub fn run_cycle_blocking(inputs: &CycleInputs) -> CycleReport {
     let xc: Vec<[f64; N_FEATURES]> = cal.iter().map(|r| r.features).collect();
     let yc: Vec<bool> = cal.iter().map(|r| r.y).collect();
     let wc: Vec<i64> = cal.iter().map(|r| r.w).collect();
-    let calib = match calibrate_candidate(&booster, &xc, &yc, &wc, &zeroed, TRAINED_FORM) {
+    let calib = match calibrate_candidate(&booster, &xc, &yc, &wc, &zeroed, TRAINED_FORM, mid_base.as_ref()) {
         Ok(c) => c,
         Err(e) => return finish(rep, "error", e),
     };
@@ -1939,11 +2009,26 @@ pub fn run_cycle_blocking(inputs: &CycleInputs) -> CycleReport {
     rep.residual_shrink_lo = calib.residual_shrink_lo;
     rep.residual_shrink_hi = calib.residual_shrink_hi;
     let xt: Vec<[f64; N_FEATURES]> = test.iter().map(|r| r.features).collect();
-    let pt: Vec<f64> = predict_raw(&booster, &xt, &zeroed, TRAINED_FORM, calib.residual_shrink).into_iter().map(|raw| calibrate(raw, a, b)).collect();
+    let pt: Vec<f64> = predict_raw(&booster, &xt, &zeroed, TRAINED_FORM, calib.residual_shrink, mid_base.as_ref()).into_iter().map(|raw| calibrate(raw, a, b)).collect();
     let base_rate = train.iter().filter(|r| r.y).count() as f64 / train.len() as f64;
+    // The debiased base alone on the same fold: how much of the candidate's skill
+    // over the raw mid is the side correction, and how much the booster adds.
+    if let Some(mb) = &mid_base {
+        // The calibration slice is out of sample for the base too (fit on the fit
+        // slice only): a second fold, older than the holdout, for the same question.
+        let pcb: Vec<f64> = xc.iter().map(|r| mb.apply(r)).collect();
+        let pcm: Vec<f64> = xc.iter().map(|r| r[MID_COLUMN]).collect();
+        let llm = log_loss(&yc, &pcm);
+        rep.base_cal_skill = (llm > 0.0).then(|| 1.0 - log_loss(&yc, &pcb) / llm);
+        let pb: Vec<f64> = xt.iter().map(|r| mb.apply(r)).collect();
+        let bs = fold_stats(&test, &pb, base_rate, &inputs.plan);
+        rep.base_market_skill = Some(bs.market_skill);
+        rep.base_market_skill_lo = bs.market_skill_lo;
+        rep.base_market_skill_hi = bs.market_skill_hi;
+    }
     let cand = fold_stats(&test, &pt, base_rate, &inputs.plan);
     let shrink = matches!(TRAINED_FORM, ModelForm::ResidualMid).then_some(calib.residual_shrink);
-    rep.gate = gate(rep.trees, &cand, inputs.min_trades, inputs.min_win, shrink);
+    rep.gate = gate(rep.trees, &cand, inputs.min_trades, inputs.min_win, shrink, matches!(TRAINED_FORM, ModelForm::ResidualBase));
     rep.candidate = Some(cand.clone());
 
     // The incumbent on the same fold.
@@ -2004,6 +2089,10 @@ pub fn run_cycle_blocking(inputs: &CycleInputs) -> CycleReport {
         ("platt_a", format!("{a:?}")),
         ("platt_b", format!("{b:?}")),
         ("residual_shrink", format!("{:?}", calib.residual_shrink)),
+        ("base_yes_a", mid_base.map(|m| format!("{:?}", m.yes.0)).unwrap_or_default()),
+        ("base_yes_b", mid_base.map(|m| format!("{:?}", m.yes.1)).unwrap_or_default()),
+        ("base_no_a", mid_base.map(|m| format!("{:?}", m.no.0)).unwrap_or_default()),
+        ("base_no_b", mid_base.map(|m| format!("{:?}", m.no.1)).unwrap_or_default()),
         ("zeroed_features", rep.zeroed_features.join(",")),
         ("sigma_floor_per_sqrt_sec", "4.2e-5".into()),
         ("trained_from", rfc3339(fit_from)),
@@ -2100,6 +2189,7 @@ pub fn run_cycle_blocking(inputs: &CycleInputs) -> CycleReport {
                 ),
                 None => format!("candidate {version} failed the holdout gate: {why}"),
             };
+            let detail = format!("{detail}{}", base_note(&rep));
             return finish(rep, "rejected", detail);
         }
         Serve::Incumbent => {
@@ -2216,6 +2306,10 @@ pub fn run_cycle_blocking(inputs: &CycleInputs) -> CycleReport {
         ModelForm::ResidualMid => format!(
             ", a residual over the market mid believed at {:.2} (90% interval {:.2} to {:.2})",
             calib.residual_shrink, calib.residual_shrink_lo, calib.residual_shrink_hi,
+        ),
+        ModelForm::ResidualBase => format!(
+            ", a residual over the side-debiased mid believed at {:.2} (90% interval {:.2} to {:.2}){}",
+            calib.residual_shrink, calib.residual_shrink_lo, calib.residual_shrink_hi, base_note(&rep),
         ),
     };
     let mid_skill = match (cand.market_skill_lo, cand.market_skill_hi) {
@@ -3538,6 +3632,38 @@ mod tests {
         assert!((percentile(&[1.0, 2.0, 3.0, 4.0], 5.0) - 1.15).abs() < 1e-12);
     }
 
+    /// A YES mid that overstates its outcome is pulled down by the base, a NO mid
+    /// that is calibrated is left about where it was, and the base alone beats the
+    /// raw mid on rows it did not see.
+    #[test]
+    fn the_mid_base_removes_a_one_sided_premium() {
+        let mut rng = SplitMix(5);
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        for _ in 0..40_000 {
+            let side = (rng.next() % 2) as usize;
+            let mid = 0.30 + (rng.next() % 41) as f64 / 100.0;
+            // YES wins 8 points less often than its mid says; NO wins at its mid.
+            let truth = if side == 0 { mid - 0.08 } else { mid };
+            let mut f = [0.0f64; N_FEATURES];
+            f[0] = side as f64;
+            f[MID_COLUMN] = mid;
+            x.push(f);
+            y.push(((rng.next() % 10_000) as f64 / 10_000.0) < truth);
+        }
+        let (fx, fy, tx, ty) = (&x[..30_000], &y[..30_000], &x[30_000..], &y[30_000..]);
+        let base = fit_mid_base(fx, fy);
+        let at = |side: f64, mid: f64| { let mut r = [0.0f64; N_FEATURES]; r[0] = side; r[MID_COLUMN] = mid; base.apply(&r) };
+        assert!((at(0.0, 0.55) - 0.47).abs() < 0.02, "YES 0.55 -> about 0.47: {}", at(0.0, 0.55));
+        assert!((at(1.0, 0.55) - 0.55).abs() < 0.02, "NO 0.55 stays about 0.55: {}", at(1.0, 0.55));
+        let pb: Vec<f64> = tx.iter().map(|r| base.apply(r)).collect();
+        let pm: Vec<f64> = tx.iter().map(|r| r[MID_COLUMN]).collect();
+        assert!(log_loss(ty, &pb) < log_loss(ty, &pm), "the base beats the raw mid out of sample");
+        // Too few rows on a side: that side keeps the mid.
+        let thin = fit_mid_base(&x[..10], &y[..10]);
+        assert_eq!(thin, MidBase { yes: (1.0, 0.0), no: (1.0, 0.0) });
+    }
+
     fn synthetic_rows(n_markets: i64, seed: u64) -> Vec<TrainingRow> {
         let mut rng = SplitMix(seed);
         let mut rows = Vec::new();
@@ -3599,11 +3725,12 @@ mod tests {
         let cal: Vec<&TrainingRow> = train.iter().copied().filter(|r| r.w >= cut).collect();
         let xf: Vec<[f64; N_FEATURES]> = fit.iter().map(|r| r.features).collect();
         let yf: Vec<bool> = fit.iter().map(|r| r.y).collect();
-        let mut booster = fit_booster(&xf, &yf, &[], 0.5, 1, 8.0, TRAINED_FORM).expect("fits");
+        let mid_base = fit_mid_base(&xf, &yf);
+        let mut booster = fit_booster(&xf, &yf, &[], 0.5, 1, 8.0, TRAINED_FORM, Some(&mid_base)).expect("fits");
         assert!(booster.get_prediction_trees().len() >= STRUCTURAL_MIN_TREES);
         let xc: Vec<[f64; N_FEATURES]> = cal.iter().map(|r| r.features).collect();
         let yc: Vec<bool> = cal.iter().map(|r| r.y).collect();
-        let calib = calibrate_candidate(&booster, &xc, &yc, &[], &[], TRAINED_FORM).expect("calibrates");
+        let calib = calibrate_candidate(&booster, &xc, &yc, &[], &[], TRAINED_FORM, Some(&mid_base)).expect("calibrates");
         let (a, b) = (calib.platt_a, calib.platt_b);
         for (k, v) in [
             ("feature_layout", "column_major".to_string()), ("feature_names", FEATURE_NAMES.join(",")),
@@ -3616,6 +3743,14 @@ mod tests {
         ] {
             booster.insert_metadata(k.to_string(), v);
         }
+        // A base-form model without its base is refused, not scored against the raw mid.
+        let unbased = booster.json_dump().unwrap().into_bytes();
+        write_atomically(&serving, &unbased).unwrap();
+        let refused = load_model(&serving).err().expect("a residual_base model with no base stamps is refused");
+        assert!(refused.contains("base_yes_a"), "{refused}");
+        for (k, v) in [("base_yes_a", mid_base.yes.0), ("base_yes_b", mid_base.yes.1), ("base_no_a", mid_base.no.0), ("base_no_b", mid_base.no.1)] {
+            booster.insert_metadata(k.to_string(), format!("{v:?}"));
+        }
         let bytes = booster.json_dump().unwrap().into_bytes();
         write_atomically(&serving, &bytes).unwrap();
         assert!(!serving.with_extension("json.tmp").exists(), "the temp file is renamed away");
@@ -3626,8 +3761,12 @@ mod tests {
         assert_eq!(model.plan, Some([0.2, 0.11, 0.43, 0.75]));
         assert_eq!(model.posture.as_deref(), Some("settlement"), "the loader reads the posture stamp");
         assert_eq!(model.form, TRAINED_FORM, "the loader reads the form stamp");
+        assert_eq!(model.mid_base, Some(mid_base), "and the base stamps");
         assert!((model.residual_shrink - calib.residual_shrink).abs() < 1e-12, "and the shrink stamp");
-        assert!(calib.residual_shrink > 0.3, "the signal is real, so the deviation is believed: {}", calib.residual_shrink);
+        // The fixture's mid half-reads the signal by a stretch of its own price, which
+        // the debiased base absorbs whole, so the deviation over it may be believed at
+        // anything; what must hold is the skill over the raw mid, asserted below.
+        assert!((0.0..=1.0).contains(&calib.residual_shrink), "shrink {}", calib.residual_shrink);
         assert!(model.plan_mismatch(0.2, 0.11, 0.43, 0.75, "e1", "settlement", TRAINED_FORM).is_none());
         assert!(model.plan_mismatch(0.2, 0.11, 0.43, 0.75, "e1", "gates", TRAINED_FORM).is_some(), "a held model is refused on a gates instance");
         assert!(model.plan_mismatch(0.2, 0.11, 0.43, 0.75, "e1", "settlement", ModelForm::Logit).is_some(), "a residual model is refused by a logit build");
@@ -3640,7 +3779,7 @@ mod tests {
         let stats = fold_stats(&test, &pc, base, &plan);
         assert!(stats.auc > 0.65, "auc {}", stats.auc);
         assert!(stats.skill > 0.0, "skill {} (a={a} b={b})", stats.skill);
-        assert!(stats.market_skill.is_finite(), "skill over the market is measured on the same fold: {}", stats.market_skill);
+        assert!(stats.market_skill > 0.0, "the half-read signal is learned over the raw mid: {}", stats.market_skill);
         let _ = inputs;
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -3829,14 +3968,14 @@ mod tests {
             let test: Vec<&TrainingRow> = rows.iter().filter(|r| r.w >= cut_cal).collect();
             let xf: Vec<[f64; N_FEATURES]> = fit.iter().map(|r| r.features).collect();
             let yf: Vec<bool> = fit.iter().map(|r| r.y).collect();
-            let booster = fit_booster(&xf, &yf, &[], 0.5, 1, 8.0, ModelForm::ResidualMid).expect("fits");
+            let booster = fit_booster(&xf, &yf, &[], 0.5, 1, 8.0, ModelForm::ResidualMid, None).expect("fits");
             let xc: Vec<[f64; N_FEATURES]> = cal.iter().map(|r| r.features).collect();
             let yc: Vec<bool> = cal.iter().map(|r| r.y).collect();
-            let calib = calibrate_candidate(&booster, &xc, &yc, &[], &[], ModelForm::ResidualMid).expect("calibrates");
+            let calib = calibrate_candidate(&booster, &xc, &yc, &[], &[], ModelForm::ResidualMid, None).expect("calibrates");
             assert_eq!((calib.platt_a, calib.platt_b), (1.0, 0.0), "the residual form's Platt is the identity");
             let xt: Vec<[f64; N_FEATURES]> = test.iter().map(|r| r.features).collect();
-            let unshrunk = predict_raw(&booster, &xt, &[], ModelForm::ResidualMid, 1.0);
-            let raw = predict_raw(&booster, &xt, &[], ModelForm::ResidualMid, calib.residual_shrink);
+            let unshrunk = predict_raw(&booster, &xt, &[], ModelForm::ResidualMid, 1.0, None);
+            let raw = predict_raw(&booster, &xt, &[], ModelForm::ResidualMid, calib.residual_shrink, None);
             assert!(raw.iter().all(|p| p.is_finite() && *p > 0.0 && *p < 1.0));
             let drift = |p: &[f64]| p.iter().zip(&test).map(|(p, r)| (p - r.features[MID_COLUMN]).abs()).sum::<f64>() / p.len() as f64;
             let base = fit.iter().filter(|r| r.y).count() as f64 / fit.len() as f64;
@@ -3897,18 +4036,18 @@ mod tests {
     #[test]
     fn the_gate_names_every_failure_and_the_comparison_is_by_return_then_skill() {
         let good = FoldStats { skill: 0.05, market_skill: 0.02, rule: RuleStats { trades: 40, mean_ret: 0.03, win: 0.60, ..Default::default() }, ..Default::default() };
-        assert!(gate(300, &good, 30, 0.53, None).passed);
-        let g = gate(3, &FoldStats { skill: -0.01, market_skill: -0.01, rule: RuleStats { trades: 10, mean_ret: -0.02, win: 0.40, ..Default::default() }, ..Default::default() }, 30, 0.53, None);
+        assert!(gate(300, &good, 30, 0.53, None, false).passed);
+        let g = gate(3, &FoldStats { skill: -0.01, market_skill: -0.01, rule: RuleStats { trades: 10, mean_ret: -0.02, win: 0.40, ..Default::default() }, ..Default::default() }, 30, 0.53, None, false);
         assert!(!g.passed);
         assert_eq!(g.reasons.len(), 6, "{:?}", g.reasons);
         // The production shape of 2026-10-11: skill over the base rate, none over the price.
         let price_knows_more = FoldStats { skill: 0.083, market_skill: -0.006, rule: RuleStats { trades: 468, mean_ret: 0.01, win: 0.60, ..Default::default() }, ..Default::default() };
-        let g = gate(359, &price_knows_more, 30, 0.53, None);
+        let g = gate(359, &price_knows_more, 30, 0.53, None, false);
         assert!(!g.passed);
         assert_eq!(g.reasons, vec!["log-loss skill over the market mid -0.0060 is not positive: the model knows less than the price".to_string()]);
         let unmeasured = FoldStats { skill: 0.083, market_skill: 0.0, ..good.clone() };
-        assert!(!gate(359, &unmeasured, 30, 0.53, None).passed, "a report that never measured the market reads as zero and fails");
-        let nan = gate(300, &FoldStats { skill: f64::NAN, rule: RuleStats { trades: 0, mean_ret: f64::NAN, win: f64::NAN, ..Default::default() }, ..Default::default() }, 30, 0.53, None);
+        assert!(!gate(359, &unmeasured, 30, 0.53, None, false).passed, "a report that never measured the market reads as zero and fails");
+        let nan = gate(300, &FoldStats { skill: f64::NAN, rule: RuleStats { trades: 0, mean_ret: f64::NAN, win: f64::NAN, ..Default::default() }, ..Default::default() }, 30, 0.53, None, false);
         assert!(!nan.passed, "a fold with no trades cannot pass");
         let worse = FoldStats { skill: 0.09, market_skill: 0.04, rule: RuleStats { trades: 40, mean_ret: 0.04, win: 0.6, ..Default::default() }, ..Default::default() };
         assert!(!beats_incumbent(&good, &worse, 30).0, "a lower return loses even with lower skill on the incumbent's side");
@@ -4895,14 +5034,21 @@ mod venue_history_tests {
     fn a_zero_shrink_is_one_finding() {
         let stats = FoldStats { skill: 0.09, market_skill: 0.0, market_skill_lo: Some(-0.01), market_skill_hi: Some(0.012),
             rule: RuleStats { trades: 0, mean_ret: f64::NAN, win: f64::NAN, ..Default::default() }, ..Default::default() };
-        let g = gate(400, &stats, 30, 0.53, Some(0.0));
+        let g = gate(400, &stats, 30, 0.53, Some(0.0), false);
         assert!(!g.passed);
         assert_eq!(g.reasons.len(), 2, "{:?}", g.reasons);
         assert!(g.reasons[0].contains("90% interval -0.0100 to +0.0120"), "{}", g.reasons[0]);
         assert!(g.reasons[1].starts_with("no deviation signal"));
-        let g = gate(400, &stats, 30, 0.53, Some(0.4));
+        let g = gate(400, &stats, 30, 0.53, Some(0.4), false);
         assert_eq!(g.reasons.len(), 4, "a believed deviation keeps the rule's own reasons: {:?}", g.reasons);
-        assert_eq!(gate(400, &stats, 30, 0.53, None).reasons.len(), 4);
+        assert_eq!(gate(400, &stats, 30, 0.53, None, false).reasons.len(), 4);
+        // A base-form candidate needs the interval clear of zero, not just the point.
+        let point_only = FoldStats { skill: 0.05, market_skill: 0.002, market_skill_lo: Some(-0.004), market_skill_hi: Some(0.008), rule: RuleStats { trades: 60, mean_ret: 0.03, win: 0.60, ..Default::default() }, ..Default::default() };
+        assert!(gate(400, &point_only, 30, 0.53, None, false).passed, "without the interval requirement the point is enough");
+        let g = gate(400, &point_only, 30, 0.53, None, true);
+        assert!(!g.passed && g.reasons.iter().any(|r| r.contains("90% lower bound")), "{:?}", g.reasons);
+        assert!(gate(400, &FoldStats { market_skill_lo: Some(0.0005), ..point_only.clone() }, 30, 0.53, None, true).passed);
+        assert!(!gate(400, &FoldStats { market_skill_lo: None, ..point_only }, 30, 0.53, None, true).passed, "an unmeasured interval does not pass");
     }
 
     /// The intervals are market bootstraps: a model that IS the mid has a skill
