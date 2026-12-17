@@ -1426,8 +1426,9 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
                 "How long the favorite's bid must have held at or above the Hold Floor. 0 buys the first tick in \
                  the band.").range(0.0, 900.0).step(10.0).classes(&["crypto"]));
             v.push(F::new(g, e, "sniper_window_secs", "Entry Window", "secs", false,
-                "Entries only in this many seconds before the 15-minute market closes. The instance's entry cutoff \
-                 (60 s by default) still stops entries in the final minute.").range(30.0, 900.0).step(10.0).classes(&["crypto"]));
+                "Entries only in this many seconds before the 15-minute market closes (default 600 s on Polymarket \
+                 International, where a settled favorite is priced past the band early; 300 s elsewhere). The \
+                 instance's entry cutoff (60 s by default) still stops entries in the final minute.").range(30.0, 900.0).step(10.0).classes(&["crypto"]));
         }
         // ── Bookline (sports, maker-first, ghost-only) ────────────────────────
         // MUST equal the Control Tower card name in `VIPER_DEFS`: both ViperCard and

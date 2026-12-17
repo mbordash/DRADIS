@@ -337,7 +337,7 @@ fn default_sniper_min_ask()            -> Decimal { config::SNIPER_MIN_ASK }
 fn default_sniper_max_ask()            -> Decimal { config::SNIPER_MAX_ASK }
 fn default_sniper_hold_floor()         -> Decimal { config::SNIPER_HOLD_FLOOR }
 fn default_sniper_hold_secs()          -> i64     { config::SNIPER_HOLD_SECS }
-fn default_sniper_window_secs()        -> i64     { config::SNIPER_WINDOW_SECS }
+fn default_sniper_window_secs()        -> i64     { crate::venues::SNIPER_WINDOW_SECS }
 fn default_bookline_max_exposure_usdc() -> Decimal { config::BOOKLINE_MAX_EXPOSURE_USDC }
 fn default_helm_enabled() -> bool { config::HELM_ENABLED }
 fn default_helm_live_enabled() -> bool { config::HELM_LIVE_ENABLED }
@@ -2154,7 +2154,7 @@ impl Default for DynamicConfig {
             sniper_max_ask: config::SNIPER_MAX_ASK,
             sniper_hold_floor: config::SNIPER_HOLD_FLOOR,
             sniper_hold_secs: config::SNIPER_HOLD_SECS,
-            sniper_window_secs: config::SNIPER_WINDOW_SECS,
+            sniper_window_secs: crate::venues::SNIPER_WINDOW_SECS,
             helm_enabled: config::HELM_ENABLED,
             helm_live_enabled: config::HELM_LIVE_ENABLED,
             custom_vipers: Default::default(),
@@ -3995,7 +3995,7 @@ mod tests {
         assert!(!cfg.sniper_enabled, "an old row must not switch the sniper on");
         assert!(!cfg.ultra_short_market_enabled, "an old row must not open the 15-minute market");
         assert_eq!(cfg.sniper_contracts, config::SNIPER_CONTRACTS);
-        assert_eq!(cfg.sniper_window_secs, config::SNIPER_WINDOW_SECS);
+        assert_eq!(cfg.sniper_window_secs, crate::venues::SNIPER_WINDOW_SECS);
         assert_eq!(cfg.momentum_resting_tp_enabled, config::MOMENTUM_RESTING_TP_ENABLED);
         assert_eq!(cfg.momentum_max_break_even_win_rate, config::MOMENTUM_MAX_BREAK_EVEN_WIN_RATE);
         assert_eq!(cfg.momentum_break_even_gate_enforce, config::MOMENTUM_BREAK_EVEN_GATE_ENFORCE);

@@ -125,8 +125,9 @@ NON_PROFILE_FIELDS = {
     "us_taker_fee_rate", "max_daily_drawdown_usdc",
     "squadron_held", "held_reviewed",
     # [E113] the operator's own entry cutoff; [E132] the Closing Sniper's switch
-    # (on for a fresh install, off for one that predates it, never a profile's).
-    "entry_cutoff_secs", "sniper_enabled",
+    # (on for a fresh install, off for one that predates it, never a profile's)
+    # and its entry window (a venue default, venues::SNIPER_WINDOW_SECS).
+    "entry_cutoff_secs", "sniper_enabled", "sniper_window_secs",
 }
 NON_PROFILE_PREFIXES = ("bookline_board_", "autoscale_")
 

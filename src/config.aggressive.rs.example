@@ -1104,8 +1104,6 @@ pub const SNIPER_MAX_ASK: Decimal = dec!(0.98);
 pub const SNIPER_HOLD_FLOOR: Decimal = dec!(0.94);
 /// ... for this many seconds without a break.
 pub const SNIPER_HOLD_SECS: i64 = 120;
-/// Entries only in the last this-many seconds before the market closes.
-pub const SNIPER_WINDOW_SECS: i64 = 300;
 
 
 // ============================================================================

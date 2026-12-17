@@ -435,6 +435,18 @@ pub const SUB_CENT_TAKER_PRICES: bool = true;
 #[cfg(not(feature = "kalshi"))]
 pub const SUB_CENT_TAKER_PRICES: bool = false;
 
+/// [E132] The Closing Sniper's default entry window: entries only in this many
+/// seconds before a 15-minute market closes. Polymarket International prices a
+/// settled favorite at 0.99 or better, often with no ask at all, well before the
+/// last five minutes, so its 0.97-0.98 band is only reachable earlier; the demo
+/// box saw no in-band ask in the last 300 s across its first ~40 windows
+/// (2026-12-17). Kalshi's books sit in the band late, and there a longer window
+/// only adds time for a reversal.
+#[cfg(feature = "intl_clob")]
+pub const SNIPER_WINDOW_SECS: i64 = 600;
+#[cfg(not(feature = "intl_clob"))]
+pub const SNIPER_WINDOW_SECS: i64 = 300;
+
 /// Whether this venue publishes the hourly crypto markets' history (settled
 /// results and per-minute quotes) that GBoost plan B's training store can be
 /// backfilled from through [`fetch_hourly_history`]. Kalshi does (public
