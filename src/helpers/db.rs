@@ -7129,6 +7129,16 @@ pub async fn purge_stale_open_positions_with_holdings(
 
     let now = Utc::now();
     let mut purged = netted;
+    // [B161] What our confirmed rows claim on each leg as the pass begins. The
+    // netting test reads this, not the table: rows are booked and deleted as
+    // the loop goes, and a leg read after its partner was reconciled would no
+    // longer look netted.
+    let mut claimed_at_start: std::collections::HashMap<String, Decimal> = std::collections::HashMap::new();
+    for r in &rows {
+        if r.2.as_deref().unwrap_or("confirmed") == "confirmed" {
+            *claimed_at_start.entry(r.1.clone()).or_default() += r.8.parse::<Decimal>().unwrap_or(Decimal::ZERO);
+        }
+    }
     for (id, token_id, status, ts, strategy, market, side, entry_price, shares, current_price, entry_fee, settled_shares, row_venue, row_class, row_underlying, sales_since) in rows {
         // File the booking as the position was filed. The row carries the
         // squadron's own scope; a chain-adopted row may not, in which case the
@@ -7352,8 +7362,53 @@ pub async fn purge_stale_open_positions_with_holdings(
             } else {
                 purged += 1;
             released_here.push(token_id.clone());
+            forget_netted_hold(&token_id);
             }
             continue;
+        }
+
+        // [B161] A leg the venue netted against ANOTHER strategy's opposite leg
+        // on the same market. Kalshi and Polymarket US net a YES and a NO
+        // holding into $1 of cash the moment both are held, whoever opened
+        // them, so the leg leaves the account without anyone selling it. The
+        // pair pass above books only one strategy's own pair; across two
+        // strategies the leg used to fall through to the reconcile below and be
+        // booked as an outside sale at its last mark (or, a row still pending,
+        // deleted unbooked: production 2026-12-17, my_closing_sniper's YES
+        // netted against my_momentum_fill's NO, the win never booked).
+        //
+        // Held until the market resolves, then booked from the result by the
+        // branch above: each leg at its own $1.00 or $0.00, which sums to the
+        // dollar the netting paid and charges each strategy for its own side.
+        // Bounded by the same age as an unanswered settlement, so a market that
+        // never answers still reaches the reconcile path.
+        if !is_pending {
+            let venue = if scope.venue.is_empty() { venue_for_pool(pool) } else { scope.venue.clone() };
+            let age_secs = DateTime::parse_from_rfc3339(&ts)
+                .map(|t| (now - t.with_timezone(&Utc)).num_seconds())
+                .unwrap_or(i64::MAX);
+            let qty = shares.parse::<Decimal>().unwrap_or(Decimal::ZERO);
+            // The bound runs from the row's open time, not from when the leg
+            // left: a position opened more than a day ago (a multi-day market)
+            // and netted now is reconciled at its mark as before. The 15-minute,
+            // hourly and daily crypto markets this was written for resolve well
+            // inside it.
+            if venue_pair_netting(&venue) == PairNetting::Nets
+                && age_secs < SETTLEMENT_DEFER_MAX_SECS
+                && qty > Decimal::ZERO
+                && other_leg_shortfall(&token_id, &claimed_at_start, live_token_ids, held_sizes)
+                    .is_some_and(|short| qty <= short + NETTING_DUST)
+                && !market_has_matching_trade(pool, &market, &side, qty, Some(&sales_since)).await
+            {
+                if note_netted_hold(&token_id) {
+                    info!(
+                        "🧾 Ledger reconcile: {} {} {} | {} sh left the account and the other leg of this market \
+                         is short too — netted by the venue, held for the market's result",
+                        strategy, market, side, shares,
+                    );
+                }
+                continue;
+            }
         }
 
         // A confirmed row the Data API has not indexed yet is a fresh fill, not
@@ -7504,6 +7559,88 @@ async fn release_if_no_live_row(pool: &SqlitePool, token_id: &str) {
     } else {
         info!("🧾 {} still has {} live row(s) after this sweep — not releasing it from memory", token_id, left);
     }
+}
+
+/// [B161] Rounding dust in a netting comparison: Polymarket US fills in
+/// fractions, Kalshi in whole contracts.
+const NETTING_DUST: Decimal = Decimal::from_parts(1, 0, 0, false, 3);
+
+/// [B161] The other leg of a leg id: `TICKER#yes` and `TICKER#no` on Kalshi,
+/// `slug#long` and `slug#short` on Polymarket US. Matched on the id, not the
+/// question text: an adopted row carries its id as its market, and a Kalshi
+/// hourly's question repeats from one hour to the next.
+fn other_leg(token: &str) -> Option<String> {
+    let (base, leg) = token.rsplit_once('#')?;
+    let other = match leg {
+        "yes" => "no",
+        "no" => "yes",
+        "long" => "short",
+        "short" => "long",
+        _ => return None,
+    };
+    Some(format!("{base}#{other}"))
+}
+
+/// [B161] How far the account is short of what our confirmed rows claim on the
+/// other leg of `token`'s market, or `None` when it is not short. Netting takes
+/// the same count from both legs, so a leg that left the account was netted
+/// only if the other leg is short by at least as much; a leg gone while the
+/// other is held in full was sold [B119 `a_pair_with_one_leg_still_held_is_not_netted`].
+/// `claimed` is the confirmed rows' shares per leg as the pass began: a pending
+/// row (a resting quote that may never have filled) nets nothing and is not
+/// counted. A live leg with no size reported is taken as held in full.
+fn other_leg_shortfall(
+    token: &str,
+    claimed: &std::collections::HashMap<String, Decimal>,
+    live_token_ids: &std::collections::HashSet<String>,
+    held_sizes: &std::collections::HashMap<String, Decimal>,
+) -> Option<Decimal> {
+    let other = other_leg(token)?;
+    let claimed = claimed.get(&other).copied().unwrap_or(Decimal::ZERO);
+    let held = if live_token_ids.contains(&other) { *held_sizes.get(&other)? } else { Decimal::ZERO };
+    let short = claimed - held;
+    (short > NETTING_DUST).then_some(short)
+}
+
+/// [B161] Netted legs held for their market's result, by leg id, with when the
+/// venue was last asked about each. The settlement probes ask about a held leg
+/// at most once a [`NETTED_HOLD_PROBE_SECS`] rather than on every squadron's
+/// sweep (seven Kalshi squadrons share one shard: about fourteen lookups a
+/// minute per held leg otherwise). Process memory: a restart only costs one
+/// immediate probe per held leg.
+type NettedHolds = std::collections::HashMap<String, (std::time::Instant, Option<std::time::Instant>)>;
+static NETTED_HOLDS: std::sync::LazyLock<std::sync::Mutex<NettedHolds>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// How often a netted, held leg's market is asked for its result.
+pub const NETTED_HOLD_PROBE_SECS: u64 = 60;
+
+/// Record that the purge is holding `token`; true the first time (to log it once).
+fn note_netted_hold(token: &str) -> bool {
+    let now = std::time::Instant::now();
+    let mut m = NETTED_HOLDS.lock().unwrap_or_else(|p| p.into_inner());
+    m.retain(|_, (since, _)| now.duration_since(*since).as_secs() < SETTLEMENT_DEFER_MAX_SECS as u64);
+    if m.contains_key(token) { return false; }
+    m.insert(token.to_string(), (now, None));
+    true
+}
+
+/// Forget a held leg once its row has left the table.
+fn forget_netted_hold(token: &str) {
+    NETTED_HOLDS.lock().unwrap_or_else(|p| p.into_inner()).remove(token);
+}
+
+/// For the settlement probes: `None` when `token` is not a held netted leg
+/// (probe as usual); otherwise whether its once-a-minute probe is due, which
+/// is stamped when it is. A skipped probe leaves the row to the purge, which
+/// holds it again while the netting signature stands.
+pub fn netted_hold_probe_due(token: &str) -> Option<bool> {
+    let now = std::time::Instant::now();
+    let mut m = NETTED_HOLDS.lock().unwrap_or_else(|p| p.into_inner());
+    let (_, last) = m.get_mut(token)?;
+    let due = last.is_none_or(|t| now.duration_since(t).as_secs() >= NETTED_HOLD_PROBE_SECS);
+    if due { *last = Some(now); }
+    Some(due)
 }
 
 /// [B119] Has a pair of this strategy on this market been booked as netted at
@@ -10937,6 +11074,165 @@ mod reconcile_tests {
         assert_eq!(purge_stale_open_positions(&pool, &HashSet::new(), &HashMap::new(), &HashSet::new()).await, 0);
         let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trades").fetch_one(&pool).await.unwrap();
         assert_eq!(n, 1);
+    }
+
+    /// [B161] Production 2026-12-17: my_closing_sniper bought YES 1 @ 0.985 on
+    /// the ETH 15:15 market while my_momentum_fill held NO 1 @ 0.52 there, and
+    /// Kalshi netted the two into cash. Across two strategies the legs are held
+    /// while the market is open, then each is booked from the result: the
+    /// sniper's win and the momentum loss, summing to the dollar the netting paid.
+    #[tokio::test]
+    async fn legs_two_strategies_had_netted_are_held_then_booked_from_the_result() {
+        let pool = mem_pool().await;
+        let scope = TradeScope::crypto("kalshi", "kalshi", "eth");
+        let market = "ETH price up in next 15 mins? — Target Price: $1,487.43";
+        let (yes, no) = ("KXETH15M-26DEC171515-15#yes", "KXETH15M-26DEC171515-15#no");
+        record_open_position_with_status(&pool, &scope, "eth-open", "Script:my_momentum_fill", no, market, "NO", dec!(0.52), dec!(1), false, "confirmed").await;
+        record_open_position_with_status(&pool, &scope, "eth-open", "Script:my_closing_sniper", yes, market, "YES", dec!(0.985), dec!(1), false, "confirmed").await;
+        set_open_position_entry_fee_scoped(&pool, "eth-open", "Script:my_momentum_fill", no, dec!(0.0175)).await;
+        set_open_position_entry_fee_scoped(&pool, "eth-open", "Script:my_closing_sniper", yes, dec!(0.0011)).await;
+        forget_confirmation(yes);
+        forget_confirmation(no);
+
+        // Netted, market still open: neither leg is an outside sale.
+        assert_eq!(purge_stale_open_positions(&pool, &HashSet::new(), &HashMap::new(), &HashSet::new()).await, 0);
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trades").fetch_one(&pool).await.unwrap();
+        assert_eq!(n, 0, "nothing booked while the market is open");
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM open_positions").fetch_one(&pool).await.unwrap();
+        assert_eq!(left, 2, "both legs held for the result");
+
+        // Resolved YES: each leg at its own result.
+        let marks: HashMap<String, (Decimal, Decimal)> =
+            [(yes.to_string(), (Decimal::ONE, Decimal::ZERO)), (no.to_string(), (Decimal::ZERO, Decimal::ZERO))].into_iter().collect();
+        assert_eq!(purge_stale_open_positions(&pool, &HashSet::new(), &marks, &HashSet::new()).await, 2);
+        let rows: Vec<(String, String, String)> = sqlx::query_as("SELECT strategy, exit_price, pnl FROM trades ORDER BY strategy")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!((rows[0].0.as_str(), dec_of(&rows[0].1), dec_of(&rows[0].2)), ("Script:my_closing_sniper", Decimal::ONE, dec!(0.0139)));
+        assert_eq!((rows[1].0.as_str(), dec_of(&rows[1].1), dec_of(&rows[1].2)), ("Script:my_momentum_fill", Decimal::ZERO, dec!(-0.5375)));
+    }
+
+    /// [B161] Netted against part of a larger leg: the sniper's 20 YES, of which
+    /// the account now shows 19, and another viper's 1 NO, gone. The YES side
+    /// is short by the one contract the venue took, so the NO is held for the
+    /// result; the YES row, still held, is untouched.
+    #[tokio::test]
+    async fn a_leg_netted_against_part_of_a_larger_opposite_leg_is_held() {
+        let pool = mem_pool().await;
+        let scope = TradeScope::crypto("kalshi", "kalshi", "btc");
+        let market = "BTC price up in next 15 mins? — Target Price: $46,000.00";
+        let (yes, no) = ("KXBTC15M-26DEC171600-00#yes", "KXBTC15M-26DEC171600-00#no");
+        record_open_position_with_status(&pool, &scope, "btc-open", "Script:my_closing_sniper", yes, market, "YES", dec!(0.98), dec!(20), false, "confirmed").await;
+        record_open_position_with_status(&pool, &scope, "btc-open", "Script:my_momentum_fill", no, market, "NO", dec!(0.40), dec!(1), false, "confirmed").await;
+        forget_confirmation(yes);
+        forget_confirmation(no);
+        let live: HashSet<String> = [yes.to_string()].into_iter().collect();
+        let held: HashMap<String, Decimal> = [(yes.to_string(), dec!(19))].into_iter().collect();
+        assert_eq!(purge_stale_open_positions_with_holdings(&pool, &live, &held, &HashSet::new(), &HashMap::new(), &HashSet::new()).await, 0);
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trades").fetch_one(&pool).await.unwrap();
+        assert_eq!(n, 0, "the netted NO is not booked as a sale");
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM open_positions").fetch_one(&pool).await.unwrap();
+        assert_eq!(left, 2);
+
+        // Had the account still shown all 20 YES, the NO left by a sale.
+        let held_all: HashMap<String, Decimal> = [(yes.to_string(), dec!(20))].into_iter().collect();
+        sqlx::query("UPDATE open_positions SET current_price = '0.30' WHERE token_id = ?").bind(no).execute(&pool).await.unwrap();
+        assert_eq!(purge_stale_open_positions_with_holdings(&pool, &live, &held_all, &HashSet::new(), &HashMap::new(), &HashSet::new()).await, 1);
+        let reason: String = sqlx::query_scalar("SELECT reason FROM trades").fetch_one(&pool).await.unwrap();
+        assert!(reason.starts_with("ChainReconcile"), "{reason}");
+    }
+
+    /// [B161] Size-bound (Fable): A's 20 YES, of which the venue netted 1 against
+    /// B's 1 NO, and the operator then sold the other 19 in the venue's app. The
+    /// NO side is short by only 1, so A's 20 cannot all be netted: reconciled as
+    /// a sale, while B's 1 NO (the YES side is short by 20) is held.
+    #[tokio::test]
+    async fn a_leg_larger_than_the_other_sides_shortfall_is_a_sale_not_a_netting() {
+        let pool = mem_pool().await;
+        let scope = TradeScope::crypto("kalshi", "kalshi", "btc");
+        let market = "BTC price up in next 15 mins? — Target Price: $46,100.00";
+        let (yes, no) = ("KXBTC15M-26DEC171615-15#yes", "KXBTC15M-26DEC171615-15#no");
+        record_open_position_with_status(&pool, &scope, "btc-open", "Script:a", yes, market, "YES", dec!(0.90), dec!(20), false, "confirmed").await;
+        record_open_position_with_status(&pool, &scope, "btc-open", "Script:b", no, market, "NO", dec!(0.15), dec!(1), false, "confirmed").await;
+        sqlx::query("UPDATE open_positions SET current_price = '0.93' WHERE token_id = ?").bind(yes).execute(&pool).await.unwrap();
+        forget_confirmation(yes);
+        forget_confirmation(no);
+        purge_stale_open_positions_with_holdings(&pool, &HashSet::new(), &HashMap::new(), &HashSet::new(), &HashMap::new(), &HashSet::new()).await;
+        let booked: Vec<(String, String)> = sqlx::query_as("SELECT strategy, reason FROM trades").fetch_all(&pool).await.unwrap();
+        assert_eq!(booked.len(), 1, "{booked:?}");
+        assert_eq!(booked[0].0, "Script:a");
+        assert!(booked[0].1.starts_with("ChainReconcile"), "{}", booked[0].1);
+        let left: Vec<String> = sqlx::query_scalar("SELECT token_id FROM open_positions").fetch_all(&pool).await.unwrap();
+        assert_eq!(left, vec![no.to_string()], "B's netted NO is held for the result");
+    }
+
+    /// [B161] The other leg is found by its id, so an adopted row (which
+    /// carries its id as its market text) counts as the opposite side.
+    #[tokio::test]
+    async fn a_leg_netted_against_an_adopted_holding_is_held() {
+        let pool = mem_pool().await;
+        let scope = TradeScope::crypto("kalshi", "kalshi", "eth");
+        let market = "ETH price up in next 15 mins? — Target Price: $1,490.00";
+        let (yes, no) = ("KXETH15M-26DEC171645-45#yes", "KXETH15M-26DEC171645-45#no");
+        record_open_position_with_status(&pool, &scope, "eth-open", "Script:my_closing_sniper", yes, market, "YES", dec!(0.98), dec!(1), false, "confirmed").await;
+        record_open_position_with_status(&pool, &scope, "eth-open", "ChainAdopted", no, no, "NO", dec!(0.30), dec!(1), false, "confirmed").await;
+        forget_confirmation(yes);
+        forget_confirmation(no);
+        assert_eq!(purge_stale_open_positions(&pool, &HashSet::new(), &HashMap::new(), &HashSet::new()).await, 0);
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM open_positions").fetch_one(&pool).await.unwrap();
+        assert_eq!(left, 2, "both legs held although their market texts differ");
+    }
+
+    /// [B161] A held leg is probed once a minute, not on every sweep; a leg
+    /// never held probes as usual.
+    #[test]
+    fn a_held_netted_leg_is_probed_once_a_minute() {
+        let t = "KXTEST-PROBE-ONCE#yes";
+        assert_eq!(netted_hold_probe_due(t), None, "not held: probe as usual");
+        assert!(note_netted_hold(t), "first hold is new");
+        assert!(!note_netted_hold(t), "second hold is not");
+        assert_eq!(netted_hold_probe_due(t), Some(true), "first probe is due at once");
+        assert_eq!(netted_hold_probe_due(t), Some(false), "then not again inside the minute");
+        forget_netted_hold(t);
+        assert_eq!(netted_hold_probe_due(t), None);
+        assert_eq!(other_leg("KXA-1#yes").as_deref(), Some("KXA-1#no"));
+        assert_eq!(other_leg("aec-nba-x#short").as_deref(), Some("aec-nba-x#long"));
+        assert_eq!(other_leg("12345"), None);
+    }
+
+    /// [B161] The hold needs a confirmed opposite leg: a resting quote (pending)
+    /// on the other side nets nothing, so a leg that left the account beside one
+    /// is an outside sale, reconciled as before.
+    #[tokio::test]
+    async fn a_pending_quote_on_the_other_side_does_not_hold_a_vanished_leg() {
+        let pool = mem_pool().await;
+        let scope = TradeScope::crypto("kalshi", "kalshi", "eth");
+        let market = "ETH price up in next 15 mins? — Target Price: $1,500.00";
+        let (yes, no) = ("KXETH15M-26DEC171530-30#yes", "KXETH15M-26DEC171530-30#no");
+        record_open_position_with_status(&pool, &scope, "eth-open", "Script:a", yes, market, "YES", dec!(0.60), dec!(2), false, "confirmed").await;
+        record_open_position_with_status(&pool, &scope, "eth-open", "MakerStrategy", no, market, "NO", dec!(0.30), dec!(2), false, "pending").await;
+        forget_confirmation(yes);
+        purge_stale_open_positions(&pool, &HashSet::new(), &HashMap::new(), &HashSet::new()).await;
+        let yes_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM open_positions WHERE token_id = ?").bind(yes).fetch_one(&pool).await.unwrap();
+        assert_eq!(yes_left, 0, "the vanished confirmed leg is reconciled, not held");
+        let no_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM open_positions WHERE token_id = ?").bind(no).fetch_one(&pool).await.unwrap();
+        assert_eq!(no_left, 1, "the young pending quote keeps its own grace");
+    }
+
+    /// [B161] Polymarket International holds each leg as its own token and
+    /// never nets: two strategies on opposite sides are not held for a result.
+    #[tokio::test]
+    async fn opposite_legs_on_a_venue_that_does_not_net_are_not_held() {
+        let pool = mem_pool().await;
+        let scope = TradeScope::crypto("btc", crate::state::INTL_VENUE, "btc");
+        let market = "Bitcoin Up or Down - December 17, 3:00PM-3:15PM ET";
+        record_open_position_with_status(&pool, &scope, "btc-open", "Script:a", "111", market, "YES", dec!(0.60), dec!(2), false, "confirmed").await;
+        record_open_position_with_status(&pool, &scope, "btc-open", "Script:b", "222", market, "NO", dec!(0.35), dec!(2), false, "confirmed").await;
+        forget_confirmation("111");
+        forget_confirmation("222");
+        purge_stale_open_positions(&pool, &HashSet::new(), &HashMap::new(), &HashSet::new()).await;
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM open_positions").fetch_one(&pool).await.unwrap();
+        assert_eq!(left, 0, "both reconciled as before");
     }
 
     /// [B119] Both legs' entry fees come off the pair's P&L and land in `fees`.

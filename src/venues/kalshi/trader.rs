@@ -3830,6 +3830,14 @@ async fn dispatch_single(
                     }
                 }
                 record_entry(squadron_id, pool, scope, strategy_name, params, &f).await;
+                // [B161] The row too, on the same evidence: a venue that nets
+                // can take this leg straight out of the account against
+                // another viper's opposite leg, and a row left `pending` until
+                // the positions list shows it never got confirmed. The
+                // settlement sweep asks only about confirmed rows, so the leg's
+                // result was never booked (production 2026-12-17). The pair
+                // path has confirmed its rows this way since [B82].
+                if let Some(p) = pool { db::confirm_position_status_for(p, squadron_id, strategy_name, params.token_id.as_str()).await; }
             }
             if let Some(p) = pool { sync_dashboard(squadron_id, venue, p, positions, Some(lifecycle), starting, None, crate::venues::core::DashboardSync::PostFill).await; }
             Some(f)
@@ -4332,6 +4340,13 @@ async fn sync_dashboard(
             deferred.insert(token);
             continue;
         }
+        // [B161] A leg the venue netted is held by the purge until its market
+        // resolves; asking about it on every squadron's sweep would be some
+        // fourteen lookups a minute. Between its once-a-minute probes it is
+        // left to the purge, which holds it again while the netting stands.
+        if db::netted_hold_probe_due(&token) == Some(false) {
+            continue;
+        }
         use crate::venues::core::TokenResolution as R;
         let age_secs = chrono::DateTime::parse_from_rfc3339(&row_ts)
             .map(|t| (Utc::now() - t.with_timezone(&Utc)).num_seconds())
@@ -4343,7 +4358,9 @@ async fn sync_dashboard(
                 resolved_marks.insert(token, (px, Decimal::ZERO));
             }
             // Decisive too — the row leaves the table via the mark-priced
-            // reconcile path this same sweep, so no backoff to keep.
+            // reconcile path this same sweep, so no backoff to keep; except a
+            // leg the venue netted [B161], which the purge holds for the
+            // result and `db::netted_hold_probe_due` re-asks once a minute.
             R::NotClosed => { SETTLEMENT_PROBES.record_decisive(&token); }
             R::Unknown if age_secs < db::SETTLEMENT_DEFER_MAX_SECS => {
                 SETTLEMENT_PROBES.record_unknown(&token);
