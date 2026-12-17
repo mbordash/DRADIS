@@ -447,6 +447,17 @@ pub const SNIPER_WINDOW_SECS: i64 = 600;
 #[cfg(not(feature = "intl_clob"))]
 pub const SNIPER_WINDOW_SECS: i64 = 300;
 
+/// [E132] The Closing Sniper's default hold: how long the favorite's bid must
+/// have held at or above the hold floor before it buys. A replay of two hours of
+/// Polymarket International BTC 15-minute books (2026-12-17, 7 windows) found the
+/// favorite crosses 0.97-0.98 in under a minute and then sits at 0.99 or better
+/// with no ask: a 120 s hold bought in 0 of 7 windows, 30 s in 4 of 7, at the
+/// same band. Kalshi keeps the longer hold its live record was earned under.
+#[cfg(feature = "intl_clob")]
+pub const SNIPER_HOLD_SECS: i64 = 30;
+#[cfg(not(feature = "intl_clob"))]
+pub const SNIPER_HOLD_SECS: i64 = 120;
+
 /// Whether this venue publishes the hourly crypto markets' history (settled
 /// results and per-minute quotes) that GBoost plan B's training store can be
 /// backfilled from through [`fetch_hourly_history`]. Kalshi does (public

@@ -1100,10 +1100,9 @@ pub const SNIPER_MAX_EXPOSURE_USDC: Decimal = dec!(5);
 /// The favorite's ask must sit inside this band (inclusive).
 pub const SNIPER_MIN_ASK: Decimal = dec!(0.97);
 pub const SNIPER_MAX_ASK: Decimal = dec!(0.98);
-/// The favorite's bid must have held at or above this ...
+/// The favorite's bid must have held at or above this for the hold time (a
+/// venue default, `venues::SNIPER_HOLD_SECS`) before the sniper buys.
 pub const SNIPER_HOLD_FLOOR: Decimal = dec!(0.94);
-/// ... for this many seconds without a break.
-pub const SNIPER_HOLD_SECS: i64 = 120;
 
 
 // ============================================================================

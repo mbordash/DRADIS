@@ -1423,8 +1423,9 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
                 "The favorite's bid must stay at or above this, without a break, for the Hold Time before a buy, so \
                  a brief spike to the band does not count.").range(0.50, 0.99).step(0.01).classes(&["crypto"]));
             v.push(F::new(g, e, "sniper_hold_secs", "Hold Time", "secs", true,
-                "How long the favorite's bid must have held at or above the Hold Floor. 0 buys the first tick in \
-                 the band.").range(0.0, 900.0).step(10.0).classes(&["crypto"]));
+                "How long the favorite's bid must have held at or above the Hold Floor (default 30 s on Polymarket \
+                 International, where a favorite crosses the band in under a minute; 120 s elsewhere). 0 buys the \
+                 first tick in the band.").range(0.0, 900.0).step(5.0).classes(&["crypto"]));
             v.push(F::new(g, e, "sniper_window_secs", "Entry Window", "secs", false,
                 "Entries only in this many seconds before the 15-minute market closes (default 600 s on Polymarket \
                  International, where a settled favorite is priced past the band early; 300 s elsewhere). The \

@@ -1988,6 +1988,9 @@ mod tests {
                 // Polymarket International, whose favorites leave the band
                 // early; 300 s elsewhere), so no venue-neutral profile sets it.
                 "sniper_window_secs",
+                // [E132] Likewise its hold time (30 s on Polymarket International,
+                // whose favorites cross the band in under a minute; 120 s elsewhere).
+                "sniper_hold_secs",
                 // Polymarket US's taker rate is the operator's fee tier, set by
                 // their own 30-day volume since 2026-11-06: an account fact, so
                 // applying a profile never resets it.

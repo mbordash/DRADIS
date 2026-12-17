@@ -126,8 +126,8 @@ NON_PROFILE_FIELDS = {
     "squadron_held", "held_reviewed",
     # [E113] the operator's own entry cutoff; [E132] the Closing Sniper's switch
     # (on for a fresh install, off for one that predates it, never a profile's)
-    # and its entry window (a venue default, venues::SNIPER_WINDOW_SECS).
-    "entry_cutoff_secs", "sniper_enabled", "sniper_window_secs",
+    # and its entry window and hold time (venue defaults, venues::SNIPER_*).
+    "entry_cutoff_secs", "sniper_enabled", "sniper_window_secs", "sniper_hold_secs",
 }
 NON_PROFILE_PREFIXES = ("bookline_board_", "autoscale_")
 

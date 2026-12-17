@@ -336,7 +336,7 @@ fn default_sniper_max_exposure_usdc()  -> Decimal { config::SNIPER_MAX_EXPOSURE_
 fn default_sniper_min_ask()            -> Decimal { config::SNIPER_MIN_ASK }
 fn default_sniper_max_ask()            -> Decimal { config::SNIPER_MAX_ASK }
 fn default_sniper_hold_floor()         -> Decimal { config::SNIPER_HOLD_FLOOR }
-fn default_sniper_hold_secs()          -> i64     { config::SNIPER_HOLD_SECS }
+fn default_sniper_hold_secs()          -> i64     { crate::venues::SNIPER_HOLD_SECS }
 fn default_sniper_window_secs()        -> i64     { crate::venues::SNIPER_WINDOW_SECS }
 fn default_bookline_max_exposure_usdc() -> Decimal { config::BOOKLINE_MAX_EXPOSURE_USDC }
 fn default_helm_enabled() -> bool { config::HELM_ENABLED }
@@ -2153,7 +2153,7 @@ impl Default for DynamicConfig {
             sniper_min_ask: config::SNIPER_MIN_ASK,
             sniper_max_ask: config::SNIPER_MAX_ASK,
             sniper_hold_floor: config::SNIPER_HOLD_FLOOR,
-            sniper_hold_secs: config::SNIPER_HOLD_SECS,
+            sniper_hold_secs: crate::venues::SNIPER_HOLD_SECS,
             sniper_window_secs: crate::venues::SNIPER_WINDOW_SECS,
             helm_enabled: config::HELM_ENABLED,
             helm_live_enabled: config::HELM_LIVE_ENABLED,
