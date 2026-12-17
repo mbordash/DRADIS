@@ -82,8 +82,28 @@ fn real_ask(ask: Decimal, depth: Decimal) -> Option<Decimal> {
     (ask > Decimal::ZERO && ask < Decimal::ONE && depth > Decimal::ZERO).then_some(ask)
 }
 
-/// The favorite among the asks that are really there; `None` with neither.
-pub fn favorite(yes_ask: Decimal, yes_depth: Decimal, no_ask: Decimal, no_depth: Decimal) -> Option<Fav> {
+/// A bid that is really there: an empty bid side reads 0.
+fn real_bid(bid: Decimal) -> Option<Decimal> {
+    (bid > Decimal::ZERO && bid < Decimal::ONE).then_some(bid)
+}
+
+/// The favorite: the side with the higher bid, or, with no bid on either side,
+/// the higher ask that is really there; `None` with neither.
+///
+/// The bid decides first because it is what the hold run tracks, and because
+/// late in a window the winning side's ask is often gone (nobody sells below
+/// $1) while the losing side still offers at a cent or two. Choosing by asks
+/// alone named the loser the favorite on those ticks, read its empty bid, and
+/// restarted the run, so on Polymarket International's books the 120 s hold
+/// was never reached (0 entries in the first ~35 demo windows, 2026-12-17).
+pub fn favorite(yes_bid: Decimal, yes_ask: Decimal, yes_depth: Decimal,
+                no_bid: Decimal, no_ask: Decimal, no_depth: Decimal) -> Option<Fav> {
+    match (real_bid(yes_bid), real_bid(no_bid)) {
+        (Some(y), Some(n)) if y != n => return Some(if y > n { Fav::Yes } else { Fav::No }),
+        (Some(_), None) => return Some(Fav::Yes),
+        (None, Some(_)) => return Some(Fav::No),
+        _ => {}
+    }
     match (real_ask(yes_ask, yes_depth), real_ask(no_ask, no_depth)) {
         (Some(y), Some(n)) => Some(if y >= n { Fav::Yes } else { Fav::No }),
         (Some(_), None) => Some(Fav::Yes),
@@ -211,8 +231,8 @@ impl Strategy for SniperStrategy {
         // The run is tracked on every tick, inside the window or not, so a
         // favorite that settled early is ready the moment the window opens. A
         // quiet book (an old snapshot) does not break it: nothing has changed.
-        let Some(side) = favorite(snap.yes_ask, snap.yes_ask_depth, snap.no_ask, snap.no_ask_depth) else {
-            idle("no asks on either side");
+        let Some(side) = favorite(snap.yes_bid, snap.yes_ask, snap.yes_ask_depth, snap.no_bid, snap.no_ask, snap.no_ask_depth) else {
+            idle("no bids or asks on either side");
             return Ok(StrategySignal::NoSignal);
         };
         let (token, bid, ask, ask_depth, fee_bps) = match side {
@@ -232,8 +252,13 @@ impl Strategy for SniperStrategy {
             return Ok(StrategySignal::NoSignal);
         }
         if held < dc.sniper_hold_secs {
-            idle(&format!("{} bid {} has held at or above {} for {}s of {}s",
-                side.label(), bid, dc.sniper_hold_floor, held, dc.sniper_hold_secs));
+            if bid > Decimal::ZERO {
+                idle(&format!("{} bid {} has held at or above {} for {}s of {}s",
+                    side.label(), bid, dc.sniper_hold_floor, held, dc.sniper_hold_secs));
+            } else {
+                idle(&format!("{} has no bid yet (needs one at or above {} for {}s)",
+                    side.label(), dc.sniper_hold_floor, dc.sniper_hold_secs));
+            }
             return Ok(StrategySignal::NoSignal);
         }
         if ask < dc.sniper_min_ask || ask > dc.sniper_max_ask {
@@ -329,12 +354,26 @@ mod tests {
 
     #[test]
     fn the_favorite_is_the_higher_ask_that_is_really_there() {
-        assert_eq!(favorite(dec!(0.98), dec!(10), dec!(0.03), dec!(10)), Some(Fav::Yes));
-        assert_eq!(favorite(dec!(0.02), dec!(10), dec!(0.975), dec!(10)), Some(Fav::No));
+        // No bids: the asks decide.
+        let z = Decimal::ZERO;
+        assert_eq!(favorite(z, dec!(0.98), dec!(10), z, dec!(0.03), dec!(10)), Some(Fav::Yes));
+        assert_eq!(favorite(z, dec!(0.02), dec!(10), z, dec!(0.975), dec!(10)), Some(Fav::No));
         // An empty side reads 1.00 with no depth: not the favorite.
-        assert_eq!(favorite(dec!(0.98), dec!(10), dec!(1), dec!(0)), Some(Fav::Yes));
-        assert_eq!(favorite(dec!(1), dec!(0), dec!(0.03), dec!(4)), Some(Fav::No));
-        assert_eq!(favorite(dec!(1), dec!(0), dec!(1), dec!(0)), None);
+        assert_eq!(favorite(z, dec!(0.98), dec!(10), z, dec!(1), dec!(0)), Some(Fav::Yes));
+        assert_eq!(favorite(z, dec!(1), dec!(0), z, dec!(0.03), dec!(4)), Some(Fav::No));
+        assert_eq!(favorite(z, dec!(1), dec!(0), z, dec!(1), dec!(0)), None);
+    }
+
+    #[test]
+    fn the_favorite_with_no_ask_left_is_still_the_favorite() {
+        // Late in a window: YES bid 0.998, nobody selling YES; NO offered at
+        // 0.01 with no bid. The ask-only rule named NO and reset the run.
+        let z = Decimal::ZERO;
+        assert_eq!(favorite(dec!(0.998), dec!(1), z, z, dec!(0.01), dec!(50)), Some(Fav::Yes));
+        assert_eq!(favorite(z, dec!(0.01), dec!(50), dec!(0.97), dec!(1), z), Some(Fav::No));
+        // Both bids: the higher one; equal bids fall through to the asks.
+        assert_eq!(favorite(dec!(0.02), dec!(0.98), dec!(5), dec!(0.96), dec!(0.97), dec!(5)), Some(Fav::No));
+        assert_eq!(favorite(dec!(0.5), dec!(0.52), dec!(5), dec!(0.5), dec!(0.51), dec!(5)), Some(Fav::Yes));
     }
 
     #[test]
