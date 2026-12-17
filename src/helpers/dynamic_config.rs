@@ -3996,6 +3996,7 @@ mod tests {
         assert!(!cfg.ultra_short_market_enabled, "an old row must not open the 15-minute market");
         assert_eq!(cfg.sniper_contracts, config::SNIPER_CONTRACTS);
         assert_eq!(cfg.sniper_window_secs, crate::venues::SNIPER_WINDOW_SECS);
+        assert_eq!(cfg.sniper_hold_secs, crate::venues::SNIPER_HOLD_SECS);
         assert_eq!(cfg.momentum_resting_tp_enabled, config::MOMENTUM_RESTING_TP_ENABLED);
         assert_eq!(cfg.momentum_max_break_even_win_rate, config::MOMENTUM_MAX_BREAK_EVEN_WIN_RATE);
         assert_eq!(cfg.momentum_break_even_gate_enforce, config::MOMENTUM_BREAK_EVEN_GATE_ENFORCE);

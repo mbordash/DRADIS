@@ -19,7 +19,8 @@
 //! to settlement.
 //!
 //! The rule, in order:
-//! 1. The favorite is the side with the higher ask.
+//! 1. The favorite is the side with the higher bid (the higher real ask when
+//!    neither side has a bid).
 //! 2. Its bid must have held at or above `sniper_hold_floor` for
 //!    `sniper_hold_secs` without a break, so a one-tick spike does not count.
 //! 3. Only in the last `sniper_window_secs` before the close (the venue loop's
@@ -59,16 +60,18 @@ pub const KIND: &str = "sniper";
 const MAX_SNAPSHOT_AGE_SECS: i64 = 10;
 /// Evaluations further apart than this break a hold run: the bid was not being
 /// watched, so it cannot be said to have held. Loose enough for a slow tick
-/// (Kalshi's dashboard pass runs inline) not to cost a two-minute run.
+/// (Kalshi's dashboard pass runs inline) not to cost a run; the loops tick every
+/// 50 ms, so even the 30 s Polymarket International hold is watched hundreds of
+/// times, not two or three.
 const HOLD_GAP_SECS: i64 = 15;
 /// The venue loops' default last-minute entry cutoff on a 15-minute market.
 const ULTRA_ENTRY_CUTOFF_SECS: i64 = 60;
 /// Runs not touched for this long are dropped (markets rotate every 15 minutes).
 const RUN_PRUNE_SECS: i64 = 3600;
 
-/// Which side the market favors on a tick, by the higher ask (as the scripted
-/// sniper decides it). Ties go to YES, which is as arbitrary as any choice and
-/// only matters on a 50/50 book the band rejects anyway.
+/// Which side the market favors on a tick, by the higher bid, else the higher
+/// real ask (see [`favorite`]). Ties go to YES, which is as arbitrary as any
+/// choice and only matters on a 50/50 book the hold floor rejects anyway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fav { Yes, No }
 
@@ -232,7 +235,7 @@ impl Strategy for SniperStrategy {
         // favorite that settled early is ready the moment the window opens. A
         // quiet book (an old snapshot) does not break it: nothing has changed.
         let Some(side) = favorite(snap.yes_bid, snap.yes_ask, snap.yes_ask_depth, snap.no_bid, snap.no_ask, snap.no_ask_depth) else {
-            idle("no bids or asks on either side");
+            idle("no clear favorite (no bid leads and no ask on either side)");
             return Ok(StrategySignal::NoSignal);
         };
         let (token, bid, ask, ask_depth, fee_bps) = match side {
@@ -353,7 +356,7 @@ mod tests {
     fn at(s: i64) -> DateTime<Utc> { DateTime::from_timestamp(1_800_000_000 + s, 0).unwrap() }
 
     #[test]
-    fn the_favorite_is_the_higher_ask_that_is_really_there() {
+    fn with_no_bids_the_favorite_is_the_higher_ask_that_is_really_there() {
         // No bids: the asks decide.
         let z = Decimal::ZERO;
         assert_eq!(favorite(z, dec!(0.98), dec!(10), z, dec!(0.03), dec!(10)), Some(Fav::Yes));
