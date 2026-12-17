@@ -83,7 +83,7 @@ pub fn scope_for_group(group: &str) -> Option<ConfigScope> {
         // they belong to neither card alone. Squadron, because the vipers read them
         // from the per-tick squadron snapshot.
         "Sports Lines" => ConfigScope::Squadron,
-        "Anchor" | "Arbitrage" | "Basis" | "Bookline" | "Convergence" | "FairValue" | "GBoost"
+        "Anchor" | "Arbitrage" | "Basis" | "Bookline" | "Closing Sniper" | "Convergence" | "FairValue" | "GBoost"
         | "Maker" | "Momentum" | "Time Decay" | "TrendReversal" => ConfigScope::Squadron,
         // Helm's posture knobs: read from the squadron snapshot like every
         // viper, overridable per position on the squadron page.
@@ -1393,6 +1393,41 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
                  readable anchor is used. 1.00 (the default since 1.8.6) switches this trigger off, since a bid can never \
                  pay a full dollar over the model's value, and the dial sells on the take-profit alone; 0.02 sold \
                  range-week holds well below what settlement paid.").range(-0.10, 1.00).step(0.005).classes(&["crypto"]));
+        }
+        // ── [E132] Closing Sniper (15-minute crypto, hold to settlement) ─────
+        // MUST equal the Control Tower card name in `VIPER_DEFS` (see Bookline).
+        {
+            let g = "Closing Sniper"; let e = Some("sniper_enabled");
+            v.push(F::new(g, e, "sniper_enabled", "Enabled", "bool", false,
+                "Run the Closing Sniper on each crypto squadron's 15-minute market. In the last few minutes it buys the \
+                 side the market already prices near certain, once that side's bid has held high for a while, and holds \
+                 it to settlement with no exit order. A win earns the few cents between the price and $1, less the fee; \
+                 a loss costs the whole stake, so one loss can undo dozens of wins. The market prices these favorites \
+                 close to fairly: treat it as a way to watch a viper work, not as an edge. Trades the way every viper \
+                 does: simulated while the instance is in ghost mode, real orders otherwise. Needs Ultra-short Market \
+                 on (Polymarket US lists no 15-minute markets, so it idles there).").classes(&["crypto"]));
+            v.push(F::new(g, e, "sniper_contracts", "Contracts", "decimal", false,
+                "Contracts per entry: whole contracts on Kalshi and Polymarket US, at least 5 shares on Polymarket \
+                 International. The ask must show at least this many or the entry waits. A loss costs about this many \
+                 dollars.").range(1.0, 1000.0).step(1.0).classes(&["crypto"]));
+            v.push(F::new(g, e, "sniper_max_exposure_usdc", "Max Exposure", "usd", false,
+                "Ceiling on this squadron's open sniper cost until settlement. Contracts times the price is one \
+                 position; the default allows one at a time.").min(0.0).step(1.0).unit("USDC").classes(&["crypto"]));
+            v.push(F::new(g, e, "sniper_min_ask", "Min Price", "price", false,
+                "Lowest ask the favorite is bought at. Cheaper favorites lose more often: the price is the market's own \
+                 estimate of the chance it wins.").range(0.50, 0.99).step(0.005).classes(&["crypto"]));
+            v.push(F::new(g, e, "sniper_max_ask", "Max Price", "price", false,
+                "Highest ask the favorite is bought at. Above it a win pays too little to cover the fee and the \
+                 occasional loss.").range(0.50, 0.99).step(0.005).classes(&["crypto"]));
+            v.push(F::new(g, e, "sniper_hold_floor", "Hold Floor", "price", true,
+                "The favorite's bid must stay at or above this, without a break, for the Hold Time before a buy, so \
+                 a brief spike to the band does not count.").range(0.50, 0.99).step(0.01).classes(&["crypto"]));
+            v.push(F::new(g, e, "sniper_hold_secs", "Hold Time", "secs", true,
+                "How long the favorite's bid must have held at or above the Hold Floor. 0 buys the first tick in \
+                 the band.").range(0.0, 900.0).step(10.0).classes(&["crypto"]));
+            v.push(F::new(g, e, "sniper_window_secs", "Entry Window", "secs", false,
+                "Entries only in this many seconds before the 15-minute market closes. The instance's entry cutoff \
+                 (60 s by default) still stops entries in the final minute.").range(30.0, 900.0).step(10.0).classes(&["crypto"]));
         }
         // ── Bookline (sports, maker-first, ghost-only) ────────────────────────
         // MUST equal the Control Tower card name in `VIPER_DEFS`: both ViperCard and

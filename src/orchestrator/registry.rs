@@ -25,6 +25,7 @@ use crate::vipers::trendreversal_impl::TrendReversalStrategyImpl;
 use crate::vipers::convergence_impl::ConvergenceStrategyImpl;
 use crate::vipers::fairvalue_impl::FairValueStrategyImpl;
 use crate::vipers::anchor_impl::AnchorStrategy;
+use crate::vipers::sniper_impl::SniperStrategy;
 use crate::vipers::bookline_impl::BooklineStrategy;
 use crate::vipers::helm_impl::HelmStrategy;
 use crate::config;
@@ -127,6 +128,9 @@ impl StrategyRegistry {
             // Market-anchored gamma on hourly crypto markets: a taker buy of the
             // cheap side, held to settlement, with its own ledger of readings.
             Box::new(AnchorStrategy::new())                as Box<dyn Strategy>,
+            // [E132] The favorite in the last minutes of the 15-minute market,
+            // held to settlement.
+            Box::new(SniperStrategy::new())                as Box<dyn Strategy>,
             Box::new(BooklineStrategy::new())              as Box<dyn Strategy>,
             // The operator's viper. Selected only by the `helm` class, which
             // carries nothing else; on every other class the kind filter below
@@ -194,6 +198,9 @@ impl StrategyRegistry {
             // Holds taker positions to settlement, so an orphan on an hourly
             // market it was flying is adopted under its name and left to settle.
             crate::vipers::anchor_impl::STRATEGY_NAME,
+            // [E132] Holds to settlement as well: an orphan on a 15-minute
+            // market it flies is adopted under its name and left to settle.
+            crate::vipers::sniper_impl::STRATEGY_NAME,
             // Last, so it is the lowest adoption priority: an on-chain orphan
             // that no running viper claims must never be adopted as the
             // operator's conviction. Inside a Helm squadron the running set is
@@ -229,6 +236,7 @@ pub fn strategy_name_to_kind(name: &str) -> &'static str {
         "FairValueStrategy"     => "fairvalue",
         "BooklineStrategy"      => "bookline",
         crate::vipers::anchor_impl::STRATEGY_NAME => crate::vipers::anchor_impl::KIND,
+        crate::vipers::sniper_impl::STRATEGY_NAME => crate::vipers::sniper_impl::KIND,
         "TrendReversalStrategy" => "trendcapture",
         "TrendCaptureStrategy"  => "trendcapture", // legacy alias (pre-rename positions)
         crate::vipers::helm_impl::STRATEGY_NAME => crate::vipers::helm_impl::KIND,
@@ -303,10 +311,10 @@ mod class_filter_tests {
     async fn the_crypto_suite_does_not_include_helm() {
         let crypto = kinds(&[
             "arbitrage", "maker", "momentum", "gboost", "basis",
-            "time_decay", "trendcapture", "convergence", "fairvalue", "anchor",
+            "time_decay", "trendcapture", "convergence", "fairvalue", "anchor", "sniper",
         ]);
         let got = StrategyRegistry::create_strategies_for_kinds(&crypto);
-        assert_eq!(got.len(), 10);
+        assert_eq!(got.len(), 11);
         assert!(!got.iter().any(|s| s.name() == "HelmStrategy"));
     }
 
@@ -328,8 +336,18 @@ mod class_filter_tests {
     fn anchor_adopts_orphans_under_its_name() {
         let names = StrategyRegistry::strategy_names();
         let anchor = StrategyRegistry::get_strategy_priority(crate::vipers::anchor_impl::STRATEGY_NAME).expect("in the adoption order");
-        assert_eq!(anchor, names.len() - 2);
+        assert_eq!(anchor, names.len() - 3);
         assert!(anchor > StrategyRegistry::get_strategy_priority("BooklineStrategy").unwrap());
+    }
+
+    /// [E132] The Closing Sniper holds to settlement too: adopted under its
+    /// name, after Anchor and ahead of Helm.
+    #[test]
+    fn sniper_adopts_orphans_under_its_name() {
+        let names = StrategyRegistry::strategy_names();
+        let sniper = StrategyRegistry::get_strategy_priority(crate::vipers::sniper_impl::STRATEGY_NAME).expect("in the adoption order");
+        assert_eq!(sniper, names.len() - 2);
+        assert_eq!(crate::orchestrator::registry::strategy_name_to_kind(crate::vipers::sniper_impl::STRATEGY_NAME), "sniper");
     }
 
     /// The pre-rename position label still selects the renamed impl.

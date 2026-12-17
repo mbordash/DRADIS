@@ -687,7 +687,9 @@ These can be adjusted live without restarting the bot:
   Enable flags: enable_momentum, enable_maker, enable_basis, enable_gboost,
                 enable_time_decay, enable_arbitrage, enable_trendcapture,
                 enable_fairvalue, enable_convergence, anchor_enabled
-                (bookline_enabled is operator-only: recommend it in prose, never in the json block)
+                (bookline_enabled and the Closing Sniper's sniper_* knobs are operator-only: recommend
+                them in prose, never in the json block; the sniper holds to settlement and its record of
+                small wins is no evidence of edge, so never recommend sizing it up on win rate)
 
 == Scope of the trade list ==
 The trades in the user message are this squadron's market class only; other
@@ -811,6 +813,7 @@ fn viper_key_prefix(strategy: &str) -> &'static str {
         "fairvalue" => "fairvalue",
         "convergence" => "convergence",
         "anchor" => "anchor",
+        "sniper" => "sniper",
         "bookline" => "bookline",
         "helm" => "helm",
         _ => "",
@@ -1351,14 +1354,14 @@ fn build_user_prompt_for(
     lines.push(format!(
         "Ghost mode: {} | Strategies enabled on this squadron (n/a = not flown on this market class): \
          Momentum={}, Maker={}, Basis={}, GBoost={}, TimeDecay={}, Arbitrage={}, TrendCapture={}, \
-         FairValue={}, Convergence={}, Anchor={}, Bookline={}",
+         FairValue={}, Convergence={}, Anchor={}, ClosingSniper={}, Bookline={}",
         dyn_cfg.ghost_mode,
         sw("momentum", dyn_cfg.enable_momentum), sw("maker", dyn_cfg.enable_maker),
         sw("basis", dyn_cfg.enable_basis), sw("gboost", dyn_cfg.enable_gboost),
         sw("time_decay", dyn_cfg.enable_time_decay), sw("arbitrage", dyn_cfg.enable_arbitrage),
         sw("trendcapture", dyn_cfg.enable_trendcapture), sw("fairvalue", dyn_cfg.enable_fairvalue),
         sw("convergence", dyn_cfg.enable_convergence), sw("anchor", dyn_cfg.anchor_enabled),
-        sw("bookline", dyn_cfg.bookline_enabled),
+        sw("sniper", dyn_cfg.sniper_enabled), sw("bookline", dyn_cfg.bookline_enabled),
     ));
     lines.push(format!(
         "Momentum: momentum_stop_loss_pct={:.0}%, momentum_target_profit_pct={:.0}%, momentum_min_trade_size_usdc=${}, momentum_max_trade_size_usdc=${}, momentum_max_exposure_usdc=${}",

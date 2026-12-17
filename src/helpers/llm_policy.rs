@@ -107,9 +107,13 @@ pub fn is_money_field(key: &str) -> bool {
 /// is the collateral sweep: it moves the operator's funds on-chain. So is the
 /// daily drawdown limit: it is the guard over every other change the advisor
 /// makes, and the circuit breaker that demotes the advisor cannot be the only
-/// thing standing between it and raising its own ceiling.
+/// thing standing between it and raising its own ceiling. [E132] So is every
+/// Closing Sniper knob: its record is a run of small wins up to the loss that
+/// costs the whole stake, exactly the record that would talk an advisor into
+/// sizing it up.
 pub fn is_mode_field(key: &str) -> bool {
     key == "ghost_mode" || key == "collateral_sweep_enabled" || key == "max_daily_drawdown_usdc"
+        || key.starts_with("sniper_")
 }
 
 /// Per-change policy verdict.
@@ -125,7 +129,7 @@ pub enum Verdict {
 /// `tier` must already account for kill switch / breaker demotion.
 pub fn evaluate_change(tier: i64, c: &ValidatedChange, knobs: &PolicyKnobs) -> Verdict {
     if is_mode_field(&c.key) {
-        return Verdict::Hold("mode flips and the daily drawdown limit require human approval at every tier".into());
+        return Verdict::Hold("mode flips, the daily drawdown limit and the Closing Sniper require human approval at every tier".into());
     }
     match tier {
         3 => Verdict::Apply,
@@ -439,6 +443,16 @@ mod tests {
         let c = change("ghost_mode", None);
         for tier in 1..=3 {
             assert!(matches!(evaluate_change(tier, &c, &knobs()), Verdict::Hold(_)));
+        }
+    }
+
+    #[test]
+    fn closing_sniper_knobs_held_at_every_tier() {
+        for key in ["sniper_enabled", "sniper_contracts", "sniper_max_exposure_usdc", "sniper_max_ask"] {
+            let c = change(key, Some(0.01));
+            for tier in 1..=3 {
+                assert!(matches!(evaluate_change(tier, &c, &knobs()), Verdict::Hold(_)), "{key} at tier {tier}");
+            }
         }
     }
 

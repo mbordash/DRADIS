@@ -750,6 +750,14 @@ export const VIPER_DEFS: ViperDef[] = [
     description: 'Hourly crypto, market-anchored gamma: takes the index level from the market\'s own price and the move from the oracle feed, buys the cheap side as a taker when the anchored fair clears the ask, holds to settlement with no exit order. Simulated in ghost mode, real orders otherwise; every fill\'s model reading also goes to its own ledger',
   },
   {
+    name: 'Closing Sniper',
+    enableKey: 'sniper_enabled',
+    accentColor: 'orange',
+    statusKey: 'sniper',
+    strategyName: 'SniperStrategy',
+    description: '15-minute crypto: in the last few minutes, buys the side the market already prices near certain once its bid has held high, and holds it to settlement. Small wins, rare whole-stake losses; prices are close to fair, so watch it rather than expect an edge. Needs Ultra-short Market on; simulated in ghost mode, real orders otherwise',
+  },
+  {
     name: 'Helm',
     enableKey: 'helm_enabled',
     instanceSwitch: 'Helm',

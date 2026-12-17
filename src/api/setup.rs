@@ -1978,6 +1978,12 @@ mod tests {
                 // not a risk posture: applying a profile never adds or drops the
                 // ultra-short market.
                 "ultra_short_market_enabled",
+                // [E132] The Closing Sniper ships on for a fresh install and off
+                // for an install that predates it; a profile must neither arm it
+                // on an existing (possibly real-money) instance nor switch off
+                // the one a new operator is watching. Its sizing knobs are in
+                // every profile like any viper's.
+                "sniper_enabled",
                 // Polymarket US's taker rate is the operator's fee tier, set by
                 // their own 30-day volume since 2026-11-06: an account fact, so
                 // applying a profile never resets it.

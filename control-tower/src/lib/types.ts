@@ -313,6 +313,16 @@ export interface DynamicConfig {
   anchor_take_profit_pct?: string;
   anchor_exit_fair_edge?: string;
 
+  // ── [E132] Closing Sniper (15-minute crypto, hold to settlement) ─────────────
+  sniper_enabled?: boolean;
+  sniper_contracts?: string;
+  sniper_max_exposure_usdc?: string;
+  sniper_min_ask?: string;
+  sniper_max_ask?: string;
+  sniper_hold_floor?: string;
+  sniper_hold_secs?: number;
+  sniper_window_secs?: number;
+
   // ── Helm Viper (the operator's own position, posture-enforced exit) ─────────
   helm_enabled?: boolean;
   helm_live_enabled?: boolean;

@@ -1084,6 +1084,29 @@ pub const ANCHOR_TAKE_PROFIT_PCT: Decimal = dec!(0.50);
 /// $14.60 less than settlement would have paid (2026-11-02 to 11-07).
 pub const ANCHOR_EXIT_FAIR_EDGE: Decimal = dec!(1.00);
 
+// ── [E132] Closing Sniper (15-minute crypto markets, hold to settlement) ──────
+// Buys the favorite in the last minutes of the squadron's ultra-short market
+// once its bid has held near certainty, and holds it to settlement. A win earns
+// the cents below $1, a loss the whole stake: sized small on purpose. On for a
+// fresh install (which starts in ghost mode) so a new operator sees a viper
+// working; an existing install's stored config keeps it off until switched on.
+// See `vipers::sniper_impl`.
+pub const ENABLE_SNIPER_TRADING: bool = true;
+/// Contracts per entry (whole contracts on Kalshi and Polymarket US; at least
+/// the venue's minimum order, 5 shares on Polymarket International).
+pub const SNIPER_CONTRACTS: Decimal = dec!(5);
+/// Per-squadron cap on open sniper cost, in dollars: one position at a time.
+pub const SNIPER_MAX_EXPOSURE_USDC: Decimal = dec!(5);
+/// The favorite's ask must sit inside this band (inclusive).
+pub const SNIPER_MIN_ASK: Decimal = dec!(0.97);
+pub const SNIPER_MAX_ASK: Decimal = dec!(0.98);
+/// The favorite's bid must have held at or above this ...
+pub const SNIPER_HOLD_FLOOR: Decimal = dec!(0.94);
+/// ... for this many seconds without a break.
+pub const SNIPER_HOLD_SECS: i64 = 120;
+/// Entries only in the last this-many seconds before the market closes.
+pub const SNIPER_WINDOW_SECS: i64 = 300;
+
 
 // ============================================================================
 // HELM — the operator's own position, with the engine holding the exit

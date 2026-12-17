@@ -326,6 +326,7 @@ pub fn key_for(ctx: &StrategyContext, strategy: &str, ghost: bool) -> Option<Rec
 pub fn viper_cap(strategy: &str, dc: &DynamicConfig) -> Option<Decimal> {
     Some(match strategy {
         "AnchorStrategy"        => dc.anchor_max_exposure_usdc,
+        "SniperStrategy"        => dc.sniper_max_exposure_usdc,
         "ArbitrageStrategy"     => dc.arbitrage_max_exposure_usdc,
         "BasisStrategy"         => dc.basis_max_exposure_usdc,
         "BooklineStrategy"      => dc.bookline_max_exposure_usdc,
@@ -344,8 +345,12 @@ pub fn viper_cap(strategy: &str, dc: &DynamicConfig) -> Option<Decimal> {
 /// operator's own decision on each intent, and the operator's scripted vipers
 /// [E86], whose size is exactly what the script asks for (and what the paper
 /// ledger traded while the viper was off live, so paper and live compare).
+/// [E132] Nor the Closing Sniper: a run of small wins is what its payoff looks
+/// like right up to the loss that costs the whole stake, so its record is no
+/// reason to grow it, and its size is whole contracts at the venue minimum.
 pub fn scalable(strategy: &str) -> bool {
-    strategy != "HelmStrategy" && crate::vipers::scripted::store::script_of(strategy).is_none()
+    strategy != "HelmStrategy" && strategy != crate::vipers::sniper_impl::STRATEGY_NAME
+        && crate::vipers::scripted::store::script_of(strategy).is_none()
 }
 
 fn scale_leg(p: &mut OrderParams, factor: Decimal) {

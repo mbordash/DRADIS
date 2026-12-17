@@ -124,6 +124,9 @@ NON_PROFILE_FIELDS = {
     "ultra_short_market_enabled",
     "us_taker_fee_rate", "max_daily_drawdown_usdc",
     "squadron_held", "held_reviewed",
+    # [E113] the operator's own entry cutoff; [E132] the Closing Sniper's switch
+    # (on for a fresh install, off for one that predates it, never a profile's).
+    "entry_cutoff_secs", "sniper_enabled",
 }
 NON_PROFILE_PREFIXES = ("bookline_board_", "autoscale_")
 

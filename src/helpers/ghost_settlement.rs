@@ -299,6 +299,8 @@ pub(crate) fn taker_entry_strategy(strategy: &str) -> bool {
             | "ConvergenceStrategy" | "TrendReversalStrategy" => true,
         // Anchor buys the cheap side at the ask with a fill-and-kill order.
         crate::vipers::anchor_impl::STRATEGY_NAME => true,
+        // [E132] The Closing Sniper takes the favorite's ask with a FAK.
+        crate::vipers::sniper_impl::STRATEGY_NAME => true,
         // Read from the constant rather than assumed: Basis enters as a
         // maker on every shipped profile, but the switch is compile-time,
         // and a profile that flips it should get the matching fee without
@@ -372,7 +374,9 @@ const CLOSED_HOLD_PROBES_PER_PASS: usize = 8;
 /// later pass. Anchor's rows are skipped: it books its own from its ledger,
 /// keyed differently, and two writers would double book. Only this session's
 /// rows are read; an earlier session's are the startup sweep's
-/// (`close_stale_ghost_positions`). At most `CLOSED_HOLD_PROBES_PER_PASS`
+/// (`close_stale_ghost_positions`), which deletes them, except the holds of
+/// `db::RESTART_SETTLED_GHOST_STRATEGIES`: those it re-stamps with the running
+/// session so this sweep scores them [E132]. At most `CLOSED_HOLD_PROBES_PER_PASS`
 /// venue lookups per pass.
 ///
 /// Returns the number of holds settled this pass.

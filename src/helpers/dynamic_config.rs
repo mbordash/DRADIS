@@ -328,6 +328,16 @@ fn default_anchor_entry_dwell_secs() -> i64 { config::ANCHOR_ENTRY_DWELL_SECS }
 fn default_anchor_exit_enabled()       -> bool    { config::ANCHOR_EXIT_ENABLED }
 fn default_anchor_take_profit_pct()    -> Decimal { config::ANCHOR_TAKE_PROFIT_PCT }
 fn default_anchor_exit_fair_edge()     -> Decimal { config::ANCHOR_EXIT_FAIR_EDGE }
+// [E132] Closing Sniper. No `default_sniper_enabled`: a stored row without the
+// field (an install from before this viper) reads it off; only a fresh install's
+// `Default` turns it on (`config::ENABLE_SNIPER_TRADING`).
+fn default_sniper_contracts()          -> Decimal { config::SNIPER_CONTRACTS }
+fn default_sniper_max_exposure_usdc()  -> Decimal { config::SNIPER_MAX_EXPOSURE_USDC }
+fn default_sniper_min_ask()            -> Decimal { config::SNIPER_MIN_ASK }
+fn default_sniper_max_ask()            -> Decimal { config::SNIPER_MAX_ASK }
+fn default_sniper_hold_floor()         -> Decimal { config::SNIPER_HOLD_FLOOR }
+fn default_sniper_hold_secs()          -> i64     { config::SNIPER_HOLD_SECS }
+fn default_sniper_window_secs()        -> i64     { config::SNIPER_WINDOW_SECS }
 fn default_bookline_max_exposure_usdc() -> Decimal { config::BOOKLINE_MAX_EXPOSURE_USDC }
 fn default_helm_enabled() -> bool { config::HELM_ENABLED }
 fn default_helm_live_enabled() -> bool { config::HELM_LIVE_ENABLED }
@@ -1679,6 +1689,26 @@ pub struct DynamicConfig {
     #[serde(default = "default_anchor_exit_fair_edge")]
     pub anchor_exit_fair_edge: Decimal,
 
+    // ── [E132] Closing Sniper (15-minute crypto, hold to settlement) ──────────
+    // See `vipers::sniper_impl` and `config::ENABLE_SNIPER_TRADING`.
+    /// Off when a stored row predates the viper; on in a fresh install's defaults.
+    #[serde(default)]
+    pub sniper_enabled: bool,
+    #[serde(default = "default_sniper_contracts")]
+    pub sniper_contracts: Decimal,
+    #[serde(default = "default_sniper_max_exposure_usdc")]
+    pub sniper_max_exposure_usdc: Decimal,
+    #[serde(default = "default_sniper_min_ask")]
+    pub sniper_min_ask: Decimal,
+    #[serde(default = "default_sniper_max_ask")]
+    pub sniper_max_ask: Decimal,
+    #[serde(default = "default_sniper_hold_floor")]
+    pub sniper_hold_floor: Decimal,
+    #[serde(default = "default_sniper_hold_secs")]
+    pub sniper_hold_secs: i64,
+    #[serde(default = "default_sniper_window_secs")]
+    pub sniper_window_secs: i64,
+
     // ── Helm: the operator's own position ───────────────────────────────────
     /// Kill switch for the path that spends: off freezes every Helm squadron at
     /// "intent acknowledged". The intents themselves are untouched.
@@ -1919,7 +1949,9 @@ impl Default for DynamicConfig {
             deploy_max_days_to_close:      config::DEPLOY_MAX_DAYS_TO_CLOSE,
             auto_deploy_politics:          config::AUTO_DEPLOY_POLITICS,
             squadron_retire_linger_secs:   config::SQUADRON_RETIRE_LINGER_SECS,
-            ultra_short_market_enabled:    false,
+            // [E132] A fresh install flies the 15-minute market when the Closing
+            // Sniper ships on, so a new operator's sniper has a market to watch.
+            ultra_short_market_enabled:    config::ENABLE_SNIPER_TRADING,
             max_daily_drawdown_usdc:       Decimal::ZERO,
             auto_deploy_sports:            config::AUTO_DEPLOY_SPORTS,
             kalshi_sports_game_series:     config::KALSHI_SPORTS_GAME_SERIES.to_string(),
@@ -2115,6 +2147,14 @@ impl Default for DynamicConfig {
             anchor_exit_enabled: config::ANCHOR_EXIT_ENABLED,
             anchor_take_profit_pct: config::ANCHOR_TAKE_PROFIT_PCT,
             anchor_exit_fair_edge: config::ANCHOR_EXIT_FAIR_EDGE,
+            sniper_enabled: config::ENABLE_SNIPER_TRADING,
+            sniper_contracts: config::SNIPER_CONTRACTS,
+            sniper_max_exposure_usdc: config::SNIPER_MAX_EXPOSURE_USDC,
+            sniper_min_ask: config::SNIPER_MIN_ASK,
+            sniper_max_ask: config::SNIPER_MAX_ASK,
+            sniper_hold_floor: config::SNIPER_HOLD_FLOOR,
+            sniper_hold_secs: config::SNIPER_HOLD_SECS,
+            sniper_window_secs: config::SNIPER_WINDOW_SECS,
             helm_enabled: config::HELM_ENABLED,
             helm_live_enabled: config::HELM_LIVE_ENABLED,
             custom_vipers: Default::default(),
@@ -2556,6 +2596,7 @@ impl DynamicConfig {
             "trendcapture" => self.enable_trendcapture,
             "bookline"     => self.bookline_enabled,
             "anchor"       => self.anchor_enabled,
+            "sniper"       => self.sniper_enabled,
             // The engine's kill switch for the one path that spends; the intent
             // is still the operator's declaration. `helm_live_enabled` gates
             // real orders separately.
@@ -3111,6 +3152,7 @@ impl DynamicConfig {
             "trendcapture" => self.enable_trendcapture,
             "bookline"     => self.bookline_enabled,
             "anchor"       => self.anchor_enabled,
+            "sniper"       => self.sniper_enabled,
             "helm"         => self.helm_enabled,
             k => match k.strip_prefix(crate::vipers::scripted::store::KIND_PREFIX) {
                 Some(name) => self.custom_viper(name).enabled,
@@ -3918,6 +3960,8 @@ mod tests {
             "anchor_max_adverse_drift_pct",
             "anchor_entry_dwell_secs",
             "anchor_exit_enabled", "anchor_take_profit_pct", "anchor_exit_fair_edge",
+            "sniper_enabled", "sniper_contracts", "sniper_max_exposure_usdc", "sniper_min_ask",
+            "sniper_max_ask", "sniper_hold_floor", "sniper_hold_secs", "sniper_window_secs",
             "helm_enabled", "helm_live_enabled", "helm_max_exposure_usdc",
             "helm_max_open_intents", "helm_entry_window_secs", "helm_min_secs_to_close",
             "helm_fee_verdict_enforce", "helm_fee_max_ratio", "helm_fee_max_notional_pct",
@@ -3946,6 +3990,12 @@ mod tests {
         let cfg: DynamicConfig =
             serde_json::from_value(legacy).expect("an old persisted row must still deserialize");
 
+        // [E132] An install from before the Closing Sniper keeps it, and the
+        // 15-minute market it needs, off: only a fresh install's defaults arm it.
+        assert!(!cfg.sniper_enabled, "an old row must not switch the sniper on");
+        assert!(!cfg.ultra_short_market_enabled, "an old row must not open the 15-minute market");
+        assert_eq!(cfg.sniper_contracts, config::SNIPER_CONTRACTS);
+        assert_eq!(cfg.sniper_window_secs, config::SNIPER_WINDOW_SECS);
         assert_eq!(cfg.momentum_resting_tp_enabled, config::MOMENTUM_RESTING_TP_ENABLED);
         assert_eq!(cfg.momentum_max_break_even_win_rate, config::MOMENTUM_MAX_BREAK_EVEN_WIN_RATE);
         assert_eq!(cfg.momentum_break_even_gate_enforce, config::MOMENTUM_BREAK_EVEN_GATE_ENFORCE);
@@ -4346,7 +4396,7 @@ mod exit_retry_cooldown_tests {
     #[test]
     fn strategy_enabled_follows_each_vipers_own_flag() {
         let mut dc = DynamicConfig::default();
-        let setters: [(&str, fn(&mut DynamicConfig, bool)); 10] = [
+        let setters: [(&str, fn(&mut DynamicConfig, bool)); 11] = [
             ("ArbitrageStrategy",     |d, v| d.enable_arbitrage = v),
             ("MakerStrategy",         |d, v| d.enable_maker = v),
             ("MomentumStrategy",      |d, v| d.enable_momentum = v),
@@ -4357,6 +4407,7 @@ mod exit_retry_cooldown_tests {
             ("FairValueStrategy",     |d, v| d.enable_fairvalue = v),
             ("TrendReversalStrategy", |d, v| d.enable_trendcapture = v),
             ("AnchorStrategy",        |d, v| d.anchor_enabled = v),
+            ("SniperStrategy",        |d, v| d.sniper_enabled = v),
         ];
         for (name, set) in setters {
             set(&mut dc, true);

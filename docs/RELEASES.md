@@ -4,6 +4,11 @@ Customer-facing notes, one entry per Marketplace version, newest first. The
 short form at the top of each entry is what goes in the AWS Marketplace
 version's release notes field; the detail below it is the full account.
 
+## 2.1.0 (unreleased)
+
+- New built-in viper, **Closing Sniper**: in the last five minutes of each crypto squadron's 15-minute market it buys the side the market already prices near certain, once that side's bid has held high for two minutes, and holds it to settlement. Its card says what it is waiting for between trades, so a new install shows a viper working within minutes. On for a fresh install (which starts in ghost mode), together with the 15-minute market it needs; an existing install keeps both off until switched on from Setup. Five contracts at 0.97 to 0.98 by default, one position per squadron, never resized by the auto-scaler, and the LLM advisor may only recommend changes to it. Kalshi and Polymarket International; Polymarket US lists no 15-minute markets and the card says so. Its wins are small and a loss costs the whole stake: it is there to watch, not as a promised edge.
+- A simulated Closing Sniper position open across an engine restart or update is now scored won or lost when its market settles; before, every simulated position from an earlier session was dropped unscored at startup.
+
 ## 2.0.3 (unreleased)
 
 - GBoost trains from a debiased market price: before the model learns anything, the mid is recalibrated separately for YES and NO (on Kalshi BTC hourlies the YES mid at the money overstated the outcome by 3 to 8 points), and the model predicts only what remains. The holdout still scores it against the raw mid, and the training report shows how much of any skill the correction alone accounts for. The first cycle after the upgrade retrains at once; the new model serves in the shadow lane until it earns real money.

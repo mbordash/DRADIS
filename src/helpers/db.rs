@@ -997,6 +997,9 @@ async fn seed_market_taxonomy(pool: &SqlitePool) -> Result<()> {
         // feed's move since; it needs a strike and an oracle, so crypto only.
         // `INSERT OR IGNORE` adds it to an existing instance at its next start.
         ("crypto", "anchor"),
+        // [E132] The Closing Sniper trades the 15-minute crypto market; it
+        // reads only the book and the close time.
+        ("crypto", "sniper"),
         // FairValue prices a moneyline from the sports board's bookmaker
         // consensus (`sports_entry`), which is the only model that can price a
         // game — the crypto one needs a strike, an oracle and a vol estimate.
@@ -4011,6 +4014,9 @@ pub const VIPER_KINDS: &[(&str, &str, i32)] = &[
     // Market-anchored gamma on hourly crypto markets; needs a strike, an
     // oracle and a vol estimate, so crypto only.
     ("anchor",       "Anchor",        0),
+    // [E132] The favorite in the last minutes of a 15-minute crypto market,
+    // held to settlement; crypto only.
+    ("sniper",       "Closing Sniper", 0),
     // The operator's own position, managed from the book alone, on any venue.
     // Carried by the `helm` class and by nothing else; see `vipers::helm_impl`.
     (crate::vipers::helm_impl::KIND, "Helm", 1),
@@ -5015,6 +5021,7 @@ pub async fn confirm_position_status(
 /// Deliberately keyed on session rather than age. A clock threshold has to guess how
 /// long a paper position may legitimately live; session identity does not guess.
 pub async fn close_stale_ghost_positions(pool: &SqlitePool, current_session_id: &str) -> u64 {
+    adopt_settlement_ghost_holds(pool, current_session_id, Utc::now()).await;
     match sqlx::query(
         "DELETE FROM open_positions
          WHERE ghost_mode = 1 AND COALESCE(session_id, '') <> ?"
@@ -5035,6 +5042,51 @@ pub async fn close_stale_ghost_positions(pool: &SqlitePool, current_session_id: 
             0
         }
     }
+}
+
+/// [E132] Simulated holds that need no manager across a restart: a viper that
+/// places no exit order only waits for its market to settle, so its row is
+/// scored by the closed-hold sweep (`ghost_settlement::settle_closed_ghost_holds`)
+/// rather than dropped. Anchor is not here: it books its own settlements from
+/// its ledger and the sweep skips it.
+pub const RESTART_SETTLED_GHOST_STRATEGIES: &[&str] = &[crate::vipers::sniper_impl::STRATEGY_NAME];
+/// A hold older than this at startup is not adopted: a 15-minute market has long
+/// resolved by then, and a row that old is more likely a leak than a hold.
+pub const RESTART_ADOPT_MAX_AGE_SECS: i64 = 6 * 3600;
+
+/// Re-stamp an earlier session's simulated holds by the strategies in
+/// `RESTART_SETTLED_GHOST_STRATEGIES` with the running session, so the closed-hold
+/// sweep (which reads only this session's rows) books them won or lost instead of
+/// `close_stale_ghost_positions` deleting them unscored. Only confirmed rows with
+/// shares, younger than `RESTART_ADOPT_MAX_AGE_SECS`. Returns the rows adopted.
+pub async fn adopt_settlement_ghost_holds(pool: &SqlitePool, current_session_id: &str, now: DateTime<Utc>) -> u64 {
+    let mut adopted = 0u64;
+    for strategy in RESTART_SETTLED_GHOST_STRATEGIES {
+        let rows = match sqlx::query_as::<_, (i64, String, String)>(
+            "SELECT id, ts, shares FROM open_positions
+              WHERE ghost_mode = 1 AND strategy = ? AND COALESCE(session_id, '') <> ?
+                AND COALESCE(status,'confirmed') = 'confirmed'"
+        )
+        .bind(strategy).bind(current_session_id)
+        .fetch_all(pool).await {
+            Ok(r) => r,
+            Err(e) => { error!("❌ DB adopt_settlement_ghost_holds read failed: {}", e); continue; }
+        };
+        for (id, ts, shares) in rows {
+            let young = (now - opened_at_or_dawn(&ts)).num_seconds() <= RESTART_ADOPT_MAX_AGE_SECS;
+            let held = shares.parse::<Decimal>().is_ok_and(|s| s > Decimal::ZERO);
+            if !(young && held) { continue; }
+            match sqlx::query("UPDATE open_positions SET session_id = ? WHERE id = ?")
+                .bind(current_session_id).bind(id).execute(pool).await {
+                Ok(r) => adopted += r.rows_affected(),
+                Err(e) => error!("❌ DB adopt_settlement_ghost_holds update failed: {}", e),
+            }
+        }
+    }
+    if adopted > 0 {
+        info!("👻 Startup: kept {} simulated hold(s) from an earlier session to be scored at settlement", adopted);
+    }
+    adopted
 }
 
 /// Close SIMULATED open rows for a token, whatever strategy holds them.
@@ -11594,6 +11646,36 @@ mod reconcile_tests {
         insert_ghost_open(&pool, "", "tok-nosess").await;
         assert_eq!(close_stale_ghost_positions(&pool, "session-new").await, 1);
         assert!(open_tokens(&pool).await.is_empty());
+    }
+
+    /// [E132] A Closing Sniper hold open across a restart is kept for the
+    /// closed-hold sweep to score; any other viper's earlier-session row still
+    /// goes, as does a sniper row too old to be a live hold or one with no shares.
+    #[tokio::test]
+    async fn a_settlement_hold_survives_a_restart_to_be_scored() {
+        let pool = mem_pool().await;
+        let sniper = crate::vipers::sniper_impl::STRATEGY_NAME;
+        let ins = |strategy: &'static str, token: &'static str, ts: String, shares: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO open_positions
+                     (ts, session_id, strategy, token_id, market, side, entry_price, shares, ghost_mode, chain_adopted, status, current_price)
+                     VALUES (?, 'session-old', ?, ?, 'BTC 15 min', 'YES', '0.97', ?, 1, 0, 'confirmed', NULL)"
+                ).bind(ts).bind(strategy).bind(token).bind(shares).execute(&pool).await.expect("insert");
+            }
+        };
+        ins(sniper, "tok-sniper", Utc::now().to_rfc3339(), "5").await;
+        ins(sniper, "tok-sniper-ancient", (Utc::now() - chrono::Duration::hours(30)).to_rfc3339(), "5").await;
+        ins(sniper, "tok-sniper-empty", Utc::now().to_rfc3339(), "0").await;
+        ins("FairValueStrategy", "tok-fv", Utc::now().to_rfc3339(), "5").await;
+
+        let closed = close_stale_ghost_positions(&pool, "session-new").await;
+        assert_eq!(closed, 3, "every row but the live sniper hold goes");
+        assert_eq!(open_tokens(&pool).await, vec!["tok-sniper".to_string()]);
+        let session: String = sqlx::query_scalar("SELECT session_id FROM open_positions WHERE token_id = 'tok-sniper'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(session, "session-new", "re-stamped so this session's sweep reads it");
     }
 
     #[allow(clippy::too_many_arguments)]
