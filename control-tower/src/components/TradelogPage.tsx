@@ -233,7 +233,11 @@ function assetToEntries(
 
   for (const t of trades) {
     entries.push({
-      key:        `${shard}-completed-${t.ts}-${t.market}`,
+      // Strategy and side too: two vipers' rows on one market can share an
+      // instant (a hand-booked settlement stamped with its partner's time did
+      // on 2026-12-17), and a repeated key let React show one in the other's
+      // place once a strategy filter re-rendered the list.
+      key:        `${shard}-completed-${t.ts}-${t.strategy}-${t.side}-${t.market}`,
       ts:         new Date(t.ts),
       shard,
       venue:       t.venue ?? null,
@@ -280,7 +284,7 @@ function assetToEntries(
     const shares = parseFloat(p.shares);
     const unrealized = fmtUnrealized(entry, cur, shares);
     entries.push({
-      key:         `${shard}-${status}-${p.ts}-${p.token_id}`,
+      key:         `${shard}-${status}-${p.ts}-${p.strategy}-${p.token_id}`,
       ts:          new Date(p.ts),
       shard,
       venue:       p.venue ?? null,
