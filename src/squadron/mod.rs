@@ -898,12 +898,12 @@ fn level_change(e: &PriceChangeBatchEntry) -> Option<LevelChange> {
 }
 
 #[cfg(feature = "intl_clob")]
-fn publish_book(tx: &watch::Sender<PriceState>, book: &LocalBook, token: &str) {
+fn publish_book(tx: &watch::Sender<PriceState>, book: &LocalBook, token: &str, tape_src: u32) {
     if let Some(state) = book.price_state() {
         // [E130] Book tape, keyed by outcome token and stamped as the update
         // is applied (the frame's arrival, not the 50 ms tick).
         crate::helpers::book_tape::record_book(
-            token, Utc::now(),
+            tape_src, token, Utc::now(),
             crate::helpers::book_tape::Top { bid: state.0, bid_sz: state.1, ask: state.2, ask_sz: state.3 },
         );
         let _ = tx.send(state);
@@ -1014,6 +1014,10 @@ fn spawn_ws_task(
 
             let mut stream = Box::pin(stream);
             info!("✅ WS orderbook subscribed for {} token {}", venue, token);
+            // [E130] A new tape source per connection, with a `connect` gap
+            // and the feed's role (hourly / maker / ultra) for this token.
+            let tape_src = crate::helpers::book_tape::new_feed();
+            crate::helpers::book_tape::feed_started(tape_src, &[token_key.as_str()], venue);
 
             // Fresh per connection: a reconnect always brings a new snapshot.
             let mut book = LocalBook::new();
@@ -1044,7 +1048,7 @@ fn spawn_ws_task(
                                         venue, token, stats.applied, stats.dropped_older, stats.held, stats.released
                                     );
                                 }
-                                publish_book(&tx, &book, &token_key);
+                                publish_book(&tx, &book, &token_key, tape_src);
                             }
                             Some(Ok(WsMessage::PriceChange(pc))) => {
                                 // Kill switch. Off is the pre-B36 feed exactly: snapshots only.
@@ -1072,11 +1076,11 @@ fn spawn_ws_task(
                                             );
                                             announced = true;
                                         }
-                                        publish_book(&tx, &book, &token_key);
+                                        publish_book(&tx, &book, &token_key, tape_src);
                                     }
                                     ApplyOutcome::Released(hold) => {
                                         log_hold_lifted(venue, token, &hold, "the venue's stamps agreeing", now);
-                                        publish_book(&tx, &book, &token_key);
+                                        publish_book(&tx, &book, &token_key, tape_src);
                                     }
                                     ApplyOutcome::Held(hold) => {
                                         // Transition only: the snapshot is republished once,
@@ -1094,7 +1098,7 @@ fn spawn_ws_task(
                                                 venue, token, hold.reason
                                             );
                                         }
-                                        publish_book(&tx, &book, &token_key);
+                                        publish_book(&tx, &book, &token_key, tape_src);
                                     }
                                     ApplyOutcome::StillHeld
                                     | ApplyOutcome::DroppedOlder

@@ -254,6 +254,9 @@ pub fn spawn_market_feed(
                 continue;
             }
             info!("✅ US WS market-data subscribe sent for {symbol}");
+            // [E130] A new tape source per connection, with a `connect` gap.
+            let tape_src = crate::helpers::book_tape::new_feed();
+            crate::helpers::book_tape::feed_started(tape_src, &[symbol.as_str()], "us");
 
             // A rejected subscription used to be indistinguishable from silence,
             // because every field was #[serde(default)] and an error frame
@@ -319,7 +322,7 @@ pub fn spawn_market_feed(
                         if let Some(price) = book_to_price(&md) {
                             // [E130] Book tape, stamped at receipt.
                             crate::helpers::book_tape::record_book(
-                                &symbol, chrono::Utc::now(),
+                                tape_src, &symbol, chrono::Utc::now(),
                                 crate::helpers::book_tape::Top { bid: price.0, bid_sz: price.1, ask: price.2, ask_sz: price.3 },
                             );
                             let _ = tx.send(price);

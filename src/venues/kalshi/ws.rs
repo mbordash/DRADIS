@@ -193,6 +193,11 @@ pub fn spawn_orderbook_feed(
                     books.insert(t.clone(), Book::default());
                 }
             }
+            // [E130] A new tape source per connection, and a `connect` gap for
+            // each market, so the snapshots that follow are not read as moves.
+            let tape_src = crate::helpers::book_tape::new_feed();
+            let refs: Vec<&str> = tickers.iter().map(String::as_str).collect();
+            crate::helpers::book_tape::feed_started(tape_src, &refs, "kalshi");
 
             let sub = serde_json::json!({
                 "id": 1,
@@ -227,7 +232,7 @@ pub fn spawn_orderbook_feed(
                             Ok(v) => v,
                             Err(_) => continue,
                         };
-                        if !apply_ws_message(&hub, &v, &mut last_seq).await {
+                        if !apply_ws_message(&hub, &v, &mut last_seq, tape_src).await {
                             warn!("⚠️ Kalshi WS seq gap detected. Reconnecting for fresh snapshots…");
                             break;
                         }
@@ -245,7 +250,7 @@ pub fn spawn_orderbook_feed(
 /// `last_seq` is the **connection-global** sequence counter. Kalshi sequences
 /// span all subscribed markets on one WS connection, so gap detection must
 /// be connection-wide — not per-book.
-async fn apply_ws_message(hub: &BookHub, v: &serde_json::Value, last_seq: &mut u64) -> bool {
+async fn apply_ws_message(hub: &BookHub, v: &serde_json::Value, last_seq: &mut u64, tape_src: u32) -> bool {
     // [E130] Arrival time for the book tape: this runs as soon as the frame is
     // parsed, so it is the receipt time to well under a millisecond.
     let received = chrono::Utc::now();
@@ -281,7 +286,7 @@ async fn apply_ws_message(hub: &BookHub, v: &serde_json::Value, last_seq: &mut u
                 book.yes_bids.len(), book.no_bids.len());
             let top = tape_top(&book);
             hub.write().await.insert(ticker.to_string(), book);
-            crate::helpers::book_tape::record_book(ticker, received, top);
+            crate::helpers::book_tape::record_book(tape_src, ticker, received, top);
             true
         }
         "orderbook_delta" => {
@@ -301,7 +306,7 @@ async fn apply_ws_message(hub: &BookHub, v: &serde_json::Value, last_seq: &mut u
             book.apply_delta(side, price, delta);
             let top = tape_top(book);
             drop(books);
-            crate::helpers::book_tape::record_book(ticker, received, top);
+            crate::helpers::book_tape::record_book(tape_src, ticker, received, top);
             true
         }
         "error" => {
@@ -456,7 +461,7 @@ mod tests {
     async fn snapshot_then_delta_maintains_book() {
         let hub = new_book_hub();
         let mut seq = 0u64;
-        assert!(apply_ws_message(&hub, &snapshot_frame(), &mut seq).await);
+        assert!(apply_ws_message(&hub, &snapshot_frame(), &mut seq, 0).await);
         assert_eq!(seq, 2);
         {
             let books = hub.read().await;
@@ -473,14 +478,14 @@ mod tests {
             "msg": { "market_ticker": "KXBTC15M-TEST", "price_dollars": "0.2200",
                      "delta_fp": "-300.00", "side": "yes" }
         });
-        assert!(apply_ws_message(&hub, &delta, &mut seq).await);
+        assert!(apply_ws_message(&hub, &delta, &mut seq, 0).await);
         // Remove the rest → 0.08 becomes best yes bid.
         let delta2 = serde_json::json!({
             "type": "orderbook_delta", "sid": 2, "seq": 4,
             "msg": { "market_ticker": "KXBTC15M-TEST", "price_dollars": "0.2200",
                      "delta_fp": "-33.00", "side": "yes" }
         });
-        assert!(apply_ws_message(&hub, &delta2, &mut seq).await);
+        assert!(apply_ws_message(&hub, &delta2, &mut seq, 0).await);
         let books = hub.read().await;
         let b = books.get("KXBTC15M-TEST").unwrap();
         assert_eq!(b.best_yes_bid(), Some((dec!(0.08), dec!(300))));
@@ -491,13 +496,13 @@ mod tests {
     async fn seq_gap_detected() {
         let hub = new_book_hub();
         let mut seq = 0u64;
-        assert!(apply_ws_message(&hub, &snapshot_frame(), &mut seq).await);
+        assert!(apply_ws_message(&hub, &snapshot_frame(), &mut seq, 0).await);
         let gap = serde_json::json!({
             "type": "orderbook_delta", "sid": 2, "seq": 9, // gap: expected 3
             "msg": { "market_ticker": "KXBTC15M-TEST", "price_dollars": "0.0800",
                      "delta_fp": "-1.00", "side": "yes" }
         });
-        assert!(!apply_ws_message(&hub, &gap, &mut seq).await);
+        assert!(!apply_ws_message(&hub, &gap, &mut seq, 0).await);
     }
 
     #[tokio::test]
@@ -509,7 +514,7 @@ mod tests {
             "msg": { "market_ticker": "NOPE", "price_dollars": "0.5000",
                      "delta_fp": "10.00", "side": "no" }
         });
-        assert!(apply_ws_message(&hub, &delta, &mut seq).await); // no gap signal, just ignored
+        assert!(apply_ws_message(&hub, &delta, &mut seq, 0).await); // no gap signal, just ignored
     }
 
     #[test]

@@ -252,16 +252,16 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
          Takes effect on the next tick, no restart.")
         .range(0.0, 1_000_000.0).step(1.0).unit("USDC"));
     v.push(F::new("Global", None, "book_tape_enabled", "Record Book Tape", "bool", false,
-        "Record every change at the top of each market's order book, and the oracle price (at most ten \
-         times a second per coin), to logs/tape/ as one compressed CSV file per day. Each row is stamped \
-         when the venue's message arrived, to the millisecond, so the tape shows which book moved first: \
-         research data for timing questions such as whether one coin's market leads another's. Nothing \
-         trades on it. Expect roughly 10-30 MB a day on a three-coin instance; the files are kept for the \
-         number of days set below. Off by default. Instance-wide: the feeds read the global setting. \
-         Takes effect on the next book change, no restart."));
+        "Record every change at the top of each market's order book, and the oracle price, to \
+         logs/tape/ as one compressed CSV file per day (UTC days). Each row is stamped when the venue's \
+         message arrived, to the millisecond, so the tape shows which book moved first: research data \
+         for timing questions such as whether one coin's market leads another's. Nothing trades on it. \
+         Disk use is shown in the engine status; the folder is capped at 2 GB, and recording pauses \
+         there until old days are deleted. Off by default. Instance-wide: the feeds read the global \
+         setting. Takes effect on the next book change, no restart."));
     v.push(F::new("Global", None, "book_tape_retention_days", "Book Tape Days Kept", "int", false,
-        "How many days of book tape stay on disk; older day files are deleted when a new day starts. \
-         0 keeps every day (watch the disk). Instance-wide.")
+        "How many days of book tape stay on disk; older day files are deleted when the engine \
+         starts and when a new UTC day begins. 0 keeps every day, up to the 2 GB cap. Instance-wide.")
         .range(0.0, 365.0).step(1.0).unit("days"));
     v.push(F::new("Global", None, "book_apply_price_changes", "Apply Price Changes", "bool", false,
         "Polymarket International only. Keep the order book current between trades by folding the \
