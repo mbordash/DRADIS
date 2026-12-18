@@ -287,6 +287,7 @@ async fn apply_ws_message(hub: &BookHub, v: &serde_json::Value, last_seq: &mut u
             let top = tape_top(&book);
             hub.write().await.insert(ticker.to_string(), book);
             crate::helpers::book_tape::record_book(tape_src, ticker, received, top);
+            crate::helpers::book_clock::note(ticker, received);
             true
         }
         "orderbook_delta" => {
@@ -307,6 +308,7 @@ async fn apply_ws_message(hub: &BookHub, v: &serde_json::Value, last_seq: &mut u
             let top = tape_top(book);
             drop(books);
             crate::helpers::book_tape::record_book(tape_src, ticker, received, top);
+            crate::helpers::book_clock::note(ticker, received);
             true
         }
         "error" => {

@@ -69,7 +69,10 @@ fn build_engine() -> Engine {
     e.set_max_expr_depths(64, 32);
     e.set_max_string_size(4_096);
     e.set_max_array_size(1_024);
-    e.set_max_map_size(256);
+    // [E130] Rhai counts a map's nested entries: `ctx` with `peers` on a
+    // production-sized instance (a peer is ~56 entries) passed 256, so whole-map
+    // operations (`ctx.peers.keys()`, `"k" in ctx`) failed with "map too large".
+    e.set_max_map_size(4_096);
     e.disable_symbol("eval");
     // The core package's `sleep(seconds)` is a real `std::thread::sleep`: the
     // operation counter never ticks during it and the patrol's per-strategy

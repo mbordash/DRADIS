@@ -248,6 +248,7 @@ running on this squadron, is `()`, not 0.
 | Field | Type |
 |---|---|
 | `market_name`, `venue` | strings |
+| `squadron_id`, `asset` | strings: this squadron's id (`btc-open`) and its asset (`btc`; the market class on a squadron with no crypto underlying). A script viper runs on every squadron of its class, so test `ctx.asset` rather than `market_name` |
 | `market_class` | `"crypto"`, `"sports"`, `"politics"`, `"unknown"`, or `()` |
 | `strike` | decimal, or `()` |
 | `secs_to_close`, `window_secs` | integers, or `()` |
@@ -265,6 +266,7 @@ running on this squadron, is `()`, not 0.
 | `tide_coherence`, `tradfi_velocity`, `vix_proxy` | macro signals (BTC, US market hours) |
 | `sports` | `#{ yes, no }`, each `#{ consensus, num_books, dispersion, odds_age_secs, secs_to_start, league }`, or `()` |
 | `signals` | one entry per [scripted raptor](SCRIPTED_RAPTORS.md) by name: its published fields plus `feed_age_secs`, or `()` while that raptor has no fresh, healthy, in-budget sample. Test `ctx.signals.my_raptor == ()` first |
+| `peers` | every squadron's markets, read only, by squadron id (this one's included): `ctx.peers["eth-open"]` is `#{ squadron_id, asset, market_class, oracle, age_ms, hourly, window, ultra }`, each role `#{ market_name, strike, secs_to_close, window_secs, book_age_ms, yes, no }` with `yes`/`no` as `#{ bid, ask, bid_depth, ask_depth, obi }`. A squadron that has not ticked for 3 s, or whose loop ended, reads `()` as a whole. A role it does not fly, whose book is empty, or whose market has closed is `()`. Each market appears under one role: a 15-minute market is always `ultra`, and `window` is `()` unless the squadron has a window market of its own (on Kalshi a squadron's `ultra` exists only while it flies the ultra-short market). A side's `bid` is `()` when nobody is bidding and its `ask` is `()` when nobody is selling. `oracle` follows the `has_price_feed` rule. `book_age_ms` is the time since the venue last sent that book, stamped when the message arrived (a quiet book is still current; on Polymarket International, the newer of the two outcome books); `()` where no feed has said. `asset` is the coin (`btc`) on a crypto squadron and the squadron's class or deployment otherwise. Orders still go only to this squadron's own market. Only a script whose source mentions `peers` gets the field built. See [multi-market reads](#multi-market-reads) |
 | `collateral`, `day_pnl` | the account |
 | `ghost` | true when this viper's orders are not real right now |
 | `exposure`, `max_exposure` | this viper's open cost basis across every squadron, and its cap |
@@ -445,3 +447,42 @@ a patch that names one viper leaves the others alone. Within one viper,
 - **"buy price … is below the ask".** A taker order at that limit would not
   fill. Use `ctx.yes.ask` (or `ctx.no.ask`).
 - **"already holds YES/NO on this market".** One position per market.
+
+## Multi-market reads
+
+A script trades its own squadron's market, but it can read every other
+squadron's books through `ctx.peers`. For example, a script on the 15-minute
+market (`market: ultra_short` in its manifest) that buys ETH only once the BTC
+15-minute market leans first:
+
+```rust
+fn entry(ctx) {
+    if ctx.asset != "eth" { return #{ hold: "ETH squadrons only" }; }
+    let btc = ctx.peers["btc-open"];
+    if btc == () || btc.ultra == () { return #{ hold: "no live BTC 15-minute book" }; }
+    let b = btc.ultra;
+    if b.secs_to_close == () || ctx.secs_to_close == () || (b.secs_to_close - ctx.secs_to_close).abs() > 2 {
+        return #{ hold: "BTC and ETH windows differ" };
+    }
+    if b.yes.bid == () || b.yes.ask == () { return #{ hold: "BTC book one-sided" }; }
+    if b.book_age_ms == () || b.book_age_ms > 2000 {
+        return #{ hold: "BTC book has not moved in 2 s" };
+    }
+    let btc_mid = (b.yes.bid + b.yes.ask) / 2.0;
+    if btc_mid > 0.70 && ctx.yes.ask < 0.60 {
+        return #{ buy: "yes", price: ctx.yes.ask, shares: ctx.min_shares,
+                  reason: `BTC mid ${btc_mid}, ETH ask ${ctx.yes.ask}` };
+    }
+    ()
+}
+
+fn exit(ctx, pos) { () }
+```
+
+- Squadron ids are the ones on the Squadrons page (`btc-open`, `eth-open`, ...).
+  Test for `()` at every level: a peer can stand down or rotate at any time.
+- Every value is the peer loop's last tick (it ticks every 50 ms); `age_ms` says
+  how old that is.
+- This example is a shape, not a strategy: no cross-market rule in it has been
+  shown to make money after fees.
+

@@ -902,8 +902,10 @@ fn publish_book(tx: &watch::Sender<PriceState>, book: &LocalBook, token: &str, t
     if let Some(state) = book.price_state() {
         // [E130] Book tape, keyed by outcome token and stamped as the update
         // is applied (the frame's arrival, not the 50 ms tick).
+        let received = Utc::now();
+        crate::helpers::book_clock::note(token, received);
         crate::helpers::book_tape::record_book(
-            tape_src, token, Utc::now(),
+            tape_src, token, received,
             crate::helpers::book_tape::Top { bid: state.0, bid_sz: state.1, ask: state.2, ask_sz: state.3 },
         );
         let _ = tx.send(state);

@@ -604,6 +604,8 @@ impl Squadron {
         // built below carries it, so this squadron addresses its own positions
         // and not those of another squadron holding the same token.
         let squadron_id = self.id.clone();
+        // [E130] Out of `ctx.peers` the moment this loop returns, by any path.
+        let _peers_retire = crate::vipers::scripted::peers::RetireOnDrop(squadron_id.clone());
 
         // ── Slice 3: shared OrderLifecycle (intl migration) ──────────────────
         // One engine drives fill-confirm, stale-cancel, and naked-leg flatten
@@ -1870,6 +1872,8 @@ impl Squadron {
                         arb_market_lockouts: Some(arb_market_lockouts.clone()),
                         sports: crate::raptors::sports_ledger::line_for(hourly_market_config_for_ctx.yes_token.as_str(), hourly_market_config_for_ctx.no_token.as_str()),
                     };
+                    // [E130] This tick's markets, for other squadrons' scripts.
+                    crate::vipers::scripted::peers::publish(&ctx);
 
                     // [E86] A script saved since this squadron started joins it
                     // now, not at the next rotation. One atomic load on a tick

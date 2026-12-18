@@ -66,6 +66,10 @@ pub fn build(ctx: &StrategyContext, params: &BTreeMap<String, ParamValue>, acct:
     c.insert("market_name".into(), m.market_name.clone().into());
     c.insert("market_class".into(), opt(ctx.market_class.clone(), Dynamic::from));
     c.insert("venue".into(), crate::venues::venue_name().into());
+    // [E130] Which squadron and asset this is, so a script need not sniff
+    // `market_name` (a script viper runs on every squadron of its class).
+    c.insert("squadron_id".into(), ctx.squadron_id.clone().into());
+    c.insert("asset".into(), super::peers::asset_of(ctx).into());
     c.insert("strike".into(), opt(m.strike_price, d));
     c.insert("secs_to_close".into(), opt(m.market_close_time.map(|t| (t - now).num_seconds()), i));
     c.insert("market_age_secs".into(), i((now - ctx.market_started_at).num_seconds().max(0)));
@@ -138,6 +142,10 @@ pub fn build(ctx: &StrategyContext, params: &BTreeMap<String, ParamValue>, acct:
     // is unhealthy, over its budget or stale. The price-feed rule applies: a
     // script must see "no signal", never a default of zero.
     c.insert("signals".into(), crate::raptors::scripted::signals::ctx_value());
+
+    // ── [E130] `ctx.peers` is added by the adapter, and only for a script
+    // whose source mentions it (`peers::reads_peers`): building it costs
+    // about 400 allocations a tick, which no other script should pay.
 
     // ── Account ──
     c.insert("collateral".into(), d(ctx.available_collateral));

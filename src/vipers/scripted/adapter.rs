@@ -499,7 +499,7 @@ impl ScriptedStrategy {
         None
     }
 
-    fn asset(ctx: &StrategyContext) -> String { ctx.crypto_filter.to_lowercase() }
+    fn asset(ctx: &StrategyContext) -> String { super::peers::asset_of(ctx) }
 
     /// This viper's order-path positions: on this squadron, or (for the
     /// exposure cap, which is the viper's, not the squadron's) on every one.
@@ -763,7 +763,12 @@ impl ScriptedStrategy {
             ghost,
             exposure, max_exposure: live.max_exposure, day_pnl: crate::vipers::day_pnl(ctx),
         };
-        context::build(ctx, &params, &acct)
+        let mut map = context::build(ctx, &params, &acct);
+        // [E130] Only a script that reads peers pays for building them.
+        if super::peers::reads_peers(&live.script.source) {
+            map.insert("peers".into(), super::peers::ctx_value());
+        }
+        map
     }
 
     /// Exits run for whatever the viper holds, whatever its switches say now:
@@ -1603,6 +1608,58 @@ mod tests {
             let status = serde_json::to_string(&viper_status::snapshot(Some(&asset))).unwrap();
             assert!(!status.contains("script error"), "{}: {status}", t.id);
         }
+    }
+
+    /// [E130] A script reads squadrons through `ctx.peers` (its own included),
+    /// a squadron that never published reads `()`, and `ctx.asset` /
+    /// `ctx.squadron_id` say where it runs.
+    #[tokio::test]
+    async fn a_script_reads_peers_and_a_missing_squadron_is_unit() {
+        let asset = "scriptpeers";
+        let _pool = pool(asset).await;
+        let m: crate::vipers::scripted::manifest::Manifest = serde_json::from_value(serde_json::json!({
+            "name": asset, "display_name": "Peers", "classes": ["crypto"], "max_exposure_usdc": 5
+        })).unwrap();
+        store::insert_hidden_for_test(m, "fn entry(ctx) { let me = ctx.peers[ctx.squadron_id]; \
+            let gone = ctx.peers[\"no-such-squadron\"]; \
+            #{ hold: `ask ${me.hourly.yes.ask} asset ${ctx.asset} id ${ctx.squadron_id} gone ${gone == ()} ultra ${me.ultra == ()}` } } \
+            fn exit(ctx, pos) { () }");
+        let strat = ScriptedStrategy::new(asset);
+        let c = ctx(asset, DynamicConfig::default());
+        crate::vipers::scripted::peers::publish(&c);
+        strat.evaluate_entry(&c).await.unwrap();
+        let status = serde_json::to_string(&viper_status::snapshot(Some(asset))).unwrap();
+        let want = format!("ask {} asset {asset} id {asset}-open gone true ultra true", c.snapshot.yes_ask);
+        assert!(status.contains(&want), "want {want} in {status}");
+    }
+
+    /// [E130 review] A production-sized instance: twelve squadrons publishing
+    /// full views. Whole-map operations on `ctx` and `ctx.peers` must not hit
+    /// the engine's map-size limit.
+    #[tokio::test]
+    async fn twelve_peers_fit_in_a_scripts_context() {
+        let asset = "scriptmanypeers";
+        let _pool = pool(asset).await;
+        let m: crate::vipers::scripted::manifest::Manifest = serde_json::from_value(serde_json::json!({
+            "name": asset, "display_name": "Many", "classes": ["crypto"], "max_exposure_usdc": 5
+        })).unwrap();
+        store::insert_hidden_for_test(m, "fn entry(ctx) { let n = 0; for id in ctx.peers.keys() { n += 1; } \
+            ctx.tmp = 1; let k = \"peers\" in ctx; let all = ctx.peers.values(); \
+            #{ hold: `peers ok ${n >= 12} ${k}` } } fn exit(ctx, pos) { () }");
+        let strat = ScriptedStrategy::new(asset);
+        let base = ctx(asset, DynamicConfig::default());
+        for i in 0..12 {
+            let mut c = ctx(asset, DynamicConfig::default());
+            c.squadron_id = format!("manypeers-{i}");
+            c.maker_market = Some(MarketConfig { yes_token: MarketId::new(&format!("mp{i}-w-yes")), ..c.market.clone() });
+            c.maker_snapshot = Some(c.snapshot.clone());
+            c.ultra_market = Some(MarketConfig { yes_token: MarketId::new(&format!("mp{i}-u-yes")), ..c.market.clone() });
+            c.ultra_snapshot = Some(c.snapshot.clone());
+            crate::vipers::scripted::peers::publish(&c);
+        }
+        strat.evaluate_entry(&base).await.unwrap();
+        let status = serde_json::to_string(&viper_status::snapshot(Some(asset))).unwrap();
+        assert!(status.contains("peers ok true true"), "{status}");
     }
 
     /// [B95] A feed that has not printed yet (oracle 0 after a start, or while

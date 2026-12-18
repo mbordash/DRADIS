@@ -1709,6 +1709,8 @@ async fn trade_one_market(
     // ── Register the squadron so the Control Tower lists it ─────────────────
     let squadron = register_kalshi_squadron(cag, &pair, &raptors, deployed_as, squadron_name, cancel);
     let squadron_id = squadron.id.clone();
+    // [E130] Out of `ctx.peers` the moment this loop returns, by any path.
+    let _peers_retire = crate::vipers::scripted::peers::RetireOnDrop(squadron_id.clone());
     if let Some(dep_id) = deployment_id {
         crate::helpers::db::set_deployment_squadron(dep_id, &squadron_id).await;
     }
@@ -2630,6 +2632,8 @@ async fn trade_one_market(
             arb_market_lockouts: None,
             sports: crate::raptors::sports_ledger::line_for(market_cfg.yes_token.as_str(), market_cfg.no_token.as_str()),
         };
+        // [E130] This tick's markets, for other squadrons' scripts.
+        crate::vipers::scripted::peers::publish(&ctx);
 
         let eval = match evaluate_strategies(&strategies, &ctx).await {
             Ok(e) => e,

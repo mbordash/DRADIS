@@ -970,6 +970,7 @@ function ReferencePanel() {
         <h4 className="text-gray-300 mb-1">ctx</h4>
         <table className="w-full"><tbody>
           {row('market_name, venue', 'strings')}
+          {row('squadron_id, asset', 'strings: this squadron (btc-open) and its asset (btc); a script runs on every squadron of its class, so test ctx.asset')}
           {row('market_class', '"crypto", "sports", "politics" or "unknown" (shown as other); () on a squadron with no class')}
           {row('has_price_feed', 'true when this squadron has a price feed behind oracle and the other signals')}
           {row('strike', 'decimal, or () when the market has none')}
@@ -986,6 +987,7 @@ function ReferencePanel() {
           {row('tide_coherence, tradfi_velocity, vix_proxy', 'macro signals (BTC, US hours)')}
           {row('sports', '#{ yes, no } each #{ consensus, num_books, dispersion, odds_age_secs, secs_to_start, league }; () until the sports ledger matches the market')}
           {row('signals', 'one entry per scripted raptor by name (Build a Raptor): its published fields plus feed_age_secs, or () while that raptor has no fresh, healthy, in-budget sample; test ctx.signals.name == () first')}
+          {row('peers', 'every squadron’s markets (this one’s included), read only, by squadron id: ctx.peers["eth-open"].ultra.yes.ask; roles hourly, window, ultra, each with secs_to_close and book_age_ms (ms since the venue sent that book); () when the squadron is quiet for 3 s, the role is not flown or has closed, and for a bid or ask nobody is quoting; built only for scripts that mention peers; orders still go only to this squadron’s market')}
           {row('collateral, day_pnl', 'the account')}
           {row('ghost', 'true when this viper’s orders are not real right now')}
           {row('exposure, max_exposure', 'this viper’s open cost basis across every squadron, and its cap')}
