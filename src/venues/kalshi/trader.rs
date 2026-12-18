@@ -2701,7 +2701,7 @@ async fn trade_one_market(
             // shared executor, so no other viper's exits wait on its legs.
             if let StrategySignal::Basket(b) = &signal {
                 let v: Arc<dyn crate::venues::core::Execution> = venue.clone();
-                tokio::spawn(crate::vipers::scripted::basket_exec::run(v, (**b).clone(), pool.clone(), scope.clone()));
+                tokio::spawn(crate::vipers::scripted::basket_exec::run(v, (**b).clone(), pool.clone(), scope.clone(), None));
                 acted = true;
                 continue;
             }

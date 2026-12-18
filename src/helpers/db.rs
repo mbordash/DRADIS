@@ -5175,7 +5175,9 @@ fn recent_exits() -> &'static std::sync::Mutex<std::collections::HashMap<String,
     REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn note_recent_exit(token_id: &str) {
+/// Mark `token_id` closed by the engine now, so chain-sync does not adopt
+/// the venue's lagging pre-sale balance ([`CHAIN_ADOPT_EXIT_GRACE_SECS`]).
+pub fn note_recent_exit(token_id: &str) {
     if let Ok(mut reg) = recent_exits().lock() {
         let grace = std::time::Duration::from_secs(CHAIN_ADOPT_EXIT_GRACE_SECS);
         reg.retain(|_, at| at.elapsed() < grace);

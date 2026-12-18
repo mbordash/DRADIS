@@ -662,17 +662,16 @@ basket once.
 A basket runs on paper until both switches are on: the viper's **Live** and its
 own **Baskets** switch (Build a Viper, under the Live switch; off by default).
 A viper live on single buys keeps its baskets on paper until Baskets is on.
-Live baskets run on Kalshi and Polymarket US. On Polymarket International they
-stay on paper for now, and a live basket there is refused with a reason on the
-card.
+Live baskets run on all three venues.
 
 No venue fills orders on different markets all or none, so a live basket is
 **sequential with leg repair**:
 
 1. The legs go out one at a time, thinnest ask first: the leg most likely to
    fail goes before the others create exposure.
-2. The first leg is a fill-and-kill buy at its checked limit. If it fills only
-   part, that fraction sizes every later leg.
+2. The first leg is a fill-and-kill buy at its checked limit (fill-or-kill on
+   Polymarket International). If it fills only part, that fraction sizes every
+   later leg.
 3. Every later leg is fill-or-kill at that size: it fills whole or not at all.
 4. If a leg fills nothing or its order fails, the basket stops, and the legs
    already bought are repaired by the viper's **If a leg fails** setting:
@@ -684,6 +683,28 @@ No venue fills orders on different markets all or none, so a live basket is
    times, or a sell whose answer was lost. A sell whose answer was lost is
    never retried, because a second sell could open the other side. Either way, a kept leg is one-sided: its card says so, the log
    says so, and Telegram alerts if it is configured.
+
+On Polymarket International every leg is whole shares and fill-or-kill,
+including the first: the venue signs a buy for whole shares and fills
+fractions over a 5-share minimum. A sale left with less than 0.01 of a share
+(a buy that filled a little over its size at a better price) is done. The venue reports a
+match before the chain settles it, so each leg waits until the account shows
+the fill (up to a minute) before the next leg goes out or a repair sells:
+
+- a fill the account never shows was a phantom: it counts as nothing, the
+  basket repairs the legs already bought, and the viper sends no basket for
+  five minutes;
+- if the account cannot be read at all in that minute, the leg is filed
+  `unknown` and alerted, as on the other venues;
+- a leg whose holding cannot be read before it is sent is not sent;
+- a leg's market must stay open for two minutes plus two minutes per leg, so
+  the confirms and a repair fit before the close.
+
+Each leg's order is signed for its own market's exchange (standard or
+negative-risk). A repair's loss counts toward the squadron's daily drawdown
+figure at once. Settlement of a held leg is booked by the chain sweep from the
+leg's row, under the viper, also when the redemption lands first. Neither the squadron's orphan reconcile nor the chain sweep
+adopts a basket leg, whether it is held or still being sent.
 
 Before the first leg goes out, the engine checks:
 

@@ -1882,6 +1882,13 @@ impl Squadron {
                         let (key, market) = (sn.to_lowercase(), hourly_market_name.clone());
                         markets_tx.send_modify(|m| { m.insert(key, market); });
                     }
+                    // [E130] Once per process per database: legs a restart left `sending`.
+                    if let Some(p) = db::pool_for(&asset_lc) {
+                        if crate::vipers::scripted::basket_exec::recovery_due(&scope.shard) {
+                            let v: Arc<dyn crate::venues::core::Execution> = patrol_venue.clone();
+                            crate::vipers::scripted::basket_exec::recover(v, &p, &scope).await;
+                        }
+                    }
                     let eval_result = match execute_strategies_concurrent(&strategies, &ctx, 500, &mut last_executor_summary).await {
                         Ok(r) => r,
                         Err(e) => { warn!("⚠️ Strategy evaluation error: {}", e); continue; }
@@ -1899,6 +1906,7 @@ impl Squadron {
                         // from its card; exits and cancels still flow.
                         if signal.opens_exposure() && dynamic_config.read().unwrap().squadron_held {
                             crate::helpers::viper_status::report_reason(&crypto_filter, &strategy_name, crate::helpers::viper_status::SQUADRON_HELD);
+                            crate::vipers::scripted::adapter::release_basket(&signal);
                             for t in signal.tokens_opened() {
                                 crate::vipers::scripted::adapter::release_reservation(&strategy_name, &squadron_id, t.as_str());
                             }
@@ -1948,12 +1956,14 @@ impl Squadron {
                         };
 
                         match signal {
-                            // [E130] Live baskets on this venue need its own
-                            // ownership fixes first (reconcile skip, per-token
-                            // balance, owning-asset rows); until they land the
-                            // adapter does not send one here.
+                            // [E130] A live basket passed the gates: sent off
+                            // the tick by the shared executor (each leg waits for
+                            // the chain to settle its fill, far past this loop's
+                            // budget). Its repair losses reach this session's
+                            // figure, which the drawdown limit reads.
                             StrategySignal::Basket(b) => {
-                                warn!("📜 [{sn}] live basket {} not sent: live baskets are not available on this venue yet", b.id);
+                                let v: Arc<dyn crate::venues::core::Execution> = patrol_venue.clone();
+                                tokio::spawn(crate::vipers::scripted::basket_exec::run(v, *b, db::pool_for(&asset_lc), scope.clone(), Some(Arc::clone(&total_pnl))));
                                 continue;
                             }
                             // ════════════════════ EXIT ════════════════════
@@ -2709,6 +2719,28 @@ impl Squadron {
                                     if a_on_cd || pair_on_cd { debug!("⏳ ENTRY blocked by phantom cooldown [{}] — skipping tick", sn); continue; }
                                 }
 
+                                // [E130] A live basket's leg is a row with no map entry:
+                                // a buy on its token would share the wallet balance the
+                                // basket confirms its fills and caps its repair by.
+                                {
+                                    let other_token = if params.token_id == target_yes_token { target_no_token.clone() } else { target_yes_token.clone() };
+                                    let mut toks: Vec<&str> = vec![params.token_id.as_str(), other_token.as_str()];
+                                    if let Some(pp) = pair_params.as_ref() { toks.push(pp.token_id.as_str()); }
+                                    let why = match db::basket_claims_tokens(&toks).await {
+                                        Ok(false) => None,
+                                        Ok(true) => Some("a live basket holds a leg on this market".to_string()),
+                                        Err(e) => Some(format!("could not check for basket legs ({e})")),
+                                    };
+                                    if let Some(why) = why {
+                                        crate::helpers::viper_status::report_buy_refused(&crypto_filter, &sn, &why);
+                                        debug!("[{sn}] buy on {} refused: {why}", params.token_id);
+                                        for t in std::iter::once(&params.token_id).chain(pair_params.iter().map(|p| &p.token_id)) {
+                                            crate::vipers::scripted::adapter::release_reservation(&sn, &squadron_id, t.as_str());
+                                        }
+                                        continue;
+                                    }
+                                }
+
                                 if pair_params.is_none() {
                                     let pm = positions.lock().await;
                                     let other_token = if params.token_id == target_yes_token { target_no_token.clone() } else { target_yes_token.clone() };
@@ -3325,9 +3357,20 @@ impl Squadron {
                                     let p_token_m = p.token_id.clone(); // neutral key (slice 2a)
                                     let pk = PositionKey::new(sq_key.clone(), sn.clone(), p_token_m.clone());
                                     { let pending = pending_orders.lock().await; if let Some(expiry) = pending.get(&pk) { if expiry > &Instant::now() { continue; } } }
+                                    // [E130] A Maker bid filling on a live basket leg's token would
+                                    // move the balance the basket confirms its fills by. Checked
+                                    // only for a new quote, not each tick a quote is re-signaled.
+                                    let basket_leg = |t: String| async move {
+                                        match db::basket_claims_tokens(&[t.as_str()]).await {
+                                            Ok(false) => false,
+                                            Ok(true) => { debug!("quote on {t} skipped: a live basket holds a leg there"); true }
+                                            Err(e) => { debug!("quote on {t} skipped: could not check for basket legs ({e})"); true }
+                                        }
+                                    };
                                     if ghosting {
                                         // Already holding a filled position on this leg.
                                         if positions.lock().await.contains_key(&pk) { continue; }
+                                        if basket_leg(p.token_id.to_string()).await { continue; }
                                         // The quote RESTS. It becomes a position only when
                                         // the ask crosses it — see the fill simulation at
                                         // the top of the tick.
@@ -3350,7 +3393,7 @@ impl Squadron {
                                         info!("👻 GHOST_MODE MakerQuote [{}]: {} | shares={:.2}, bid=${:.4} — resting until ask crosses (simulated)", sn, p.market_name, p.shares, p.price);
                                         placed = true;
                                     } else {
-                                        if !positions.lock().await.contains_key(&pk) {
+                                        if !positions.lock().await.contains_key(&pk) && !basket_leg(p.token_id.to_string()).await {
                                             info!("📝 MakerQuote [{}]: {} | shares={:.2}, bid=${:.4}", sn, p.market_name, p.shares, p.price);
                                             positions.lock().await.insert(pk.clone(), Position { shares: p.shares, avg_entry: p.price, opened_at: Utc::now(), close_time: None, market_name: p.market_name.clone(), pair_token_id: p_token_m.clone(), fill_confirmed_at: None, paired_leg_token_id: None, entry_fee: Decimal::ZERO });
                                             token_ownership.lock().await.insert(p_token_m.clone(), sn.clone());

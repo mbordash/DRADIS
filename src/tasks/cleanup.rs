@@ -958,7 +958,13 @@ pub async fn sync_open_positions_with_chain(safe_address: Address) {
                     // lists the pre-sale holding; adopting that creates a ghost
                     // the sweep then books as a second exit (2026-10-06, trade
                     // 156). The wallet's true balance is re-read next pass.
-                    if !db::adoption_allowed(
+                    // [E130] A live basket leg being sent (its row is written
+                    // when the basket ends) or held: not adopted. Skipped this
+                    // pass while that cannot be read.
+                    let basket_leg = db::basket_claims_tokens(&[token_str.as_str()]).await.unwrap_or(true);
+                    if basket_leg {
+                        debug!(" Chain-sync [{}]: token {} belongs to a live basket — not adopted", asset.to_uppercase(), &token_str[..token_str.len().min(20)]);
+                    } else if !db::adoption_allowed(
                         db::recently_exited_at(token_str),
                         std::time::Instant::now(),
                         std::time::Duration::from_secs(db::CHAIN_ADOPT_EXIT_GRACE_SECS),
@@ -1278,6 +1284,9 @@ pub async fn auto_settle_closed_positions<P: Provider + Clone>(
                     info!("✅ Auto-settle: redeemed neg-risk condition {} (tx {})", condition_id, tx_hash);
                     // Immediately purge open_positions DB rows for all legs in this condition
                     // so they don't linger during Data API indexer lag after redemption.
+                    // [E130] Except live basket legs: chain-sync's resolution pass
+                    // books those once, in the ledger and under the viper that holds them.
+                    let legs = without_basket_legs(&legs).await;
                     purge_settled_legs(&legs).await;
                     // Record the settled arb trade so it appears in the Recent Trades card.
                     record_settled_arb_trade(&legs).await;
@@ -1336,6 +1345,9 @@ pub async fn auto_settle_closed_positions<P: Provider + Clone>(
                     );
                     // Immediately purge open_positions DB rows for all legs in this condition
                     // so they don't linger during Data API indexer lag after redemption.
+                    // [E130] Except live basket legs: chain-sync's resolution pass
+                    // books those once, in the ledger and under the viper that holds them.
+                    let legs = without_basket_legs(&legs).await;
                     purge_settled_legs(&legs).await;
                     // Record the settled arb trade so it appears in the Recent Trades card.
                     record_settled_arb_trade(&legs).await;
@@ -1610,6 +1622,24 @@ async fn record_settled_arb_trade(
 /// Iterates ALL per-asset pools so secondary assets (ETH, SOL, …) are also purged —
 /// a settled position originally entered via a non-primary asset loop would otherwise
 /// survive in its own DB file until the next chain-sync window.
+/// [E130] `legs` less any a live basket's row holds (or that cannot be
+/// checked): this path would delete the row and book it as an Arbitrage
+/// settlement in the title's asset ledger, so the viper and the deciding
+/// squadron's figures would never see it. The chain-sync resolution pass
+/// books them from the row instead.
+async fn without_basket_legs(legs: &[data_api::Position]) -> Vec<data_api::Position> {
+    let mut out = Vec::with_capacity(legs.len());
+    for l in legs {
+        let token = l.asset.to_string();
+        match db::basket_claims_tokens(&[token.as_str()]).await {
+            Ok(false) => out.push(l.clone()),
+            Ok(true) => info!("Auto-settle: redeemed basket leg {} — booked by chain-sync from its row", &token[..token.len().min(20)]),
+            Err(e) => warn!("Auto-settle: basket check failed for {} ({e}) — left to chain-sync", &token[..token.len().min(20)]),
+        }
+    }
+    out
+}
+
 async fn purge_settled_legs(legs: &[data_api::Position]) {
     let all_assets = db::available_assets();
     if all_assets.is_empty() { return; }

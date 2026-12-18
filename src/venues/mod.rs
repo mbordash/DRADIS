@@ -355,27 +355,54 @@ pub fn min_order_shares() -> Decimal { dec!(1) }
 #[cfg(feature = "us_retail")]
 pub fn min_order_shares() -> Decimal { dec!(1) }
 
-/// [E130] Whether live baskets may be sent on this venue. Polymarket
-/// International waits on its own ownership fixes (reconcile skip, per-token
-/// balance reads, owning-asset rows); its baskets stay on paper until then.
-#[cfg(feature = "intl_clob")]
-pub fn live_baskets_supported() -> bool { false }
-#[cfg(any(feature = "kalshi", feature = "us_retail"))]
+/// [E130] Whether live baskets may be sent on this venue. Every venue: Polymarket International confirms each leg by the account's
+/// balance before the next goes out ([`fill_confirm`]).
 pub fn live_baskets_supported() -> bool { true }
+
+/// [E130] How long a live basket waits for the account to show a fill the
+/// venue reported, and how often it reads: `None` where the venue's answer
+/// is the account (Kalshi, Polymarket US). Polymarket International reports
+/// a match before the chain settles it, and a match the chain then rejects
+/// is a phantom: the next leg must not go out on one.
+#[cfg(feature = "intl_clob")]
+pub fn fill_confirm() -> Option<(std::time::Duration, std::time::Duration)> {
+    Some((std::time::Duration::from_secs(60), std::time::Duration::from_secs(2)))
+}
+#[cfg(any(feature = "kalshi", feature = "us_retail"))]
+pub fn fill_confirm() -> Option<(std::time::Duration, std::time::Duration)> { None }
 
 /// [E130] Did a failed order certainly place nothing? Kalshi says so with a
 /// 4xx answer; elsewhere an error is treated as of unknown outcome.
 #[cfg(feature = "kalshi")]
 pub fn order_refused(e: &anyhow::Error) -> bool { kalshi::post_refused(e) }
-#[cfg(not(feature = "kalshi"))]
+/// Polymarket International answers a definite no with a 400 whose body
+/// says so: no balance to sell, or (see [`order_unmatched`]) nothing to match.
+#[cfg(feature = "intl_clob")]
+pub fn order_refused(e: &anyhow::Error) -> bool {
+    order_unmatched(e) || e.to_string().to_lowercase().contains("not enough balance")
+}
+#[cfg(feature = "us_retail")]
 pub fn order_refused(_e: &anyhow::Error) -> bool { false }
+
+/// [E130] Did an immediate order fail only because nothing matched it? An
+/// answer of "filled nothing", which a basket may try again. Polymarket
+/// International reports a fill-and-kill or fill-or-kill that matched
+/// nothing as an HTTP 400; the other venues answer with a zero fill.
+#[cfg(feature = "intl_clob")]
+pub fn order_unmatched(e: &anyhow::Error) -> bool {
+    let es = e.to_string().to_lowercase();
+    es.contains("no orders found to match") || es.contains("fully filled or killed") || es.contains("couldn't be fully filled")
+}
+#[cfg(not(feature = "intl_clob"))]
+pub fn order_unmatched(_e: &anyhow::Error) -> bool { false }
 
 /// [E130] How a live basket sizes its legs here: (whole contracts, first leg
 /// fill-or-kill too). Kalshi and Polymarket US fill whole contracts, so the
-/// first leg may fill part and set the size; Polymarket International fills
-/// fractions over a 5-share minimum, so every leg must fill whole.
+/// first leg may fill part and set the size. Polymarket International signs a
+/// buy for whole shares (its amounts are whole cents at a whole-cent price)
+/// and fills fractions, so every leg is whole shares and fill-or-kill.
 #[cfg(feature = "intl_clob")]
-pub fn basket_sizing() -> (bool, bool) { (false, true) }
+pub fn basket_sizing() -> (bool, bool) { (true, true) }
 #[cfg(any(feature = "kalshi", feature = "us_retail"))]
 pub fn basket_sizing() -> (bool, bool) { (true, false) }
 

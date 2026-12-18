@@ -965,6 +965,10 @@ impl ScriptedStrategy {
             self.reason(ctx, &format!("basket {b} is being sent"));
             return StrategySignal::NoSignal;
         }
+        if let Some(left) = super::basket_exec::cooling(&self.script) {
+            self.reason(ctx, &format!("baskets paused {left}s more: a leg's reported fill never reached the account"));
+            return StrategySignal::NoSignal;
+        }
         match crate::helpers::db::open_basket_for(&self.name, &ctx.squadron_id).await {
             Ok(Some(b)) => { self.reason(ctx, &format!("already holds basket {b}")); return StrategySignal::NoSignal; }
             Ok(None) => {}
@@ -978,6 +982,11 @@ impl ScriptedStrategy {
             Ok(p) => p,
             Err(r) => return refuse(format!("basket refused: {r}")),
         };
+        // Time to send every leg and repair: where each fill waits on the
+        // account (Polymarket International), a leg can take the confirm
+        // window to buy and again to sell back.
+        let confirm_secs = crate::venues::fill_confirm().map(|(w, _)| w.as_secs() as i64).unwrap_or(0);
+        let min_secs = BASKET_MIN_SECS_TO_CLOSE + 2 * confirm_secs * priced.len() as i64;
         // A venue that nets folds a leg into any position on its market, the
         // viper's own or another's: refused, on either side.
         for l in &priced {
@@ -989,8 +998,8 @@ impl ScriptedStrategy {
             }
             // Time to repair: a leg inside its market's last two minutes is
             // refused, so a failed basket can still sell what it bought.
-            if l.quote.close.is_none_or(|c| (c - now).num_seconds() < BASKET_MIN_SECS_TO_CLOSE) {
-                return refuse(format!("basket refused: {} closes within {BASKET_MIN_SECS_TO_CLOSE}s (or has no known close), too late to repair a failed basket", l.quote.market_name));
+            if l.quote.close.is_none_or(|c| (c - now).num_seconds() < min_secs) {
+                return refuse(format!("basket refused: {} closes within {min_secs}s (or has no known close), too late to repair a failed basket", l.quote.market_name));
             }
         }
         // The whole basket, entry fees and the taker fee of selling every leg

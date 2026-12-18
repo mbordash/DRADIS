@@ -714,6 +714,14 @@ pub async fn reconcile_orphaned_positions(
             let map = positions.lock().await;
             if map.iter().any(|(k, _)| k.market == market && k.squadron == squadron_id) { continue; }
         }
+        // [E130] A live basket's leg is a row with no map entry, by design:
+        // adopted here, this squadron's vipers would manage (and sell) one leg
+        // of a basket. Skipped while the check cannot be read.
+        match crate::helpers::db::basket_claims_tokens(&[token_id.as_str()]).await {
+            Ok(false) => {}
+            Ok(true) => { debug!("⏭️  RECONCILE: token {} is a live basket's leg — not adopted", token_id); continue; }
+            Err(e) => { warn!("⚠️ RECONCILE: basket check failed for token {} ({}) — skipping adopt", token_id, e); continue; }
+        }
 
         let current_bid = token_bids.iter().find(|(tid, _)| tid == token_id)
             .map(|(_, bid)| *bid)

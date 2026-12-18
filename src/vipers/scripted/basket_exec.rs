@@ -87,6 +87,30 @@ pub fn in_flight(script: &str) -> Option<(String, String, Decimal)> {
     live_slot(&mut flights().lock().unwrap_or_else(|p| p.into_inner()), script)
 }
 
+/// After a leg whose reported fill the account never showed (a phantom on
+/// Polymarket International), the script sends no basket for this long: the
+/// same book would likely do it again.
+const PHANTOM_COOLDOWN_SECS: u64 = 300;
+
+fn phantoms() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static P: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> = std::sync::OnceLock::new();
+    P.get_or_init(Default::default)
+}
+
+fn phantom_seen(script: &str) {
+    phantoms().lock().unwrap_or_else(|p| p.into_inner()).insert(script.to_string(), std::time::Instant::now());
+}
+
+/// Seconds left before `script` may send a basket again after a phantom leg.
+pub fn cooling(script: &str) -> Option<u64> {
+    let mut p = phantoms().lock().unwrap_or_else(|p| p.into_inner());
+    let left = p.get(script).map(|at| PHANTOM_COOLDOWN_SECS.saturating_sub(at.elapsed().as_secs()));
+    match left {
+        Some(0) => { p.remove(script); None }
+        l => l,
+    }
+}
+
 // ─── The venue under the planner ─────────────────────────────────────────────
 
 /// A real venue. A leg whose order answered with an error is looked up by
@@ -94,11 +118,24 @@ pub fn in_flight(script: &str) -> Option<(String, String, Decimal)> {
 /// be asked by client id for an immediate order that has already ended.
 pub struct LiveVenue {
     pub venue: Arc<dyn Execution>,
+    /// The viper sending, for the cooldown a phantom leg starts.
+    pub script: String,
+    /// How long and how often to read the account for a reported fill
+    /// ([`crate::venues::fill_confirm`]).
+    pub confirm: Option<(std::time::Duration, std::time::Duration)>,
 }
+
+/// Shares a confirmed fill may fall short of what the venue reported, for
+/// the venue's rounding of fractional amounts.
+const CONFIRM_TOLERANCE: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
 
 /// In a failed leg's reason when nobody can say whether its order traded:
 /// the leg is filed `unknown` and alerted.
 const UNKNOWN_OUTCOME: &str = "the account could not be read to see whether it traded";
+
+/// In a failed leg's reason when the venue reported a fill the account never
+/// showed: the chain may still land it, so the leg is filed `unknown`.
+const PHANTOM_FILL: &str = "the venue reported a fill the account never showed";
 
 /// Reads a moment apart when an order's answer was lost: a fill just made
 /// may lag the positions list.
@@ -106,20 +143,30 @@ const LOST_ANSWER_READS: usize = 3;
 const LOST_ANSWER_WAIT_MS: u64 = 750;
 
 impl LiveVenue {
+    pub fn new(venue: Arc<dyn Execution>, script: &str) -> Self {
+        Self { venue, script: script.to_string(), confirm: crate::venues::fill_confirm() }
+    }
+
     async fn held(&self, token: &MarketId) -> Option<Decimal> {
-        match self.venue.positions().await {
-            Ok(ps) => Some(ps.iter().filter(|p| &p.market == token).map(|p| p.shares).sum()),
-            Err(e) => { warn!("📜 basket: positions read failed: {e}"); None }
+        match self.venue.token_balance(token).await {
+            Ok(n) => Some(n),
+            Err(e) => { warn!("📜 basket: holding read for {token} failed: {e:#}"); None }
         }
     }
 
     /// After an order that answered with an error: how far the holding moved
-    /// from `before` (positive bought, negative sold), if it can be read.
+    /// from `before` (positive bought, negative sold), if it can be read. A
+    /// venue whose fills reach the account late is read for as long as it
+    /// confirms a reported fill.
     async fn moved(&self, token: &MarketId, before: Option<Decimal>) -> Option<Decimal> {
         let before = before?;
+        let (reads, every) = match self.confirm {
+            Some((window, every)) => ((window.as_millis() / every.as_millis().max(1)).max(1) as usize, every),
+            None => (LOST_ANSWER_READS, std::time::Duration::from_millis(LOST_ANSWER_WAIT_MS)),
+        };
         let mut last = None;
-        for i in 0..LOST_ANSWER_READS {
-            if i > 0 { tokio::time::sleep(std::time::Duration::from_millis(LOST_ANSWER_WAIT_MS)).await; }
+        for i in 0..reads {
+            if i > 0 { tokio::time::sleep(every).await; }
             if let Some(now) = self.held(token).await {
                 last = Some(now - before);
                 if now != before { break; }
@@ -128,12 +175,76 @@ impl LiveVenue {
         last
     }
 
+    /// Polymarket International reports a match before the chain settles it.
+    /// The next leg (or a sale of this one) waits until the account shows the
+    /// fill; what it never shows was a phantom and is not counted. Nothing
+    /// readable in the whole window is a fill of unknown outcome.
+    async fn confirm(&self, leg: &PricedLeg, side: VSide, before: Decimal, f: Fill,
+                     window: std::time::Duration, every: std::time::Duration) -> anyhow::Result<Fill> {
+        let token = &leg.quote.token;
+        let start = std::time::Instant::now();
+        let mut seen: Option<Decimal> = None;
+        loop {
+            tokio::time::sleep(every).await;
+            if let Some(now) = self.held(token).await {
+                let t = match side { VSide::Buy => now - before, VSide::Sell => before - now }.max(Decimal::ZERO);
+                seen = Some(t);
+                if t >= f.filled - CONFIRM_TOLERANCE { return Ok(f); }
+            }
+            if start.elapsed() >= window { break; }
+        }
+        let Some(t) = seen else {
+            return Err(anyhow::anyhow!("{side:?} {} reported {} filled; {UNKNOWN_OUTCOME}", leg.quote.market_name, f.filled));
+        };
+        let n = t.min(f.filled);
+        phantom_seen(&self.script);
+        warn!("📜 basket: {side:?} {} reported {} filled but the account shows {n} after {}s: counted as {n}; this viper's baskets pause {PHANTOM_COOLDOWN_SECS}s",
+              leg.quote.market_name, f.filled, window.as_secs());
+        if n <= Decimal::ZERO {
+            // A buy is filed `unknown` and alerted when the basket is booked;
+            // a repair sale's leg is kept as one-sided, so say here that the
+            // sale may still land.
+            if side == VSide::Sell {
+                notify(format!("🛑 DRADIS {}{}: a basket repair sale of {} {} reported filled but the account still holds it after {}s. The leg is kept as one-sided; the sale may still land. Check the account before closing it.",
+                    super::store::NAME_PREFIX, self.script, f.filled, leg.quote.market_name, window.as_secs()));
+            }
+            return Err(anyhow::anyhow!("{side:?} {} reported {} filled; {PHANTOM_FILL}", leg.quote.market_name, f.filled));
+        }
+        notify(format!("🛑 DRADIS {}{}: a basket {side:?} on {} reported {} filled but the account shows {n} after {}s. If the chain lands the rest later, the account sweep adopts it; check the account.",
+            super::store::NAME_PREFIX, self.script, leg.quote.market_name, f.filled, window.as_secs()));
+        Ok(Fill { filled: n, fee: if f.filled > Decimal::ZERO { f.fee * n / f.filled } else { Decimal::ZERO }, ..f })
+    }
+
     async fn send(&self, leg: &PricedLeg, side: VSide, shares: Decimal, limit: Decimal, tif: TimeInForce) -> anyhow::Result<Fill> {
         let token = &leg.quote.token;
         let before = self.held(token).await;
+        let confirm = self.confirm;
+        // Where a fill is confirmed by the account, an order whose starting
+        // holding is unknown could not be confirmed: not sent.
+        let (Some(start), Some((window, every))) = (before, confirm) else {
+            if confirm.is_some() {
+                return Err(anyhow::anyhow!("{side:?} {} not sent: the holding could not be read first", leg.quote.market_name));
+            }
+            return self.place(leg, side, shares, limit, tif, before).await;
+        };
+        match self.place(leg, side, shares, limit, tif, before).await {
+            Ok(f) if f.filled > Decimal::ZERO => self.confirm(leg, side, start, f, window, every).await,
+            other => other,
+        }
+    }
+
+    async fn place(&self, leg: &PricedLeg, side: VSide, shares: Decimal, limit: Decimal, tif: TimeInForce,
+                   before: Option<Decimal>) -> anyhow::Result<Fill> {
+        let token = &leg.quote.token;
+        // The exchange a leg's order is signed for (Polymarket International);
+        // the quote's flag when the venue cannot say.
+        let is_neg_risk = match tokio::time::timeout(std::time::Duration::from_secs(5), self.venue.neg_risk(token)).await {
+            Ok(Ok(n)) => n,
+            _ => leg.quote.is_neg_risk,
+        };
         let intent = OrderIntent {
             market: token.clone(), side, quantity: shares, price: limit, tif,
-            post_only: false, expiration_secs: 0, is_neg_risk: leg.quote.is_neg_risk,
+            post_only: false, expiration_secs: 0, is_neg_risk,
             fee_bps: u16::try_from(leg.quote.fee_bps).unwrap_or(u16::MAX),
         };
         match self.venue.place_order(intent).await {
@@ -153,6 +264,11 @@ impl LiveVenue {
                 }
                 Ok(f)
             }
+            // Nothing matched, for certain: a zero fill, which a repair may
+            // try again (Polymarket International answers it with a 400).
+            Err(e) if crate::venues::order_unmatched(&e) => Ok(Fill {
+                order_id: OrderId(String::new()), market: token.clone(), filled: Decimal::ZERO, price: limit, fee: Decimal::ZERO,
+            }),
             Err(e) if crate::venues::order_refused(&e) => Err(e),
             Err(e) => {
                 let moved = self.moved(token, before).await;
@@ -265,7 +381,11 @@ fn side_label(l: &PricedLeg) -> String { l.spec.side.as_str().to_uppercase() }
 
 /// Send one basket and book what happened. Spawned by a loop; returns when
 /// every leg is filed and the script's in-flight slot is free.
-pub async fn run(venue: Arc<dyn Execution>, order: BasketOrder, pool: Option<SqlitePool>, scope: TradeScope) {
+/// `session_pnl`: the loop's own running P&L where it keeps one in memory
+/// (Polymarket International), so a repair's loss reaches the drawdown
+/// limit; the other loops read theirs from the account.
+pub async fn run(venue: Arc<dyn Execution>, order: BasketOrder, pool: Option<SqlitePool>, scope: TradeScope,
+                 session_pnl: Option<Arc<tokio::sync::Mutex<Decimal>>>) {
     if !started(&order.script, &order.id) {
         warn!("📜 [{}{}] basket {} not sent: its in-flight slot lapsed before the loop sent it", super::store::NAME_PREFIX, order.script, order.id);
         return;
@@ -308,9 +428,12 @@ pub async fn run(venue: Arc<dyn Execution>, order: BasketOrder, pool: Option<Sql
     let executed = if order.ghost {
         basket_live::execute(&GhostVenue::new(Arc::clone(&venue)), &order.legs, order.repair, whole, first_fok, min, order.slippage).await
     } else {
-        basket_live::execute(&LiveVenue { venue: Arc::clone(&venue) }, &order.legs, order.repair, whole, first_fok, min, order.slippage).await
+        basket_live::execute(&LiveVenue::new(Arc::clone(&venue), &order.script), &order.legs, order.repair, whole, first_fok, min, order.slippage).await
     };
-    book(&pool, &scope, &strategy, &order, &executed).await;
+    let repair_pnl = book(&pool, &scope, &strategy, &order, &executed).await;
+    if let Some(total) = session_pnl {
+        if !repair_pnl.is_zero() { *total.lock().await += repair_pnl; }
+    }
     // The rows are in: what the reservation held, the ledger now counts. A
     // short-lived reservation bridges the exposure cache's two seconds.
     super::adapter::hold_after_basket(&order.script, &order.squadron_id, &order.id, order.reserved);
@@ -319,7 +442,9 @@ pub async fn run(venue: Arc<dyn Execution>, order: BasketOrder, pool: Option<Sql
 
 /// File each leg: rows for what is held, round trips for what a repair sold,
 /// the write-ahead table for all of it.
-async fn book(pool: &SqlitePool, scope: &TradeScope, strategy: &str, order: &BasketOrder, x: &Executed) {
+/// Returns the P&L the repair's sales booked.
+async fn book(pool: &SqlitePool, scope: &TradeScope, strategy: &str, order: &BasketOrder, x: &Executed) -> Decimal {
+    let mut repair_pnl = Decimal::ZERO;
     let (failed, why, naked) = match &x.outcome {
         Outcome::Complete { .. } => (None, String::new(), Vec::new()),
         Outcome::Repaired { failed_leg, reason, naked } => (Some(*failed_leg), reason.clone(), naked.clone()),
@@ -331,7 +456,7 @@ async fn book(pool: &SqlitePool, scope: &TradeScope, strategy: &str, order: &Bas
         let mut leg_scope = scope.clone();
         leg_scope.underlying = Some(l.quote.asset.to_lowercase());
         if r.bought <= Decimal::ZERO {
-            let unknown = failed == Some(i) && why.contains(UNKNOWN_OUTCOME);
+            let unknown = failed == Some(i) && (why.contains(UNKNOWN_OUTCOME) || why.contains(PHANTOM_FILL));
             let state = if unknown { "unknown" } else if failed == Some(i) { "unfilled" } else { "unsent" };
             db::basket_leg_done(pool, &order.id, i, state, Decimal::ZERO, &why).await;
             if unknown {
@@ -347,9 +472,11 @@ async fn book(pool: &SqlitePool, scope: &TradeScope, strategy: &str, order: &Bas
             side.clone(), r.buy_price, r.bought).await;
         let held = r.held();
         if r.sold > Decimal::ZERO {
+            if !order.ghost { db::note_recent_exit(token); }
             let entry_fee = r.buy_fee * r.sold / r.bought;
             let fees = entry_fee + r.sell_fee;
             let pnl = (r.sell_price - r.buy_price) * r.sold - fees;
+            repair_pnl += pnl;
             // Through metrics, so the loss reaches the drawdown limit's figure too.
             crate::helpers::metrics::record_trade(&leg_scope, fees, strategy.to_string(), l.quote.market_name.clone(), side.clone(),
                 r.buy_price, r.sell_price, r.sold, pnl, format!("basket {} repair: {why}", order.id)).await;
@@ -387,6 +514,7 @@ async fn book(pool: &SqlitePool, scope: &TradeScope, strategy: &str, order: &Bas
             }
         }
     }
+    repair_pnl
 }
 
 fn process_start() -> chrono::DateTime<chrono::Utc> {
@@ -401,9 +529,27 @@ fn recovered() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
     DONE.get_or_init(Default::default)
 }
 
+/// A recovery whose account read failed waits this long before the next
+/// try: it runs on the loop's tick, ahead of every exit.
+const RECOVERY_RETRY_SECS: u64 = 30;
+
+fn recovery_retry_at() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static R: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> = std::sync::OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
 pub fn recovery_due(shard: &str) -> bool {
     process_start();
+    if recovery_retry_at().lock().unwrap_or_else(|p| p.into_inner()).get(shard).is_some_and(|at| std::time::Instant::now() < *at) {
+        return false;
+    }
     recovered().lock().unwrap_or_else(|p| p.into_inner()).insert(shard.to_string())
+}
+
+fn recovery_failed(shard: &str) {
+    recovered().lock().unwrap_or_else(|p| p.into_inner()).remove(shard);
+    recovery_retry_at().lock().unwrap_or_else(|p| p.into_inner())
+        .insert(shard.to_string(), std::time::Instant::now() + std::time::Duration::from_secs(RECOVERY_RETRY_SECS));
 }
 
 /// Whether any row claims `token`: this database's answer decides when it
@@ -431,21 +577,26 @@ async fn claimed_anywhere(pool: &SqlitePool, token: &str) -> bool {
 pub async fn recover(venue: Arc<dyn Execution>, pool: &SqlitePool, scope: &TradeScope) {
     let legs = db::basket_legs_sending(pool, process_start()).await;
     if legs.is_empty() { return; }
-    let held = match venue.positions().await {
-        Ok(p) => p,
-        Err(e) => {
-            warn!("📜 basket recovery: positions read failed, {} leg(s) left as sending; retried next tick: {e}", legs.len());
-            recovered().lock().unwrap_or_else(|p| p.into_inner()).remove(&scope.shard);
-            return;
+    // Every leg's holding read before any is decided: one that cannot be
+    // read leaves them all `sending` for the next tick.
+    let mut have_by_leg = Vec::with_capacity(legs.len());
+    for l in &legs {
+        match venue.token_balance(&MarketId::new(l.token_id.clone())).await {
+            Ok(n) => have_by_leg.push(n),
+            Err(e) => {
+                warn!("📜 basket recovery: holding read for {} failed, {} leg(s) left as sending; retried in {RECOVERY_RETRY_SECS}s: {e:#}", l.market, legs.len());
+                recovery_failed(&scope.shard);
+                return;
+            }
         }
-    };
-    for l in legs {
+    }
+    for (l, have) in legs.into_iter().zip(have_by_leg) {
         let strategy = format!("{}{}", super::store::NAME_PREFIX, l.script);
-        let have: Decimal = held.iter().filter(|p| p.market.as_str() == l.token_id).map(|p| p.shares).sum();
         // Out of `sending` first: a sending leg claims its own token.
         db::basket_leg_done(pool, &l.basket_id, l.leg_index, "recovering", Decimal::ZERO, "restart mid-basket").await;
         let claimed = claimed_anywhere(pool, &l.token_id).await;
-        if !l.ghost && have > Decimal::ZERO && !claimed {
+        // Dust a repair could not sell is not a leg.
+        if !l.ghost && have >= crate::venues::min_order_shares().min(Decimal::ONE) && !claimed {
             db::record_open_position_with_status(pool, scope, &l.squadron_id, &strategy, &l.token_id, &l.market,
                 &l.side, l.price, have.min(l.shares), false, "confirmed").await;
             db::set_open_position_basket(pool, &l.squadron_id, &strategy, &l.token_id, &l.basket_id, l.leg_index).await;
@@ -571,7 +722,7 @@ mod tests {
     async fn a_complete_basket_files_one_row_per_leg_and_frees_its_slot() {
         let (pool, scope) = setup("bx-complete").await;
         let v = Arc::new(Venue::new(&[]));
-        run(v.clone(), order("bx_complete", vec![leg("A1", dec!(50)), leg("B1", dec!(9))], Repair::Flatten, false), Some(pool.clone()), scope).await;
+        run(v.clone(), order("bx_complete", vec![leg("A1", dec!(50)), leg("B1", dec!(9))], Repair::Flatten, false), Some(pool.clone()), scope, None).await;
         let r = rows(&pool).await;
         assert_eq!(r.len(), 2);
         assert!(r.iter().all(|(_, n, b, _)| n == "4" && b.as_deref() == Some("b-bx_complete")), "{r:?}");
@@ -585,7 +736,7 @@ mod tests {
     async fn a_leg_whose_answer_was_lost_is_found_in_the_account() {
         let (pool, scope) = setup("bx-lost").await;
         let v = Arc::new(Venue::new(&[("B2", Buy::LostAnswer)]));
-        run(v, order("bx_lost", vec![leg("A2", dec!(50)), leg("B2", dec!(9))], Repair::Flatten, false), Some(pool.clone()), scope).await;
+        run(v, order("bx_lost", vec![leg("A2", dec!(50)), leg("B2", dec!(9))], Repair::Flatten, false), Some(pool.clone()), scope, None).await;
         assert_eq!(rows(&pool).await.len(), 2, "the leg that answered with an error but traded is a row");
     }
 
@@ -593,7 +744,8 @@ mod tests {
     async fn a_failed_leg_flattens_the_others_and_books_the_round_trip() {
         let (pool, scope) = setup("bx-flat").await;
         let v = Arc::new(Venue::new(&[("A3", Buy::Nothing)]));
-        run(v.clone(), order("bx_flat", vec![leg("A3", dec!(50)), leg("B3", dec!(9))], Repair::Flatten, false), Some(pool.clone()), scope).await;
+        let session = Arc::new(tokio::sync::Mutex::new(Decimal::ZERO));
+        run(v.clone(), order("bx_flat", vec![leg("A3", dec!(50)), leg("B3", dec!(9))], Repair::Flatten, false), Some(pool.clone()), scope, Some(session.clone())).await;
         assert!(rows(&pool).await.is_empty(), "nothing held");
         assert_eq!(v.holds("B3"), Decimal::ZERO);
         assert_eq!(states(&pool).await, vec![(0, "unfilled".into()), (1, "sold".into())]);
@@ -602,13 +754,14 @@ mod tests {
         assert_eq!(t[0].0, "Script:bx_flat");
         // 4 bought at 0.50, sold at 0.43 (bid 0.45 less 0.02): -0.28, less 0.02 + 0.01 fees.
         assert_eq!(t[0].1.parse::<Decimal>().unwrap(), dec!(-0.31));
+        assert_eq!(*session.lock().await, dec!(-0.31), "the repair's loss reaches the loop's session figure");
     }
 
     #[tokio::test]
     async fn hold_keeps_a_naked_leg_as_a_flagged_row() {
         let (pool, scope) = setup("bx-hold").await;
         let v = Arc::new(Venue::new(&[("A4", Buy::Nothing)]));
-        run(v, order("bx_hold", vec![leg("A4", dec!(50)), leg("B4", dec!(9))], Repair::Hold, false), Some(pool.clone()), scope).await;
+        run(v, order("bx_hold", vec![leg("A4", dec!(50)), leg("B4", dec!(9))], Repair::Hold, false), Some(pool.clone()), scope, None).await;
         let r = rows(&pool).await;
         assert_eq!(r.len(), 1);
         assert_eq!((r[0].0.as_str(), r[0].3), ("B4", Some(1)));
@@ -619,7 +772,7 @@ mod tests {
     async fn ghost_sends_nothing_and_files_ghost_rows() {
         let (pool, scope) = setup("bx-ghost").await;
         let v = Arc::new(Venue::new(&[]));
-        run(v.clone(), order("bx_ghost", vec![leg("A5", dec!(50)), leg("B5", dec!(9))], Repair::Flatten, true), Some(pool.clone()), scope).await;
+        run(v.clone(), order("bx_ghost", vec![leg("A5", dec!(50)), leg("B5", dec!(9))], Repair::Flatten, true), Some(pool.clone()), scope, None).await;
         assert!(v.sent.lock().unwrap().is_empty(), "nothing reaches the venue");
         let g: Vec<(i64,)> = sqlx::query_as("SELECT ghost_mode FROM open_positions").fetch_all(&pool).await.unwrap();
         assert_eq!(g, vec![(1,), (1,)]);
@@ -630,7 +783,7 @@ mod tests {
         let (pool, scope) = setup("bx-ghost-thin").await;
         let v = Arc::new(Venue::new(&[]));
         // Thin first leg shows 3 of 4: the basket is sized to 3 on every leg.
-        run(v, order("bx_ghost_thin", vec![leg("A6", dec!(50)), leg("B6", dec!(3))], Repair::Flatten, true), Some(pool.clone()), scope).await;
+        run(v, order("bx_ghost_thin", vec![leg("A6", dec!(50)), leg("B6", dec!(3))], Repair::Flatten, true), Some(pool.clone()), scope, None).await;
         let r = rows(&pool).await;
         assert!(r.iter().all(|(_, n, _, _)| n == "3"), "{r:?}");
     }
@@ -653,5 +806,170 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!((r[0].0.as_str(), r[0].2.as_deref()), ("BXREC-R1", Some("b-old")));
         assert_eq!(states(&pool).await, vec![(0, "interrupted".into()), (1, "unfilled".into())]);
+    }
+}
+
+/// Fills confirmed by the account (Polymarket International's path), on any
+/// build: the confirm window is the test's, not the venue's.
+#[cfg(test)]
+mod confirm_tests {
+    use super::*;
+    use crate::venues::core::{MarketFacts, Position as Held};
+    use crate::vipers::scripted::adapter::CheckedBuy;
+    use crate::vipers::scripted::basket::{LegQuote, LegRef, LegSpec};
+    use crate::vipers::scripted::basket_live::Repair;
+    use crate::vipers::scripted::runtime::Side;
+    use rust_decimal_macros::dec;
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+
+    /// How the account answers after a buy on a token.
+    #[derive(Clone, Copy)]
+    enum Chain { Settles(usize), Phantom, Unreadable, Overfills(Decimal) }
+
+    struct Venue {
+        chain: HashMap<String, Chain>,
+        held: StdMutex<HashMap<String, Decimal>>,
+        /// token -> (shares still to land, reads before they do).
+        landing: StdMutex<HashMap<String, (Decimal, usize)>>,
+        sent: StdMutex<Vec<String>>,
+        /// Sells that answer "nothing matched" before one fills.
+        sell_misses: StdMutex<usize>,
+    }
+
+    impl Venue {
+        fn new(chain: &[(&str, Chain)]) -> Self {
+            Self { chain: chain.iter().map(|(t, c)| (t.to_string(), *c)).collect(), held: Default::default(),
+                   landing: Default::default(), sent: Default::default(), sell_misses: Default::default() }
+        }
+        fn holds(&self, t: &str) -> Decimal { self.held.lock().unwrap().get(t).copied().unwrap_or_default() }
+    }
+
+    #[async_trait]
+    impl Execution for Venue {
+        async fn place_order(&self, i: OrderIntent) -> anyhow::Result<Fill> {
+            let t = i.market.as_str().to_string();
+            self.sent.lock().unwrap().push(format!("{:?} {t} {} {:?} neg_risk={}", i.side, i.quantity, i.tif, i.is_neg_risk));
+            let mut filled = i.quantity;
+            if i.side == VSide::Sell {
+                let mut misses = self.sell_misses.lock().unwrap();
+                if *misses > 0 {
+                    *misses -= 1;
+                    anyhow::bail!("Order placement failed: Status: error(400 Bad Request) making POST call to /order with {{\"error\":\"no orders found to match with FAK order\"}}");
+                }
+                *self.held.lock().unwrap().entry(t).or_default() -= i.quantity;
+            } else {
+                match self.chain.get(&t).copied().unwrap_or(Chain::Settles(0)) {
+                    Chain::Settles(n) => { self.landing.lock().unwrap().insert(t, (i.quantity, n)); }
+                    Chain::Overfills(x) => { filled += x; self.landing.lock().unwrap().insert(t, (filled, 0)); }
+                    Chain::Phantom | Chain::Unreadable => {}
+                }
+            }
+            Ok(Fill { order_id: OrderId("o".into()), market: i.market, filled, price: i.price, fee: dec!(0.02) })
+        }
+        async fn token_balance(&self, m: &MarketId) -> anyhow::Result<Decimal> {
+            let t = m.as_str().to_string();
+            if matches!(self.chain.get(&t), Some(Chain::Unreadable)) { anyhow::bail!("timeout") }
+            let mut landing = self.landing.lock().unwrap();
+            if let Some((n, reads)) = landing.get_mut(&t) {
+                if *reads == 0 {
+                    *self.held.lock().unwrap().entry(t.clone()).or_default() += *n;
+                    landing.remove(&t);
+                } else {
+                    *reads -= 1;
+                }
+            }
+            Ok(self.holds(&t))
+        }
+        async fn neg_risk(&self, m: &MarketId) -> anyhow::Result<bool> { Ok(m.as_str().starts_with("NR")) }
+        async fn place_atomic(&self, _: [OrderIntent; 2]) -> anyhow::Result<[Fill; 2]> { unreachable!() }
+        async fn cancel(&self, _: OrderId) -> anyhow::Result<()> { Ok(()) }
+        async fn collateral(&self) -> anyhow::Result<Decimal> { Ok(dec!(1000)) }
+        async fn positions(&self) -> anyhow::Result<Vec<Held>> { Ok(Vec::new()) }
+        async fn best_ask(&self, _: &MarketId) -> anyhow::Result<Option<Decimal>> { Ok(Some(dec!(0.5))) }
+        async fn best_bid(&self, _: &MarketId) -> anyhow::Result<Option<Decimal>> { Ok(Some(dec!(0.45))) }
+        async fn market_facts(&self, _: &MarketId) -> anyhow::Result<Option<MarketFacts>> { Ok(None) }
+    }
+
+    fn leg(token: &str, depth: Decimal) -> PricedLeg {
+        PricedLeg {
+            spec: LegSpec { market: LegRef::Own, label: token.into(), side: Side::Yes, price: dec!(0.5), shares: dec!(6) },
+            quote: LegQuote {
+                asset: "btc".into(), market_name: format!("{token} market"), condition_id: token.into(), token: MarketId::new(token),
+                other_token: MarketId::new(format!("{token}-no")), fee_bps: 0, is_neg_risk: false, market_key: token.into(),
+                close: None, ask: dec!(0.5), ask_depth: depth, book_age_ms: None,
+            },
+            buy: CheckedBuy { side: Side::Yes, price: dec!(0.5), shares: dec!(6), fee: dec!(0.02), take_profit: None },
+        }
+    }
+
+    fn live(v: &Arc<Venue>, script: &str) -> LiveVenue {
+        LiveVenue { venue: v.clone(), script: script.into(), confirm: Some((Duration::from_millis(60), Duration::from_millis(5))) }
+    }
+
+    /// Polymarket International's sizing: fractional, every leg fill-or-kill, 5-share minimum.
+    async fn send(v: &Arc<Venue>, script: &str, legs: &[PricedLeg]) -> Executed {
+        basket_live::execute(&live(v, script), legs, Repair::Flatten, false, true, dec!(5), dec!(0.02)).await
+    }
+
+    #[tokio::test]
+    async fn the_next_leg_waits_for_the_account_to_show_the_fill() {
+        let v = Arc::new(Venue::new(&[("CF-A", Chain::Settles(3)), ("CF-B", Chain::Settles(2))]));
+        let x = send(&v, "cf_ok", &[leg("CF-A", dec!(50)), leg("CF-B", dec!(9))]).await;
+        assert_eq!(x.outcome, Outcome::Complete { fraction: Decimal::ONE });
+        assert_eq!((v.holds("CF-A"), v.holds("CF-B")), (dec!(6), dec!(6)));
+        assert!(v.sent.lock().unwrap().iter().all(|s| s.contains("Fok")), "every leg fill-or-kill: {:?}", v.sent.lock().unwrap());
+        assert!(cooling("cf_ok").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_phantom_leg_is_not_counted_and_the_others_are_sold_back() {
+        let v = Arc::new(Venue::new(&[("PH-A", Chain::Phantom)]));
+        let x = send(&v, "cf_phantom", &[leg("PH-A", dec!(50)), leg("PH-B", dec!(9))]).await;
+        // PH-B (thinner) went first and settled; PH-A matched but never reached the account.
+        assert!(matches!(x.outcome, Outcome::Repaired { failed_leg: 0, ref naked, .. } if naked.is_empty()), "{:?}", x.outcome);
+        assert_eq!(x.legs[0].bought, Decimal::ZERO, "a fill the account never showed is no fill");
+        assert_eq!(x.legs[1].sold, dec!(6), "the leg that did settle is sold back");
+        assert_eq!(v.holds("PH-B"), Decimal::ZERO);
+        assert!(cooling("cf_phantom").is_some(), "the viper's baskets pause after a phantom");
+    }
+
+    #[tokio::test]
+    async fn a_leg_whose_holding_cannot_be_read_is_not_sent() {
+        let v = Arc::new(Venue::new(&[("UR-A", Chain::Unreadable)]));
+        let x = send(&v, "cf_unread", &[leg("UR-A", dec!(50)), leg("UR-B", dec!(9))]).await;
+        assert!(matches!(x.outcome, Outcome::Repaired { failed_leg: 0, .. }), "{:?}", x.outcome);
+        assert!(!v.sent.lock().unwrap().iter().any(|s| s.contains("Buy UR-A")), "no order without a starting holding to confirm against");
+        assert_eq!(v.holds("UR-B"), Decimal::ZERO, "the first leg is sold back");
+    }
+
+    #[tokio::test]
+    async fn each_leg_is_signed_for_its_own_exchange() {
+        let v = Arc::new(Venue::new(&[]));
+        send(&v, "cf_nr", &[leg("NR-A", dec!(50)), leg("PL-B", dec!(9))]).await;
+        let sent = v.sent.lock().unwrap().clone();
+        assert!(sent.iter().any(|s| s.starts_with("Buy NR-A") && s.ends_with("neg_risk=true")), "{sent:?}");
+        assert!(sent.iter().any(|s| s.starts_with("Buy PL-B") && s.ends_with("neg_risk=false")), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn dust_left_by_a_repair_sale_is_not_a_held_leg() {
+        let v = Arc::new(Venue::new(&[("DU-B", Chain::Overfills(dec!(0.0684))), ("DU-A", Chain::Phantom)]));
+        let x = send(&v, "cf_dust", &[leg("DU-A", dec!(50)), leg("DU-B", dec!(9))]).await;
+        assert!(matches!(x.outcome, Outcome::Repaired { ref naked, .. } if naked.is_empty()), "{:?}", x.outcome);
+        assert_eq!(x.legs[1].sold, dec!(6.06), "sold to two decimals");
+        assert_eq!(x.legs[1].held(), Decimal::ZERO, "0.0084 left is dust, not a leg");
+        assert_eq!(v.sent.lock().unwrap().iter().filter(|s| s.starts_with("Sell")).count(), 1, "no sale of the dust");
+    }
+
+    #[cfg(feature = "intl_clob")]
+    #[tokio::test]
+    async fn a_sale_that_matched_nothing_is_tried_again() {
+        let v = Arc::new(Venue::new(&[("SM-A", Chain::Phantom)]));
+        *v.sell_misses.lock().unwrap() = 1;
+        let x = send(&v, "cf_sellmiss", &[leg("SM-A", dec!(50)), leg("SM-B", dec!(9))]).await;
+        assert_eq!(x.legs[1].sold, dec!(6), "the second try sells the leg");
+        assert_eq!(v.holds("SM-B"), Decimal::ZERO);
     }
 }

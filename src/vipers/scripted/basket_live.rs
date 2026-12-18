@@ -86,8 +86,20 @@ pub struct LegResult {
 }
 
 impl LegResult {
-    /// Shares still held.
-    pub fn held(&self) -> Decimal { self.bought - self.sold }
+    /// Shares still held. A remainder under [`DUST`] (what a fill at a better
+    /// price leaves after a two-decimal sale) is no holding: no venue sells
+    /// it, and filing it would hold the viper's basket open for nothing.
+    pub fn held(&self) -> Decimal {
+        let h = self.bought - self.sold;
+        if h < DUST { Decimal::ZERO } else { h }
+    }
+}
+
+/// The smallest amount a sale can carry: Polymarket International signs
+/// sells to two decimals.
+pub const DUST: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
+
+impl LegResult {
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -200,8 +212,8 @@ async fn sell_back(venue: &dyn BasketVenue, leg: &PricedLeg, r: &mut LegResult, 
             let Some(again) = venue.holding(&leg.quote.token).await else { break };
             have = again;
         }
-        let ask = left.min(have);
-        if ask <= Decimal::ZERO { break; }
+        let ask = (left.min(have) * Decimal::from(100)).floor() / Decimal::from(100);
+        if ask < DUST { break; }
         match venue.sell(leg, ask, repair_limit(bid, slippage)).await {
             Ok(f) if f.filled > Decimal::ZERO => {
                 let got = f.filled.min(left);

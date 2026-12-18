@@ -596,6 +596,15 @@ pub trait Execution: Send + Sync {
     /// Currently held positions, as reported by the venue.
     async fn positions(&self) -> Result<Vec<Position>>;
 
+    /// [E130] What the account holds of one token now, read from the venue
+    /// whether or not a loop watches its market, with no minimum applied.
+    /// A live basket sizes its repair and confirms its fills by this.
+    /// Defaults to [`positions`](Self::positions), which on Kalshi and
+    /// Polymarket US is the whole account.
+    async fn token_balance(&self, market: &MarketId) -> Result<Decimal> {
+        Ok(self.positions().await?.iter().filter(|p| &p.market == market).map(|p| p.shares).sum())
+    }
+
     /// Currently resting/working orders, as reported by the venue.
     ///
     /// Foundation for the shared `OrderLifecycle` (Option C). The default is an

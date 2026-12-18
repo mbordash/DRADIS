@@ -457,6 +457,21 @@ impl Execution for IntlClobVenue {
         Ok(result)
     }
 
+    /// [E130] One token's balance, read directly: `positions()` covers only
+    /// the tokens a loop registered, which rotation clears, and drops
+    /// holdings under the 5-share minimum.
+    async fn token_balance(&self, market: &MarketId) -> Result<Decimal> {
+        let mut req = BalanceAllowanceRequest::default();
+        req.asset_type = AssetType::Conditional;
+        req.token_id = Some(u256_from_market_id(market)?);
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(10), self.clob.balance_allowance(req)).await
+            .map_err(|_| anyhow::anyhow!("balance read for {market} timed out"))?
+            .map_err(|e| anyhow::anyhow!("balance read for {market} failed: {e}"))?;
+        let raw = Decimal::from_str(&resp.balance.to_string())
+            .map_err(|e| anyhow::anyhow!("balance for {market} unreadable ({}): {e}", resp.balance))?;
+        Ok(raw / dec!(1_000_000))
+    }
+
     async fn open_orders(&self) -> Result<Vec<OpenOrder>> {
         // The CLOB `orders()` endpoint returns only resting/working orders for the
         // given token. Every item returned is by definition still resting, so we

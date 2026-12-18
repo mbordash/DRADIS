@@ -197,7 +197,9 @@ pub struct Budget {
 /// the viper's declared watches (a `watch:` leg must name one).
 pub fn price(ctx: &StrategyContext, legs: &[LegSpec], watch: &[super::manifest::WatchSpec],
              budget: &Budget, now: DateTime<Utc>) -> Result<Vec<PricedLeg>, String> {
-    let whole = crate::venues::venue_name() != "intl_clob";
+    // A live leg is whole shares everywhere: Polymarket International signs
+    // a buy for whole shares, so a fractional size could never fill whole.
+    let whole = crate::venues::venue_name() != "intl_clob" || !budget.paper;
     let min_shares = crate::venues::min_order_shares();
     let asset = super::peers::asset_of(ctx);
     let mut out: Vec<PricedLeg> = Vec::with_capacity(legs.len());
