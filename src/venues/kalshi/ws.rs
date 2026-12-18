@@ -110,6 +110,11 @@ impl Book {
     }
 }
 
+/// [E130] The YES side's touch for the book tape (NO is its mirror on Kalshi).
+fn tape_top(book: &Book) -> crate::helpers::book_tape::Top {
+    crate::helpers::book_tape::Top::from_touches(book.best_yes_bid(), book.best_yes_ask())
+}
+
 /// Shared live books, keyed by market ticker.
 pub type BookHub = Arc<RwLock<HashMap<String, Book>>>;
 
@@ -241,6 +246,9 @@ pub fn spawn_orderbook_feed(
 /// span all subscribed markets on one WS connection, so gap detection must
 /// be connection-wide — not per-book.
 async fn apply_ws_message(hub: &BookHub, v: &serde_json::Value, last_seq: &mut u64) -> bool {
+    // [E130] Arrival time for the book tape: this runs as soon as the frame is
+    // parsed, so it is the receipt time to well under a millisecond.
+    let received = chrono::Utc::now();
     let msg_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
 
     // Global seq check — applies to both snapshots and deltas.
@@ -271,7 +279,9 @@ async fn apply_ws_message(hub: &BookHub, v: &serde_json::Value, last_seq: &mut u
             }
             debug!("📸 Kalshi snapshot {ticker}: {} yes / {} no levels (seq {seq})",
                 book.yes_bids.len(), book.no_bids.len());
+            let top = tape_top(&book);
             hub.write().await.insert(ticker.to_string(), book);
+            crate::helpers::book_tape::record_book(ticker, received, top);
             true
         }
         "orderbook_delta" => {
@@ -289,6 +299,9 @@ async fn apply_ws_message(hub: &BookHub, v: &serde_json::Value, last_seq: &mut u
                 return true; // delta before snapshot — ignore, snapshot will come
             }
             book.apply_delta(side, price, delta);
+            let top = tape_top(book);
+            drop(books);
+            crate::helpers::book_tape::record_book(ticker, received, top);
             true
         }
         "error" => {

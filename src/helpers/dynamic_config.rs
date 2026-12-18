@@ -150,6 +150,21 @@ pub fn book_price_changes_enabled() -> bool {
         .unwrap_or(crate::config::BOOK_APPLY_PRICE_CHANGES)
 }
 
+/// [E130] Is the book tape recording? Read from the global row by the feed
+/// handlers, which belong to no squadron; off when no config is loaded yet.
+pub fn book_tape_enabled() -> bool {
+    global_config_tx()
+        .map(|tx| tx.borrow().book_tape_enabled)
+        .unwrap_or_else(default_book_tape_enabled)
+}
+
+/// [E130] Days of book tape kept on disk; 0 keeps every day.
+pub fn book_tape_retention_days() -> u32 {
+    global_config_tx()
+        .map(|tx| tx.borrow().book_tape_retention_days)
+        .unwrap_or_else(default_book_tape_retention_days)
+}
+
 /// Register (or replace) the live config handle a running squadron's patrol loop
 /// reads each tick.  Called once per squadron deploy / market rotation.
 pub fn register_squadron_config_handle(squadron_id: &str, handle: Arc<RwLock<DynamicConfig>>) {
@@ -388,6 +403,8 @@ fn default_collateral_sweep_min_usdc()      -> Decimal { config::COLLATERAL_SWEE
 fn default_position_quote_ttl_secs()        -> u64     { config::POSITION_QUOTE_TTL_SECS              }
 fn default_obi_use_whole_book()             -> bool    { config::OBI_USE_WHOLE_BOOK                   }
 fn default_book_apply_price_changes()      -> bool    { config::BOOK_APPLY_PRICE_CHANGES             }
+fn default_book_tape_enabled()             -> bool    { false                                        }
+fn default_book_tape_retention_days()      -> u32     { 14                                           }
 fn default_maker_min_spread()               -> Decimal { config::MAKER_MIN_SPREAD                      }
 fn default_maker_bid_buffer()               -> Decimal { config::MAKER_BID_BUFFER                      }
 fn default_maker_cross_buffer()             -> Decimal { config::MAKER_CROSS_BUFFER                    }
@@ -1086,6 +1103,15 @@ pub struct DynamicConfig {
     /// the global row, so a squadron cannot hold a different answer.
     #[serde(default = "default_book_apply_price_changes")]
     pub book_apply_price_changes:      bool,
+    /// [E130] Record every top-of-book change and oracle tick, stamped at the
+    /// feed handler, to `logs/tape/` (see `helpers::book_tape`). Research data
+    /// for the lead-lag tests; off by default. Instance-level: the feeds read
+    /// the global row.
+    #[serde(default = "default_book_tape_enabled")]
+    pub book_tape_enabled:             bool,
+    /// [E130] Days of tape kept; older day files are deleted. 0 keeps all.
+    #[serde(default = "default_book_tape_retention_days")]
+    pub book_tape_retention_days:      u32,
     #[serde(default = "default_maker_min_spread")]
     pub maker_min_spread:              Decimal,
     #[serde(default = "default_maker_bid_buffer")]
@@ -1965,6 +1991,8 @@ impl Default for DynamicConfig {
             llm_max_output_tokens:         config::LLM_MAX_OUTPUT_TOKENS,
             obi_use_whole_book:            config::OBI_USE_WHOLE_BOOK,
             book_apply_price_changes:      config::BOOK_APPLY_PRICE_CHANGES,
+            book_tape_enabled:             default_book_tape_enabled(),
+            book_tape_retention_days:      default_book_tape_retention_days(),
             maker_min_spread:              config::MAKER_MIN_SPREAD,
             maker_bid_buffer:              config::MAKER_BID_BUFFER,
             maker_cross_buffer:            config::MAKER_CROSS_BUFFER,
@@ -2377,6 +2405,9 @@ pub const GLOBAL_SEMANTICS_KEYS: &[&str] = &[
     // squadron PATCH, an approved advisor proposal) setting it would be saved,
     // shown and ignored.
     "max_daily_drawdown_usdc",
+    // [E130] The book tape is written by the feeds, which read the global row.
+    "book_tape_enabled",
+    "book_tape_retention_days",
 ];
 
 /// Force `cfg`'s instance-level fields to agree with `global`.
@@ -2417,6 +2448,15 @@ pub fn reconcile_global_semantics(
     if cfg.max_daily_drawdown_usdc != global.max_daily_drawdown_usdc {
         cfg.max_daily_drawdown_usdc = global.max_daily_drawdown_usdc;
         corrected.push("max_daily_drawdown_usdc");
+    }
+    // [E130] One tape per instance.
+    if cfg.book_tape_enabled != global.book_tape_enabled {
+        cfg.book_tape_enabled = global.book_tape_enabled;
+        corrected.push("book_tape_enabled");
+    }
+    if cfg.book_tape_retention_days != global.book_tape_retention_days {
+        cfg.book_tape_retention_days = global.book_tape_retention_days;
+        corrected.push("book_tape_retention_days");
     }
     // [E86] A scripted viper's Live switch and the operator's cap describe the
     // instance, like Helm's: the Build a Viper page sets them on the global row,

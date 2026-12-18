@@ -151,6 +151,8 @@ export interface DynamicConfig {
   llm_max_output_tokens:         number;
   obi_use_whole_book:            boolean;
   book_apply_price_changes:      boolean;
+  book_tape_enabled?:            boolean;
+  book_tape_retention_days?:     number;
   maker_min_spread:              string;
   maker_bid_buffer:              string;
   maker_cross_buffer:            string;

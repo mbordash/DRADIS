@@ -128,6 +128,8 @@ NON_PROFILE_FIELDS = {
     # (on for a fresh install, off for one that predates it, never a profile's)
     # and its entry window and hold time (venue defaults, venues::SNIPER_*).
     "entry_cutoff_secs", "sniper_enabled", "sniper_window_secs", "sniper_hold_secs",
+    # [E130] research recording, the operator's own choice.
+    "book_tape_enabled", "book_tape_retention_days",
 }
 NON_PROFILE_PREFIXES = ("bookline_board_", "autoscale_")
 

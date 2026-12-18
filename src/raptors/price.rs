@@ -527,6 +527,8 @@ pub async fn run_price_raptor(
         format!("wss://data-stream.binance.vision/ws/{}@ticker", binance_pair),
     ];
     let mut ws_url_idx = 0usize;
+    // [E130] The asset as the book tape keys oracle rows.
+    let tape_asset = crypto_filter.to_uppercase();
     let mut price_history: VecDeque<(Instant, Decimal)> = VecDeque::new();
     let mut price_history_60m: VecDeque<(Instant, Decimal)> = VecDeque::new();
     let mut price_history_10m: VecDeque<(Instant, Decimal)> = VecDeque::new();
@@ -641,6 +643,10 @@ pub async fn run_price_raptor(
                                                     crypto_filter.to_uppercase(),
                                                 ),
                                             }
+                                        }
+                                        if let Some(l) = level {
+                                            // [E130] Book tape: the oracle at publish time.
+                                            crate::helpers::book_tape::record_oracle(&tape_asset, chrono::Utc::now(), l);
                                         }
                                         let _ = oracle_tx.send(level.unwrap_or(Decimal::ZERO));
                                         price_history.push_back((now, price));

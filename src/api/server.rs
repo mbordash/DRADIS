@@ -1298,6 +1298,8 @@ struct StatusResponse {
     /// "✅ Maker quoting" — every gate correctly declined to trade an empty
     /// book, and declining quietly is indistinguishable from a quiet market.
     dark_market_feeds: Vec<DarkFeed>,
+    /// [E130] The book tape's switch, counters and disk use.
+    book_tape: crate::helpers::book_tape::TapeStats,
     /// [E109] The venue's own pause, when it publishes one and it holds:
     /// Kalshi's Thursday closing hours or an exchange halt. While it holds the
     /// engine evaluates no entries, and a dark book is the pause, not a fault.
@@ -1366,6 +1368,7 @@ async fn get_status(State(s): State<ApiState>) -> Response {
         llm_advisor_enabled: crate::helpers::llm_advisor::advisor_enabled_setting(),
         llm_advisor: crate::helpers::llm_advisor::advisor_health(),
         session_started_at, raptors, dark_market_feeds,
+        book_tape: crate::helpers::book_tape::stats(),
         venue_trading_paused: crate::helpers::venue_status::snapshot(),
         odds_feed: crate::raptors::sports_ledger::odds_feed_health(),
     }).into_response()
