@@ -5094,27 +5094,52 @@ pub const RESTART_SETTLED_GHOST_STRATEGIES: &[&str] = &[crate::vipers::sniper_im
 /// A hold older than this at startup is not adopted: a 15-minute market has long
 /// resolved by then, and a row that old is more likely a leak than a hold.
 pub const RESTART_ADOPT_MAX_AGE_SECS: i64 = 6 * 3600;
+/// [E130] The same bound for a simulated basket leg. A basket is held to
+/// settlement and a leg may sit on a daily market, so the bound is a day and
+/// a margin rather than the sniper's six hours.
+pub const RESTART_ADOPT_BASKET_MAX_AGE_SECS: i64 = 26 * 3600;
 
 /// Re-stamp an earlier session's simulated holds by the strategies in
 /// `RESTART_SETTLED_GHOST_STRATEGIES` with the running session, so the closed-hold
 /// sweep (which reads only this session's rows) books them won or lost instead of
 /// `close_stale_ghost_positions` deleting them unscored. Only confirmed rows with
 /// shares, younger than `RESTART_ADOPT_MAX_AGE_SECS`. Returns the rows adopted.
+///
+/// [E130] Simulated basket legs (rows with a `basket_id`) are kept the same way,
+/// whatever the viper: a basket is held to settlement, and the viper's
+/// "already holds basket" check reads these rows, so dropping them would both
+/// lose the basket's score and let the viper send a second basket at once.
+/// A basket with a leg still `sending` (the process died mid-basket) is not
+/// kept: its rows would score as a one-sided hold of a basket that never
+/// finished, and `basket_exec::recover` marks those legs unfilled.
 pub async fn adopt_settlement_ghost_holds(pool: &SqlitePool, current_session_id: &str, now: DateTime<Utc>) -> u64 {
     let mut adopted = 0u64;
-    for strategy in RESTART_SETTLED_GHOST_STRATEGIES {
-        let rows = match sqlx::query_as::<_, (i64, String, String)>(
-            "SELECT id, ts, shares FROM open_positions
-              WHERE ghost_mode = 1 AND strategy = ? AND COALESCE(session_id, '') <> ?
-                AND COALESCE(status,'confirmed') = 'confirmed'"
-        )
-        .bind(strategy).bind(current_session_id)
-        .fetch_all(pool).await {
+    let sniper_rows = RESTART_SETTLED_GHOST_STRATEGIES.iter().map(|s| (Some(*s), RESTART_ADOPT_MAX_AGE_SECS));
+    let basket_rows = std::iter::once((None, RESTART_ADOPT_BASKET_MAX_AGE_SECS));
+    for (strategy, max_age) in sniper_rows.chain(basket_rows) {
+        let read = match strategy {
+            Some(strategy) => sqlx::query_as::<_, (i64, String, String)>(
+                "SELECT id, ts, shares FROM open_positions
+                  WHERE ghost_mode = 1 AND strategy = ? AND COALESCE(session_id, '') <> ?
+                    AND COALESCE(status,'confirmed') = 'confirmed'"
+            )
+            .bind(strategy).bind(current_session_id)
+            .fetch_all(pool).await,
+            None => sqlx::query_as::<_, (i64, String, String)>(
+                "SELECT id, ts, shares FROM open_positions
+                  WHERE ghost_mode = 1 AND basket_id IS NOT NULL AND COALESCE(session_id, '') <> ?
+                    AND COALESCE(status,'confirmed') = 'confirmed'
+                    AND basket_id NOT IN (SELECT basket_id FROM script_basket_legs WHERE state = 'sending')"
+            )
+            .bind(current_session_id)
+            .fetch_all(pool).await,
+        };
+        let rows = match read {
             Ok(r) => r,
             Err(e) => { error!("❌ DB adopt_settlement_ghost_holds read failed: {}", e); continue; }
         };
         for (id, ts, shares) in rows {
-            let young = (now - opened_at_or_dawn(&ts)).num_seconds() <= RESTART_ADOPT_MAX_AGE_SECS;
+            let young = (now - opened_at_or_dawn(&ts)).num_seconds() <= max_age;
             let held = shares.parse::<Decimal>().is_ok_and(|s| s > Decimal::ZERO);
             if !(young && held) { continue; }
             match sqlx::query("UPDATE open_positions SET session_id = ? WHERE id = ?")
@@ -12155,6 +12180,45 @@ mod reconcile_tests {
         let session: String = sqlx::query_scalar("SELECT session_id FROM open_positions WHERE token_id = 'tok-sniper'")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(session, "session-new", "re-stamped so this session's sweep reads it");
+    }
+
+    /// [E130] A simulated basket open across a restart is kept for the
+    /// closed-hold sweep to score, and the viper still sees that it holds it;
+    /// a basket leg past a day old, or with no shares, still goes.
+    #[tokio::test]
+    async fn a_simulated_basket_survives_a_restart_to_be_scored() {
+        let pool = mem_pool().await;
+        let ins = |token: &'static str, ts: String, shares: &'static str, basket: Option<&'static str>| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO open_positions
+                     (ts, session_id, squadron_id, strategy, token_id, market, side, entry_price, shares, ghost_mode, chain_adopted, status, current_price, basket_id, leg_index)
+                     VALUES (?, 'session-old', 'btc-open', 'script:bx', ?, 'BTC ladder', 'YES', '0.42', ?, 1, 0, 'confirmed', NULL, ?, 0)"
+                ).bind(ts).bind(token).bind(shares).bind(basket).execute(&pool).await.expect("insert");
+            }
+        };
+        // A daily leg opened twenty hours ago is still a live hold.
+        ins("tok-leg-a", Utc::now().to_rfc3339(), "5", Some("b-1")).await;
+        ins("tok-leg-b", (Utc::now() - chrono::Duration::hours(20)).to_rfc3339(), "5", Some("b-1")).await;
+        ins("tok-leg-old", (Utc::now() - chrono::Duration::hours(30)).to_rfc3339(), "5", Some("b-0")).await;
+        ins("tok-leg-empty", Utc::now().to_rfc3339(), "0", Some("b-2")).await;
+        ins("tok-single", Utc::now().to_rfc3339(), "5", None).await;
+        // A basket the process died sending: one leg booked, one still sending.
+        ins("tok-half", Utc::now().to_rfc3339(), "5", Some("b-half")).await;
+        sqlx::query(
+            "INSERT INTO script_basket_legs (basket_id, leg_index, squadron_id, script, token_id, market, side, price, shares, ghost_mode, state, ts)
+             VALUES ('b-half', 1, 'btc-open', 'bx', 'tok-half-2', 'BTC 15 min', 'NO', '0.42', '5', 1, 'sending', ?)"
+        ).bind(Utc::now().to_rfc3339()).execute(&pool).await.expect("insert leg");
+
+        let closed = close_stale_ghost_positions(&pool, "session-new").await;
+        assert_eq!(closed, 4, "the stale leg, the empty leg, the half-sent basket and the plain paper row go");
+        let mut left = open_tokens(&pool).await;
+        left.sort();
+        assert_eq!(left, vec!["tok-leg-a".to_string(), "tok-leg-b".to_string()]);
+        let sessions: Vec<String> = sqlx::query_scalar("SELECT DISTINCT session_id FROM open_positions")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(sessions, vec!["session-new".to_string()], "re-stamped so this session's sweep reads them");
     }
 
     #[allow(clippy::too_many_arguments)]

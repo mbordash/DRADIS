@@ -375,8 +375,8 @@ const CLOSED_HOLD_PROBES_PER_PASS: usize = 8;
 /// keyed differently, and two writers would double book. Only this session's
 /// rows are read; an earlier session's are the startup sweep's
 /// (`close_stale_ghost_positions`), which deletes them, except the holds of
-/// `db::RESTART_SETTLED_GHOST_STRATEGIES`: those it re-stamps with the running
-/// session so this sweep scores them [E132]. At most `CLOSED_HOLD_PROBES_PER_PASS`
+/// `db::RESTART_SETTLED_GHOST_STRATEGIES` and simulated basket legs: those it
+/// re-stamps with the running session so this sweep scores them [E132, E130]. At most `CLOSED_HOLD_PROBES_PER_PASS`
 /// venue lookups per pass.
 ///
 /// Returns the number of holds settled this pass.
