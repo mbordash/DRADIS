@@ -137,6 +137,12 @@ page writes both, and they travel in the instance backup.
   this viper reads, as `raptor_name` or `raptor_name.field`, at most 16. For
   display: the viper card says which are provided on this instance. The script
   still reads `()` for a missing one.
+- `watch`: optional, at most 2: markets the engine streams for this viper
+  beyond its squadron's own, each `{ "name": "ladder", "kind": "strike_ladder",
+  "near_money": 12 }` and read as `ctx.watch.<name>`. `strike_ladder` is the
+  hourly "above $X" ladder for the squadron's coin that closes at the top of the
+  coming hour, its `near_money` (2-30, default 12) strikes nearest the price.
+  See [watched markets](#watched-markets).
 - `max_sell_slippage`: optional, 0.01 to 0.10, default 0.02: how far under the
   bid a taker sale's limit may be set. Raise it for a stop on a thin 15-minute
   book that keeps filling in part; the default keeps a stop from becoming a
@@ -267,6 +273,7 @@ running on this squadron, is `()`, not 0.
 | `sports` | `#{ yes, no }`, each `#{ consensus, num_books, dispersion, odds_age_secs, secs_to_start, league }`, or `()` |
 | `signals` | one entry per [scripted raptor](SCRIPTED_RAPTORS.md) by name: its published fields plus `feed_age_secs`, or `()` while that raptor has no fresh, healthy, in-budget sample. Test `ctx.signals.my_raptor == ()` first |
 | `peers` | every squadron's markets, read only, by squadron id (this one's included): `ctx.peers["eth-open"]` is `#{ squadron_id, asset, market_class, oracle, age_ms, hourly, window, ultra }`, each role `#{ market_name, strike, secs_to_close, window_secs, book_age_ms, yes, no }` with `yes`/`no` as `#{ bid, ask, bid_depth, ask_depth, obi }`. A squadron that has not ticked for 3 s, or whose loop ended, reads `()` as a whole. A role it does not fly, whose book is empty, or whose market has closed is `()`. Each market appears under one role: a 15-minute market is always `ultra`, and `window` is `()` unless the squadron has a window market of its own (on Kalshi a squadron's `ultra` exists only while it flies the ultra-short market). A side's `bid` is `()` when nobody is bidding and its `ask` is `()` when nobody is selling. `oracle` follows the `has_price_feed` rule. `book_age_ms` is the time since the venue last sent that book, stamped when the message arrived (a quiet book is still current; on Polymarket International, the newer of the two outcome books); `()` where no feed has said. `asset` is the coin (`btc`) on a crypto squadron and the squadron's class or deployment otherwise. Orders still go only to this squadron's own market. Only a script whose source mentions `peers` gets the field built. See [multi-market reads](#multi-market-reads) |
+| `watch`, `watch_status` | the markets the manifest's `watch` names, by name, and for each `"ready"` or why it is `()`. See [watched markets](#watched-markets) |
 | `collateral`, `day_pnl` | the account |
 | `ghost` | true when this viper's orders are not real right now |
 | `exposure`, `max_exposure` | this viper's open cost basis across every squadron, and its cap |
@@ -485,4 +492,84 @@ fn exit(ctx, pos) { () }
   how old that is.
 - This example is a shape, not a strategy: no cross-market rule in it has been
   shown to make money after fees.
+
+## Watched markets
+
+A viper can read markets no squadron flies. Declare them in the manifest:
+
+```json
+"watch": [{ "name": "ladder", "kind": "strike_ladder", "near_money": 12 }]
+```
+
+`strike_ladder` is the hourly "above $X" ladder for the squadron's coin that
+closes at the top of the coming hour: Kalshi's hourly series (`KXBTCD`,
+`KXETHD`, `KXSOLD`, `KXDOGED`, ...), Polymarket International's hourly "above"
+event (Bitcoin and Ethereum only), and Polymarket US's "above" markets where it
+lists them (not seen listed yet: expect `()` with the reason there). The engine
+lists the ladder once an hour, streams the `near_money` strikes closest to the
+price on the venue's own book feed (re-centered when the price walks toward an
+edge), and shares that one subscription between every squadron and script that
+asks for it: scripts asking for different `near_money` share one ladder
+streamed at the widest, each reading its own width around the price.
+
+```text
+ctx.watch.ladder = #{
+    close_secs,                     // seconds to the ladder's close
+    close_ts,                       // the close, Unix seconds: changes at the top of the hour
+    listed,                         // strikes the venue lists (only near_money stream)
+    rungs: [ #{ strike, book_age_ms, yes: #{ bid, ask, bid_depth, ask_depth } }, ... ],  // by strike
+    fit: #{ center, sigma, n, max_resid_z },
+}
+ctx.watch_status.ladder = "ready"   // or why ctx.watch.ladder is ()
+```
+
+- The whole ladder is `()` while it is being listed (the first few seconds),
+  when the venue lists none for the coin and hour (checked again every ten
+  seconds in an hour's first three minutes, every five minutes after), or after a failed listing (retried after a minute).
+  `ctx.watch_status.ladder` says which; returning it as a hold reason puts it
+  on the viper card.
+- A rung's `yes` is `()` before its first book arrives (also just after the
+  window moves onto it: an older book is not shown); its `bid` or `ask` is `()`
+  when nobody is quoting that side.
+- `book_age_ms` is the time since that rung's last book change. A quiet book
+  and a feed that has dropped look the same; the engine reconnects a dropped
+  feed, but a script that needs a fresh book should bound `book_age_ms` itself.
+- At the top of the hour `ctx.watch.ladder` moves to the next hour's ladder
+  (`close_ts` changes, `close_secs` jumps back to about 3600) and reads `()`
+  for the first seconds while it is listed. A position held on the closing
+  hour's rungs is not described by the new ladder.
+- `strike` is the venue's own (Kalshi's 73,799.99 for "above $73,800").
+- `fit` is a probit line through the rungs quoted on both sides with a spread
+  of at most 0.10 and a mid strictly between 0.03 and 0.97: `center` is the
+  price the ladder centers on, `sigma` its implied one-sigma move to the close,
+  `n` the strikes used, and `max_resid_z` how far the line misses the ladder's
+  own mids. `()` with fewer than two usable strikes. The fit is model, not
+  market: with `max_resid_z` above about 0.1 the ladder is skewed and `center`
+  should be read with care.
+- The viper's card on a squadron page shows what it read on its last
+  evaluation: each watch with its status (amber with the reason when it is
+  `()`), the strikes streamed, how many are quoted, the oldest book and the
+  fit; and, folded, each squadron in `ctx.peers` with its YES quotes and book
+  ages. A book older than 10 seconds shows amber.
+- A watched ladder's strikes are recorded on the book tape (Setup › Engine › Record Book Tape) like any other
+  market while the tape is on, a dozen or more markets a day per ladder
+  against its 2 GB cap.
+- On Kalshi, moving the window reconnects the ladder's feed: strikes that stay
+  keep their books, the ones it moves onto read `()` until their first book.
+- The test run on the Build a Viper page reads the saved manifest's watches;
+  a watch added to a draft and not yet saved reads `()` there.
+- A ladder no script has read for two minutes, or whose hour has closed, is
+  dropped and its feed closed, whether or not anything reads again. The next
+  read lists the coming hour's.
+
+```rust
+fn entry(ctx) {
+    let l = ctx.watch.ladder;
+    if l == () { return #{ hold: ctx.watch_status.ladder }; }
+    if l.fit == () { return #{ hold: "ladder too thin to fit" }; }
+    #{ hold: `ladder centers on ${l.fit.center}, sigma ${l.fit.sigma}` }
+}
+
+fn exit(ctx, pos) { () }
+```
 

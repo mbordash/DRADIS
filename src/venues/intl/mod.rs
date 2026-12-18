@@ -26,6 +26,7 @@
 
 pub mod data_api;
 pub mod orders;
+pub mod watch;
 
 /// Runtime venue identity persisted on every trade and entry row.
 ///

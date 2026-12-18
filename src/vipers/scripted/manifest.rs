@@ -93,6 +93,40 @@ pub struct Manifest {
     /// manifest unchanged and the digest of every earlier bundle holds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires_signals: Vec<String>,
+    /// [E130] Markets the engine streams for this viper beyond its squadron's
+    /// own, read as `ctx.watch.<name>`. Left out of the file when empty, like
+    /// `requires_signals`, so every earlier manifest and bundle is unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watch: Vec<WatchSpec>,
+}
+
+/// [E130] Kinds of watched market set.
+/// - `strike_ladder`: the hourly "above $X" ladder for the squadron's coin
+///   that closes at the top of the coming hour, the `near_money` strikes
+///   closest to the price, with an engine probit fit.
+pub const WATCH_KINDS: &[&str] = &["strike_ladder"];
+/// At most this many watches per viper; each is a feed subscription.
+pub const MAX_WATCHES: usize = 2;
+pub const MIN_NEAR_MONEY: u32 = 2;
+pub const MAX_NEAR_MONEY: u32 = 30;
+fn default_near_money() -> u32 { 12 }
+
+/// [E130] One `watch` entry in a viper manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchSpec {
+    /// The key under `ctx.watch`: 1-32 characters of a-z, 0-9 and _, from a letter.
+    pub name: String,
+    /// One of [`WATCH_KINDS`].
+    pub kind: String,
+    /// How many strikes nearest the money to stream (2-30, default 12).
+    #[serde(default = "default_near_money")]
+    pub near_money: u32,
+}
+
+fn valid_watch_name(n: &str) -> bool {
+    (1..=32).contains(&n.len())
+        && n.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
 /// [E123] One `requires_signals` entry split into its raptor and field.
@@ -229,6 +263,23 @@ impl Manifest {
                 out.push(format!("requires_signals entry '{s}' must be a raptor name or raptor.field, each 3-32 characters of a-z, 0-9 and _"));
             }
         }
+        if self.watch.len() > MAX_WATCHES {
+            out.push(format!("at most {MAX_WATCHES} watch entries"));
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for w in &self.watch {
+            if !valid_watch_name(&w.name) {
+                out.push(format!("watch name '{}' must be 1-32 characters of a-z, 0-9 and _, starting with a letter", w.name));
+            } else if !names.insert(w.name.as_str()) {
+                out.push(format!("watch name '{}' is used twice", w.name));
+            }
+            if !WATCH_KINDS.contains(&w.kind.as_str()) {
+                out.push(format!("watch '{}': kind '{}' is not one of {}", w.name, w.kind, WATCH_KINDS.join(", ")));
+            }
+            if !(MIN_NEAR_MONEY..=MAX_NEAR_MONEY).contains(&w.near_money) {
+                out.push(format!("watch '{}': near_money must be {MIN_NEAR_MONEY}-{MAX_NEAR_MONEY}", w.name));
+            }
+        }
         out
     }
 
@@ -350,5 +401,23 @@ mod tests {
         assert_eq!(m.problems().len(), 3, "{:?}", m.problems());
         let back: Manifest = serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
         assert_eq!(back.requires_signals, m.requires_signals);
+    }
+
+    #[test]
+    fn watch_entries_are_checked_defaulted_and_left_out_of_the_file_when_empty() {
+        let mut m = manifest();
+        assert!(serde_json::to_value(&m).unwrap().get("watch").is_none(), "an old manifest file is unchanged");
+        let mut v = serde_json::to_value(&m).unwrap();
+        v["watch"] = serde_json::json!([{ "name": "ladder", "kind": "strike_ladder" }]);
+        m = serde_json::from_value(v).unwrap();
+        assert_eq!(m.watch[0].near_money, 12);
+        assert!(m.problems().is_empty(), "{:?}", m.problems());
+        m.watch = vec![
+            WatchSpec { name: "Ladder".into(), kind: "strike_ladder".into(), near_money: 12 },
+            WatchSpec { name: "a".into(), kind: "orderbook".into(), near_money: 1 },
+            WatchSpec { name: "a".into(), kind: "strike_ladder".into(), near_money: 12 },
+        ];
+        let p = m.problems();
+        assert_eq!(p.len(), 5, "{p:?}"); // too many, bad name, bad kind, near_money, duplicate
     }
 }

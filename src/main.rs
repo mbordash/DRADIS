@@ -743,6 +743,8 @@ async fn run() -> Result<()> {
         match dradis::venues::us::UsRetailVenue::connect(Arc::clone(&shared_http)).await {
             Ok(venue) => {
                 let venue = Arc::new(venue);
+                // [E130] `ctx.watch` lists and streams ladders on this client.
+                dradis::venues::register_watch_venue(Arc::clone(&venue));
                 // The venue's own settlement answers the shadow lane's questions.
                 {
                     let v = Arc::clone(&venue);
@@ -842,6 +844,8 @@ async fn run() -> Result<()> {
         match dradis::venues::kalshi::KalshiVenue::from_env() {
             Ok(venue) => {
                 let venue = Arc::new(venue);
+                // [E130] `ctx.watch` lists and streams ladders on this client.
+                dradis::venues::register_watch_venue(Arc::clone(&venue));
                 // The venue's own settlement answers the shadow lane's questions.
                 {
                     let v = Arc::clone(&venue);

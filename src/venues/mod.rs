@@ -666,6 +666,70 @@ pub mod lifecycle;
 /// operator-deployed squadrons.
 pub mod deployment;
 
+// ── [E130] Strike ladders for `ctx.watch` ────────────────────────────────────
+//
+// Each venue lists the hourly "above" ladder its own way (Kalshi's `KX…D`
+// series, Polymarket International's hourly above-event, Polymarket US's crypto
+// listing) and streams it on its own feed. These two functions are the whole
+// venue surface; `vipers::scripted::watch` does the rest.
+
+#[cfg(any(feature = "kalshi", feature = "us_retail"))]
+type WatchVenue = std::sync::Arc<ActiveVenue>;
+
+#[cfg(any(feature = "kalshi", feature = "us_retail"))]
+static WATCH_VENUE: std::sync::OnceLock<WatchVenue> = std::sync::OnceLock::new();
+
+/// Hand `ctx.watch` the trading venue's client (Kalshi and Polymarket US need
+/// the signed client to list and stream; International reads public data).
+#[cfg(any(feature = "kalshi", feature = "us_retail"))]
+pub fn register_watch_venue(venue: WatchVenue) {
+    let _ = WATCH_VENUE.set(venue);
+}
+
+/// Does the venue's book feed subscribe one market at a time? Then a watched
+/// ladder's window moves rung by rung (a market re-subscribed while still held
+/// gets no fresh book); otherwise one connection carries the whole window and
+/// is replaced when it moves.
+#[cfg(feature = "kalshi")]
+pub const LADDER_FEED_PER_RUNG: bool = false;
+#[cfg(not(feature = "kalshi"))]
+pub const LADDER_FEED_PER_RUNG: bool = true;
+
+/// The hourly "above" ladder for `asset` closing at `close`. Empty when the
+/// venue lists none for that coin and hour.
+pub async fn hourly_ladder(asset: &str, close: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Vec<core::LadderListing>> {
+    #[cfg(feature = "intl_clob")]
+    { intl::watch::hourly_ladder(asset, close).await }
+    #[cfg(feature = "kalshi")]
+    {
+        let Some(v) = WATCH_VENUE.get() else { anyhow::bail!("the Kalshi venue is not connected yet") };
+        kalshi::watch::hourly_ladder(v, asset, close).await
+    }
+    #[cfg(feature = "us_retail")]
+    {
+        let Some(v) = WATCH_VENUE.get() else { anyhow::bail!("the Polymarket US venue is not connected yet") };
+        us::watch::hourly_ladder(v, asset, close).await
+    }
+}
+
+/// Stream `rungs`' books until `cancel`; updates land in `book_clock`.
+pub fn spawn_ladder_feed(rungs: &[core::LadderListing], cancel: tokio_util::sync::CancellationToken) -> anyhow::Result<()> {
+    #[cfg(feature = "intl_clob")]
+    { intl::watch::spawn_feed(rungs, cancel); Ok(()) }
+    #[cfg(feature = "kalshi")]
+    {
+        let Some(v) = WATCH_VENUE.get() else { anyhow::bail!("the Kalshi venue is not connected yet") };
+        kalshi::watch::spawn_feed(v, rungs, cancel);
+        Ok(())
+    }
+    #[cfg(feature = "us_retail")]
+    {
+        let Some(v) = WATCH_VENUE.get() else { anyhow::bail!("the Polymarket US venue is not connected yet") };
+        us::watch::spawn_feed(v, rungs, cancel);
+        Ok(())
+    }
+}
+
 #[cfg(feature = "intl_clob")]
 pub mod intl;
 

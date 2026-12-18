@@ -25,7 +25,7 @@
 import { useEffect, useState } from 'react';
 import useSWR from 'swr';
 import type { DynamicConfig } from '@/lib/types';
-import type { ViperStatusRow } from '@/lib/api';
+import type { ScriptReads, ViperStatusRow } from '@/lib/api';
 import { listRaptors, listScripts } from '@/lib/api';
 import { raptorWhy } from '@/lib/raptorBadge';
 import { fmtAgo, isTroubled } from '@/components/ViperCard';
@@ -56,6 +56,79 @@ function NeedsLine({ name }: { name: string }) {
       {items.map((i) => (
         <span key={i.entry} className={i.provided ? 'text-teal-300' : 'text-amber-300'} title={i.why}>{i.label} {i.provided ? '✓' : '○'}</span>
       ))}
+    </div>
+  );
+}
+
+/** [E130] A book older than this reads amber on the card: the script still
+ *  sees it, but a quiet book and a dropped feed look the same. */
+const STALE_BOOK_MS = 10_000;
+
+const fmtMs = (ms: number | null | undefined) =>
+  ms == null ? '—' : ms < 1000 ? `${ms} ms` : ms < 60_000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms / 60_000)} min`;
+const fmtPx = (p: number | null | undefined) => (p == null ? '—' : p.toFixed(2));
+const fmtStrike = (k: number | null | undefined) =>
+  k == null ? '—' : k.toLocaleString('en-US', { maximumFractionDigits: k < 10 ? 4 : 2 });
+const fmtLeft = (secs: number | null | undefined) =>
+  secs == null ? '' : secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m`;
+
+/** [E130] What the script read beyond its own market on its last evaluation:
+ *  each watched market (its status, rungs, oldest book, fit) and
+ *  the squadrons in ctx.peers with their YES quotes. The engine summarizes the
+ *  values the script was handed, so this is what the script saw. */
+function ReadsPanel({ reads }: { reads: ScriptReads }) {
+  return (
+    <div className="text-[11px] font-mono text-gray-400 space-y-1 border-t border-[#1e1e32] pt-2">
+      {(reads.watch ?? []).map((w) => {
+        const ready = w.status === 'ready';
+        const stale = (w.oldest_book_ms ?? 0) > STALE_BOOK_MS;
+        return (
+          <div key={w.name} title={`ctx.watch.${w.name} (${w.kind.replace('_', ' ')}). ${ready ? 'The script reads it.' : 'The script reads () for it, for the reason shown.'}`}>
+            <span className="text-gray-500">watch {w.name}: </span>
+            {!ready ? (
+              <span className="text-amber-300">{w.status}</span>
+            ) : (
+              <>
+                <span className="text-teal-300">{w.streamed} of {w.listed ?? '—'} strikes</span>
+                {' '}({fmtStrike(w.low_strike)}–{fmtStrike(w.high_strike)}) · {w.quoted} quoted ·{' '}
+                <span className={stale ? 'text-amber-300' : ''} title="The oldest book among the streamed strikes. A quiet book and a dropped feed look the same.">
+                  oldest book {fmtMs(w.oldest_book_ms)}
+                </span>
+                {w.fit ? (
+                  <span title={`Probit fit through ${w.fit.n} strikes; misses its own mids by up to ${w.fit.max_resid_z?.toFixed(2)} z`}>
+                    {' '}· fit {fmtStrike(w.fit.center)} ± {fmtStrike(w.fit.sigma)}
+                  </span>
+                ) : <span className="text-amber-300"> · no fit (too few strikes quoted)</span>}
+                {w.close_secs != null && <span className="text-gray-500"> · closes in {fmtLeft(w.close_secs)}</span>}
+              </>
+            )}
+          </div>
+        );
+      })}
+      {reads.peers && (
+        <details>
+          <summary className="cursor-pointer text-gray-500" title="The squadrons in ctx.peers on the last evaluation, with each market's YES bid/ask and the age of its book.">
+            peers: {reads.peers.total} squadron{reads.peers.total === 1 ? '' : 's'}
+          </summary>
+          <div className="pl-2 space-y-0.5 mt-1">
+            {reads.peers.squadrons.map((p) => (
+              <div key={p.squadron_id}>
+                <span className="text-gray-300">{p.squadron_id}</span>
+                {p.roles.length === 0 && <span className="text-gray-600"> · no open market</span>}
+                {p.roles.map((r) => (
+                  <span key={r.role} className={(r.book_age_ms ?? 0) > STALE_BOOK_MS ? 'text-amber-300' : ''}
+                        title={`${r.market_name ?? ''}${r.secs_to_close != null ? `, closes in ${fmtLeft(r.secs_to_close)}` : ''}`}>
+                    {' '}· {r.role} {fmtPx(r.yes_bid)}/{fmtPx(r.yes_ask)} ({fmtMs(r.book_age_ms)})
+                  </span>
+                ))}
+              </div>
+            ))}
+            {reads.peers.total > reads.peers.squadrons.length && (
+              <div className="text-gray-600">and {reads.peers.total - reads.peers.squadrons.length} more</div>
+            )}
+          </div>
+        </details>
+      )}
     </div>
   );
 }
@@ -96,6 +169,7 @@ export default function ScriptViperCard({ row, config, onPatch }: {
       </div>
       {row.detail && <div className="text-[11px] font-mono text-gray-300">{row.detail}</div>}
       <NeedsLine name={name} />
+      {row.reads && <ReadsPanel reads={row.reads} />}
       {row.last_reason && row.last_reason !== row.last_buy_refused && (
         <div className={`text-[11px] font-mono ${bad || row.last_reason.startsWith('script error') ? 'text-red-300' : 'text-gray-400'}`}>
           {row.last_reason}

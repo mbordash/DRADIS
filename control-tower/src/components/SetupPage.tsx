@@ -1892,6 +1892,29 @@ const GLOBAL_CONFIG_GROUPS: { group: string; title: string; blurb: string; omit?
 ];
 
 /**
+ * [E130] The book tape under its switch: what it has recorded since the engine
+ * started and what it holds on disk against the 2 GB cap.
+ */
+function BookTapeLine() {
+  const { data } = useSWR('status', getStatus, { refreshInterval: 30_000 });
+  const t = data?.book_tape;
+  if (!t) return null;
+  const mb = (b: number) => (b / 1_048_576).toFixed(b < 10_485_760 ? 1 : 0);
+  const capPct = (t.bytes / (2 * 1024 * 1_048_576)) * 100;
+  const trouble = !!t.paused_reason || t.write_errors > 0 || t.dropped > 0;
+  return (
+    <div className={`pt-2 border-t border-[#1e1e32] text-[11px] font-mono ${trouble ? 'text-amber-300' : 'text-gray-400'}`}
+         title="Book tape: rows recorded since the engine started, and the day files in logs/tape/ (2 GB cap).">
+      Book tape: {t.enabled ? 'recording' : 'off'} · on disk {t.files} day file{t.files === 1 ? '' : 's'}, {mb(t.bytes)} MB ({capPct.toFixed(capPct < 1 ? 2 : 0)}% of 2 GB)
+      {t.enabled && <> · {t.written.toLocaleString('en-US')} rows written this session · {t.markets_today} markets today</>}
+      {t.dropped > 0 && <> · {t.dropped.toLocaleString('en-US')} dropped</>}
+      {t.write_errors > 0 && <> · {t.write_errors} write errors</>}
+      {t.paused_reason && <> · paused: {t.paused_reason}</>}
+    </div>
+  );
+}
+
+/**
  * [E91] What the auto-scaler sees: each viper's record per squadron scope and
  * the multiplier it earns, plus the factor last applied to a real entry.
  */
@@ -1983,6 +2006,7 @@ function GlobalConfigPanel() {
             <AdvancedRow key={f.key} field={f} config={config} onPatch={patch} disabled={false} />
           ))}
           {g.group === 'Capital Auto-Scaler' && <AutoscaleTable enabled={config.autoscale_enabled} />}
+          {g.group === 'Global' && <BookTapeLine />}
         </div>
       ))}
     </>

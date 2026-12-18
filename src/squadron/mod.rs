@@ -903,11 +903,9 @@ fn publish_book(tx: &watch::Sender<PriceState>, book: &LocalBook, token: &str, t
         // [E130] Book tape, keyed by outcome token and stamped as the update
         // is applied (the frame's arrival, not the 50 ms tick).
         let received = Utc::now();
-        crate::helpers::book_clock::note(token, received);
-        crate::helpers::book_tape::record_book(
-            tape_src, token, received,
-            crate::helpers::book_tape::Top { bid: state.0, bid_sz: state.1, ask: state.2, ask_sz: state.3 },
-        );
+        let top = crate::helpers::book_tape::Top { bid: state.0, bid_sz: state.1, ask: state.2, ask_sz: state.3 };
+        crate::helpers::book_clock::note(token, received, top);
+        crate::helpers::book_tape::record_book(tape_src, token, received, top);
         let _ = tx.send(state);
     }
 }
@@ -954,6 +952,20 @@ const PREVIOUS_GENERATION_DRAIN: std::time::Duration = std::time::Duration::from
 fn previous_generation_drained(previous: Vec<tokio::task::JoinHandle<()>>) -> Drained {
     use futures::FutureExt as _;
     futures::future::join_all(previous).map(|_| ()).boxed().shared()
+}
+
+/// [E130] Stream one watched token (a `ctx.watch` ladder rung) on the shared
+/// market-data subscription. Nothing reads the channel: the book task's
+/// handler records every update in `book_clock` (and the tape), which is where
+/// `ctx.watch` reads it. No previous generation to wait for.
+#[cfg(feature = "intl_clob")]
+pub(crate) fn spawn_watch_token(token: U256, cancel: CancellationToken) {
+    use futures::FutureExt as _;
+    let empty: PriceState = (dec!(0), dec!(0), dec!(1), dec!(0), Utc::now(), dec!(0), dec!(0));
+    let (tx, _rx) = watch::channel(empty);
+    let ready: Drained = futures::future::ready(()).boxed().shared();
+    // Detached: the watch hub ends it through `cancel`.
+    drop(spawn_ws_task(token, tx, cancel, "watch", ready));
 }
 
 /// Spawn one auto-reconnecting WebSocket orderbook subscriber task.

@@ -242,6 +242,43 @@ export interface ViperStatusRow {
    *  to `#`; `last_detail` is the latest verbatim line. This is the same
    *  ledger the LLM Advisor is shown, so what it reasons from is on screen. */
   refusals: ViperRefusalTally[];
+  /** [E130] A script viper's reads beyond its own market on its last
+   *  evaluation. Absent for vipers that read none, and on older engines. */
+  reads?: ScriptReads;
+}
+
+/** [E130] What a script saw in `ctx.peers` and `ctx.watch`. */
+export interface ScriptReads {
+  peers?: {
+    squadrons: {
+      squadron_id: string;
+      asset: string | null;
+      age_ms: number | null;
+      roles: {
+        role: 'hourly' | 'window' | 'ultra';
+        market_name: string | null;
+        secs_to_close: number | null;
+        book_age_ms: number | null;
+        yes_bid: number | null;
+        yes_ask: number | null;
+      }[];
+    }[];
+    total: number;
+  };
+  watch?: {
+    name: string;
+    kind: string;
+    /** "ready", or why `ctx.watch.<name>` is (). */
+    status: string;
+    close_secs?: number | null;
+    listed?: number | null;
+    streamed?: number;
+    quoted?: number;
+    oldest_book_ms?: number | null;
+    low_strike?: number | null;
+    high_strike?: number | null;
+    fit?: { center: number | null; sigma: number | null; n: number | null; max_resid_z: number | null } | null;
+  }[];
 }
 
 export interface ViperRefusalTally {

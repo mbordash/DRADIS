@@ -132,6 +132,11 @@ fn canonical_manifest(m: &Manifest) -> Value {
     if !m.requires_signals.is_empty() {
         v["requires_signals"] = Value::Array(m.requires_signals.iter().cloned().map(Value::String).collect());
     }
+    // [E130] What a viper watches is part of what it is; absent means none,
+    // exactly as the saved manifest leaves the key out.
+    if !m.watch.is_empty() {
+        v["watch"] = serde_json::to_value(&m.watch).unwrap_or(Value::Null);
+    }
     v
 }
 

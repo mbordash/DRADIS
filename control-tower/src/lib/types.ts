@@ -713,6 +713,26 @@ export interface StatusResponse {
   venue_trading_paused?: VenueTradingPause;
   /** The bookmaker feed (The Odds API). Absent on engines before 1.5.3. */
   odds_feed?: OddsFeedHealth;
+  /** [E130] The book tape: what it has recorded since the engine started and
+   *  its disk use. Absent on older engines. */
+  book_tape?: BookTapeStats;
+}
+
+/** [E130] `book_tape` in GET /api/status. */
+export interface BookTapeStats {
+  enabled: boolean;
+  retention_days: number;
+  queued: number;
+  written: number;
+  /** Rows lost: queue full, or recording paused at the size cap. */
+  dropped: number;
+  write_errors: number;
+  /** Book markets seen today (UTC). */
+  markets_today: number;
+  /** Set while recording is paused at the 2 GB cap. */
+  paused_reason: string | null;
+  files: number;
+  bytes: number;
 }
 
 /** [E109] A venue pause as GET /api/status reports it. */
@@ -1369,6 +1389,17 @@ export interface ScriptManifest {
   /** [E123] Scripted raptors the script reads (`raptor` or `raptor.field`),
    *  for the viper card's "needs" line. Absent or empty: none. */
   requires_signals?: string[];
+  /** [E130] Markets streamed for the script beyond its squadron's own, read as
+   *  `ctx.watch.<name>`. Absent or empty: none. */
+  watch?: ScriptWatch[];
+}
+
+/** [E130] One `watch` entry: today only the hourly strike ladder. */
+export interface ScriptWatch {
+  name: string;
+  kind: 'strike_ladder';
+  /** Strikes nearest the money to stream, 2-30 (default 12). */
+  near_money?: number;
 }
 
 /** [E96] Provenance of an imported viper. */

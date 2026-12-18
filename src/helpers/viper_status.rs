@@ -108,6 +108,9 @@ struct ViperStatus {
     /// exposure cap refused every closing-sniper buy for 15 hours while the
     /// card showed only "held for 119s of 120s".
     last_buy_refused: Option<(DateTime<Utc>, String)>,
+    /// [E130] What a script viper read beyond its own market on its last
+    /// evaluation (`ctx.peers`, `ctx.watch`), summarized for its card.
+    reads: Option<(DateTime<Utc>, serde_json::Value)>,
     /// Refusal ledger: how many ticks each named gate has vetoed this viper,
     /// keyed by the reason with its live numbers normalized out.
     ///
@@ -134,6 +137,7 @@ impl ViperStatus {
             last_signal_at: None,
             detail: None,
             last_buy_refused: None,
+            reads: None,
             refusals: HashMap::new(),
             refusal_window_started_at: now,
         }
@@ -351,6 +355,20 @@ pub fn report_detail(asset: &str, strategy: &str, detail: Option<String>) {
     entry.detail = detail;
 }
 
+/// [E130] Reads older than this are left off the status row.
+const READS_MAX_AGE_SECS: i64 = 30;
+
+/// [E130] Set (or clear) what a script viper read beyond its own market.
+pub fn report_reads(asset: &str, strategy: &str, reads: Option<serde_json::Value>) {
+    let now = Utc::now();
+    let mut map = match registry().lock() {
+        Ok(m) => m,
+        Err(p) => p.into_inner(),
+    };
+    let entry = map.entry(key(asset, strategy)).or_insert_with(|| ViperStatus::fresh(now, EvalOutcome::NoSignal));
+    entry.reads = reads.map(|r| (now, r));
+}
+
 /// Report a refusal that has one displayed reason but several countable
 /// causes.
 ///
@@ -409,6 +427,9 @@ pub struct ViperStatusView {
     /// The refusal ledger, most frequent first, capped at
     /// `VIEW_REFUSAL_KINDS` entries.
     pub refusals: Vec<RefusalTally>,
+    /// [E130] A script viper's multi-market reads, when it has any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reads: Option<serde_json::Value>,
 }
 
 /// How many ledger entries a status row carries. The Control Tower shows the
@@ -521,6 +542,9 @@ pub fn snapshot(asset_filter: Option<&str>) -> Vec<ViperStatusView> {
         last_buy_refused: st.last_buy_refused.as_ref().map(|(_, r)| r.clone()),
         last_buy_refused_secs_ago: st.last_buy_refused.as_ref().map(|(t, _)| (now - *t).num_seconds()),
         refusals: tallies(st, false, VIEW_REFUSAL_KINDS),
+        // A squadron that stood down stops reporting: its last reads would
+        // otherwise show as current.
+        reads: st.reads.as_ref().filter(|(at, _)| (now - *at).num_seconds() <= READS_MAX_AGE_SECS).map(|(_, r)| r.clone()),
     }).collect();
     rows.sort_by(|a, b| (a.asset.as_str(), a.strategy.as_str()).cmp(&(b.asset.as_str(), b.strategy.as_str())));
     rows

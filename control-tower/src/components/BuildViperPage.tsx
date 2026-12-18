@@ -256,6 +256,35 @@ function ManifestForm({ draft, setDraft, disabled }: { draft: Draft; setDraft: (
                onChange={(e) => set({ requires_signals: e.target.value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean) })}
                title="Read in the script as ctx.signals.<raptor>.<field>, or () while that raptor has no fresh sample. Listing them here lets the viper card say which are provided on this instance." />
       </div>
+      <div>
+        {/* [E130] Markets the engine streams for this script beyond its own
+            squadron's: today the hourly "above" strike ladder for the
+            squadron's coin, read as ctx.watch.<name>. */}
+        <label className={labelCls}>Markets it watches (read as ctx.watch.&lt;name&gt;, at most 2)</label>
+        {(m.watch ?? []).map((w, i) => (
+          <div key={i} className="flex flex-wrap items-center gap-2 mb-1">
+            <input aria-label="Watch name" className={`${inputCls} w-32`} value={w.name} disabled={disabled}
+                   onChange={(e) => set({ watch: (m.watch ?? []).map((x, j) => j === i ? { ...x, name: e.target.value.trim().toLowerCase() } : x) })} />
+            <span className="text-xs text-gray-400" title="The hourly &quot;above $X&quot; ladder for the squadron's coin that closes at the top of the coming hour, with an engine probit fit (center, sigma). Polymarket International lists Bitcoin and Ethereum; Kalshi lists its hourly series; elsewhere ctx.watch_status says why it is ().">strike ladder</span>
+            <label className="text-xs text-gray-400" htmlFor={`watch-n-${i}`}>strikes</label>
+            <input id={`watch-n-${i}`} type="number" min={2} max={30} step={1} className={`${inputCls} w-20`} value={w.near_money ?? 12} disabled={disabled}
+                   title="How many strikes nearest the price to stream (2-30)."
+                   onChange={(e) => set({ watch: (m.watch ?? []).map((x, j) => j === i ? { ...x, near_money: Number(e.target.value) } : x) })} />
+            <button type="button" className="text-xs text-red-400 hover:text-red-300" disabled={disabled}
+                    onClick={() => set({ watch: (m.watch ?? []).filter((_, j) => j !== i) })}>Remove</button>
+          </div>
+        ))}
+        {(m.watch ?? []).length < 2 && (
+          <button type="button" className="text-xs text-blue-400 hover:text-blue-300" disabled={disabled}
+                  onClick={() => {
+                    const taken = new Set((m.watch ?? []).map((w) => w.name));
+                    const name = ['ladder', 'ladder2', 'ladder3'].find((n) => !taken.has(n)) ?? 'ladder';
+                    set({ watch: [...(m.watch ?? []), { name, kind: 'strike_ladder', near_money: 12 }] });
+                  }}>
+            + Watch the hourly strike ladder
+          </button>
+        )}
+      </div>
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div>
           <label className={labelCls}>Market classes it flies</label>
@@ -364,12 +393,23 @@ function normalized(d: Draft): { manifest: ScriptManifest; problems: string[] } 
   if (!slipEmpty && (!finite(slipRaw) || Number(slipRaw) < SELL_SLIPPAGE_MIN || Number(slipRaw) > SELL_SLIPPAGE_MAX)) {
     problems.push(`max sell slippage '${num(slipRaw)}' must be a number from ${SELL_SLIPPAGE_MIN} to ${SELL_SLIPPAGE_MAX}`);
   }
-  const { max_sell_slippage: _dropped, requires_signals: _signals, ...rest } = d.manifest;
+  // [E130] The engine checks the same rules; saying so here keeps the save
+  // from failing with only the engine's message.
+  const watchNames = (d.manifest.watch ?? []).map((w) => w.name);
+  for (const n of new Set(watchNames.filter((n, i) => watchNames.indexOf(n) !== i))) problems.push(`watch name '${n}' is used twice`);
+  for (const w of d.manifest.watch ?? []) {
+    if (!/^[a-z][a-z0-9_]{0,31}$/.test(w.name)) problems.push(`watch name '${w.name}' must be 1-32 characters of a-z, 0-9 and _, starting with a letter`);
+    const n = w.near_money ?? 12;
+    if (!Number.isInteger(n) || n < 2 || n > 30) problems.push(`watch '${w.name}': strikes must be a whole number from 2 to 30`);
+  }
+  const { max_sell_slippage: _dropped, requires_signals: _signals, watch: _watch, ...rest } = d.manifest;
   const manifest: ScriptManifest = { ...rest, max_exposure_usdc: Number(d.manifest.max_exposure_usdc), params };
   if (!slipEmpty && Number(slipRaw) !== SELL_SLIPPAGE_DEFAULT) manifest.max_sell_slippage = Number(slipRaw);
   // [E123] Left out when empty, as the engine writes the file, so the saved
   // comparison and the digest see the same manifest.
   if (d.manifest.requires_signals?.length) manifest.requires_signals = d.manifest.requires_signals;
+  // [E130] Likewise `watch`.
+  if (d.manifest.watch?.length) manifest.watch = d.manifest.watch.map((w) => ({ ...w, near_money: w.near_money ?? 12 }));
   return { manifest, problems };
 }
 
@@ -988,6 +1028,7 @@ function ReferencePanel() {
           {row('sports', '#{ yes, no } each #{ consensus, num_books, dispersion, odds_age_secs, secs_to_start, league }; () until the sports ledger matches the market')}
           {row('signals', 'one entry per scripted raptor by name (Build a Raptor): its published fields plus feed_age_secs, or () while that raptor has no fresh, healthy, in-budget sample; test ctx.signals.name == () first')}
           {row('peers', 'every squadron’s markets (this one’s included), read only, by squadron id: ctx.peers["eth-open"].ultra.yes.ask; roles hourly, window, ultra, each with secs_to_close and book_age_ms (ms since the venue sent that book); () when the squadron is quiet for 3 s, the role is not flown or has closed, and for a bid or ask nobody is quoting; built only for scripts that mention peers; orders still go only to this squadron’s market')}
+          {row('watch, watch_status', 'the markets the manifest watches, by name: a strike_ladder is #{ close_secs, close_ts, listed, rungs: [ #{ strike, book_age_ms, yes: #{ bid, ask, bid_depth, ask_depth } } ], fit: #{ center, sigma, n, max_resid_z } }, or () while it is listed, missing on this venue or failed; watch_status.<name> is "ready" or why')}
           {row('collateral, day_pnl', 'the account')}
           {row('ghost', 'true when this viper’s orders are not real right now')}
           {row('exposure, max_exposure', 'this viper’s open cost basis across every squadron, and its cap')}

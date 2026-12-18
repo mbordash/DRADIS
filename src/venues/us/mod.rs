@@ -40,6 +40,7 @@ pub mod markets;
 pub mod sports;
 pub mod trader;
 pub mod types;
+pub mod watch;
 pub mod ws;
 
 use std::sync::Arc;

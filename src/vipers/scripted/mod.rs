@@ -36,12 +36,14 @@ pub mod context;
 pub mod manifest;
 pub mod paper;
 pub mod peers;
+pub mod reads;
 pub mod registry;
 pub mod runtime;
 pub mod schedule;
 pub mod store;
 pub mod templates;
 pub mod updates;
+pub mod watch;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

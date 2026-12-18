@@ -256,7 +256,7 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
          logs/tape/ as one compressed CSV file per day (UTC days). Each row is stamped when the venue's \
          message arrived, to the millisecond, so the tape shows which book moved first: research data \
          for timing questions such as whether one coin's market leads another's. Nothing trades on it. \
-         Disk use is shown in the engine status; the folder is capped at 2 GB, and recording pauses \
+         Disk use is shown under this switch (and in /api/status); the folder is capped at 2 GB, and recording pauses \
          there until old days are deleted. Off by default. Instance-wide: the feeds read the global \
          setting. Takes effect on the next book change, no restart."));
     v.push(F::new("Global", None, "book_tape_retention_days", "Book Tape Days Kept", "int", false,

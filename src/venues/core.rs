@@ -1257,3 +1257,20 @@ mod failed_collateral_read_tests {
     }
 }
 
+
+/// [E130] One rung of a strike ladder as a venue lists it: a market that pays
+/// YES when the underlying settles above `strike` at the ladder's close.
+/// `book_key` is how the venue's book feed names the YES side (the Kalshi
+/// ticker, the Polymarket US slug, the Polymarket International YES token),
+/// which is also the `book_clock` key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LadderListing {
+    pub strike: Decimal,
+    pub yes_token: MarketId,
+    pub no_token: MarketId,
+    pub book_key: String,
+    /// The listing's own YES mid, when it quoted one; used to center the
+    /// subscription when the oracle is not available.
+    pub yes_mid: Option<f64>,
+    pub volume: f64,
+}

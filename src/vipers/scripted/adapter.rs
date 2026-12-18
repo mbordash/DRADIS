@@ -63,6 +63,22 @@ pub struct ScriptedStrategy {
     name: String,
 }
 
+/// A script context built on first use, at most once.
+struct LazyCtx<'a> {
+    cell: std::sync::OnceLock<rhai::Map>,
+    build: Box<dyn Fn() -> rhai::Map + Send + Sync + 'a>,
+}
+
+impl<'a> LazyCtx<'a> {
+    fn new(build: impl Fn() -> rhai::Map + Send + Sync + 'a) -> Self {
+        Self { cell: std::sync::OnceLock::new(), build: Box::new(build) }
+    }
+
+    fn get(&self) -> &rhai::Map {
+        self.cell.get_or_init(|| (self.build)())
+    }
+}
+
 impl ScriptedStrategy {
     pub fn new(script: &str) -> Self {
         Self { script: script.to_string(), name: store::strategy_name(script) }
@@ -606,10 +622,13 @@ impl ScriptedStrategy {
     async fn entry(&self, ctx: &StrategyContext) -> StrategySignal {
         let Some(live) = self.settings(ctx) else {
             self.reason(ctx, "script removed");
+            viper_status::report_reads(&ctx.crypto_filter, &self.name, None);
             return StrategySignal::NoSignal;
         };
         if let Some(r) = Self::entry_refusal(&live, ctx) {
             self.reason(ctx, &r);
+            // Not evaluated, so it read nothing: its card shows no stale reads.
+            viper_status::report_reads(&ctx.crypto_filter, &self.name, None);
             return StrategySignal::NoSignal;
         }
         let paper = live.mode == Mode::Paper;
@@ -764,10 +783,43 @@ impl ScriptedStrategy {
             exposure, max_exposure: live.max_exposure, day_pnl: crate::vipers::day_pnl(ctx),
         };
         let mut map = context::build(ctx, &params, &acct);
+        // [E130] What the script reads beyond its own market, for its card.
+        let mut reads = serde_json::Map::new();
         // [E130] Only a script that reads peers pays for building them.
         if super::peers::reads_peers(&live.script.source) {
-            map.insert("peers".into(), super::peers::ctx_value());
+            let peers = super::peers::ctx_value();
+            reads.insert("peers".into(), super::reads::peers_summary(&peers));
+            map.insert("peers".into(), peers);
         }
+        // [E130] The markets this viper declared under `watch`, each a value
+        // or `()`, with `ctx.watch_status.<name>` saying which and why.
+        if !live.script.manifest.watch.is_empty() {
+            let reference = (ctx.has_price_feed && ctx.snapshot.oracle_price > Decimal::ZERO)
+                .then(|| rust_decimal::prelude::ToPrimitive::to_f64(&ctx.snapshot.oracle_price))
+                .flatten();
+            let asset = Self::asset(ctx);
+            let now = chrono::Utc::now();
+            let (mut watch, mut status) = (rhai::Map::new(), rhai::Map::new());
+            let mut watched = Vec::new();
+            for w in &live.script.manifest.watch {
+                let got = match w.kind.as_str() {
+                    "strike_ladder" => super::watch::ladder_view(&asset, w.near_money, reference, now),
+                    other => Err(format!("unknown watch kind '{other}'")),
+                };
+                let (v, s) = match got {
+                    Ok(v) => (v, "ready".to_string()),
+                    Err(why) => (rhai::Dynamic::UNIT, why),
+                };
+                watched.push(super::reads::watch_summary(&w.name, &w.kind, &v, &s));
+                watch.insert(w.name.as_str().into(), v);
+                status.insert(w.name.as_str().into(), s.into());
+            }
+            map.insert("watch".into(), rhai::Dynamic::from_map(watch));
+            map.insert("watch_status".into(), rhai::Dynamic::from_map(status));
+            reads.insert("watch".into(), serde_json::Value::Array(watched));
+        }
+        viper_status::report_reads(&ctx.crypto_filter, &self.name,
+            (!reads.is_empty()).then_some(serde_json::Value::Object(reads)));
         map
     }
 
@@ -782,14 +834,20 @@ impl ScriptedStrategy {
         let Some(live) = self.settings(ctx) else { return StrategySignal::NoSignal };
         let paper_mode = live.mode == Mode::Paper;
         let exposure = self.holdings(ctx, paper_mode).await.map_or(Decimal::ZERO, |(e, _, _, _)| e);
-        self.paper_exits(ctx, full, &live, &self.context_as(ctx, &live, exposure, true)).await;
+        // [E130 review] Built only when a held position asks exit(): building
+        // it reads `ctx.watch`, which keeps a ladder streaming, and a viper
+        // switched off with nothing held must let its ladder idle out.
+        let paper_ctx = LazyCtx::new(|| self.context_as(ctx, &live, exposure, true));
+        self.paper_exits(ctx, full, &live, &paper_ctx).await;
         let ghost = config::GHOST_MODE || ctx.dynamic_config.ghost_mode;
-        self.order_exits(ctx, full, &live, &self.context_as(ctx, &live, exposure, ghost), ghost).await
+        let order_ctx = LazyCtx::new(|| self.context_as(ctx, &live, exposure, ghost));
+        self.order_exits(ctx, full, &live, &order_ctx, ghost).await
     }
 
-    fn call_exit(&self, ctx: &StrategyContext, live: &Live, cmap: &rhai::Map, pos: &PosView) -> Result<Action, String> {
+    fn call_exit(&self, ctx: &StrategyContext, live: &Live, cmap: &LazyCtx<'_>, pos: &PosView) -> Result<Action, String> {
         let ast = std::sync::Arc::clone(&live.script.ast);
-        store::with_state(&ctx.squadron_id, &self.script, |st| runtime::call_exit(&ast, cmap.clone(), context::position(pos), st))
+        let cmap = cmap.get().clone();
+        store::with_state(&ctx.squadron_id, &self.script, |st| runtime::call_exit(&ast, cmap, context::position(pos), st))
     }
 
     /// Book paper rows whose market has closed, at the venue's resolution.
@@ -816,7 +874,7 @@ impl ScriptedStrategy {
         }
     }
 
-    async fn paper_exits(&self, ctx: &StrategyContext, full: &StrategyContext, live: &Live, cmap: &rhai::Map) {
+    async fn paper_exits(&self, ctx: &StrategyContext, full: &StrategyContext, live: &Live, cmap: &LazyCtx<'_>) {
         self.paper_settle(ctx, &live.script.hash).await;
         let Some(pool) = crate::helpers::db::pool_for(&Self::asset(ctx)) else { return };
         let now = Utc::now();
@@ -861,7 +919,7 @@ impl ScriptedStrategy {
         }
     }
 
-    async fn order_exits(&self, ctx: &StrategyContext, full: &StrategyContext, live: &Live, cmap: &rhai::Map, ghost: bool) -> StrategySignal {
+    async fn order_exits(&self, ctx: &StrategyContext, full: &StrategyContext, live: &Live, cmap: &LazyCtx<'_>, ghost: bool) -> StrategySignal {
         let pool = crate::helpers::db::pool_for(&Self::asset(ctx));
         let held = self.order_positions(ctx, false).await;
         if let Some(p) = pool.as_ref() { tp_load(p, &ctx.squadron_id, &self.script).await; }
@@ -1038,6 +1096,27 @@ pub fn dry_run(squadron: &str, script: &str, source: Option<&str>,
     };
     let mut ctx = last.ctx.clone();
     ctx.insert("params".into(), context::params_value(params));
+    // [E130 review] The recorded context is whichever script ticked last on
+    // the squadron; the watches are this script's own (its saved manifest).
+    ctx.remove("watch");
+    ctx.remove("watch_status");
+    if let Some(saved) = store::get(script).filter(|s| !s.manifest.watch.is_empty()) {
+        let asset = ctx.get("asset").map(|a| a.to_string()).unwrap_or_default();
+        let reference = ctx.get("oracle").and_then(|o| o.clone().try_cast::<Decimal>())
+            .and_then(|o| rust_decimal::prelude::ToPrimitive::to_f64(&o)).filter(|o| *o > 0.0);
+        let (mut watch, mut status) = (rhai::Map::new(), rhai::Map::new());
+        for w in &saved.manifest.watch {
+            let got = match w.kind.as_str() {
+                "strike_ladder" => super::watch::ladder_view(&asset, w.near_money, reference, Utc::now()),
+                other => Err(format!("unknown watch kind '{other}'")),
+            };
+            let (v, s) = got.map_or_else(|why| (rhai::Dynamic::UNIT, why), |v| (v, "ready".to_string()));
+            watch.insert(w.name.as_str().into(), v);
+            status.insert(w.name.as_str().into(), s.into());
+        }
+        ctx.insert("watch".into(), rhai::Dynamic::from_map(watch));
+        ctx.insert("watch_status".into(), rhai::Dynamic::from_map(status));
+    }
     let exposure: Decimal = paper::cached_all(script).iter().map(PaperRow::cost).sum();
     ctx.insert("exposure".into(), rhai::Dynamic::from_decimal(exposure));
     let last = store::LastContext { at: last.at, ctx };
@@ -1660,6 +1739,74 @@ mod tests {
         strat.evaluate_entry(&base).await.unwrap();
         let status = serde_json::to_string(&viper_status::snapshot(Some(asset))).unwrap();
         assert!(status.contains("peers ok true true"), "{status}");
+    }
+
+    /// [E130 review] An exit pass with nothing held builds no context, so it
+    /// reads no watch: a switched-off viper lets its ladder idle out.
+    #[tokio::test]
+    async fn an_exit_pass_with_nothing_held_reads_no_watch() {
+        let asset = "scriptwatchidle";
+        let _pool = pool(asset).await;
+        let m: crate::vipers::scripted::manifest::Manifest = serde_json::from_value(serde_json::json!({
+            "name": asset, "display_name": "Watch idle", "classes": ["crypto"], "max_exposure_usdc": 5,
+            "watch": [{ "name": "ladder", "kind": "strike_ladder", "near_money": 4 }]
+        })).unwrap();
+        store::insert_hidden_for_test(m, "fn entry(ctx) { () } fn exit(ctx, pos) { () }");
+        let strat = ScriptedStrategy::new(asset);
+        let c = ctx(asset, DynamicConfig::default());
+        strat.evaluate_exit(&c).await.unwrap();
+        let row = viper_status::snapshot(Some(asset)).into_iter().find(|r| r.strategy == strat.name);
+        assert!(row.and_then(|r| r.reads).is_none(), "an exit pass with nothing held read the watch");
+    }
+
+    /// [E130] A script that declares a `strike_ladder` watch reads `()` with a
+    /// reason until the ladder is ready, then its rungs and fit.
+    #[tokio::test]
+    async fn a_watched_ladder_reads_unit_with_a_reason_then_its_rungs_and_fit() {
+        let asset = "scriptwatch";
+        let _pool = pool(asset).await;
+        let m: crate::vipers::scripted::manifest::Manifest = serde_json::from_value(serde_json::json!({
+            "name": asset, "display_name": "Watch", "classes": ["crypto"], "max_exposure_usdc": 5,
+            "watch": [{ "name": "ladder", "kind": "strike_ladder", "near_money": 4 }]
+        })).unwrap();
+        store::insert_hidden_for_test(m, "fn entry(ctx) { let l = ctx.watch.ladder; \
+            if l == () { return #{ hold: `waiting: ${ctx.watch_status.ladder}` }; } \
+            #{ hold: `rungs ${l.rungs.len()} fit ${l.fit.n} first ${l.rungs[0].strike} status ${ctx.watch_status.ladder}` } } \
+            fn exit(ctx, pos) { () }");
+        let strat = ScriptedStrategy::new(asset);
+        let c = ctx(asset, DynamicConfig::default());
+        strat.evaluate_entry(&c).await.unwrap();
+        let status = serde_json::to_string(&viper_status::snapshot(Some(asset))).unwrap();
+        assert!(status.contains("waiting: listing the ladder"), "{status}");
+
+        let rungs: Vec<crate::venues::core::LadderListing> = (0..6).map(|i| crate::venues::core::LadderListing {
+            strike: Decimal::from(99_800 + 100 * i), yes_token: MarketId::new(&format!("{asset}-r{i}#yes")),
+            no_token: MarketId::new(&format!("{asset}-r{i}#no")), book_key: format!("{asset}-r{i}"), yes_mid: None, volume: 0.0,
+        }).collect();
+        let now = Utc::now();
+        // Not across an hour boundary: the ladder inserted below must be the
+        // one the next read asks for.
+        if crate::vipers::scripted::watch::next_hour_close(now) - now < chrono::Duration::seconds(5) {
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        }
+        let now = Utc::now();
+        for (i, p) in [(1, dec!(0.70)), (2, dec!(0.55)), (3, dec!(0.40)), (4, dec!(0.25))] {
+            crate::helpers::book_clock::note(&format!("{asset}-r{i}"), now,
+                crate::helpers::book_tape::Top { bid: p - dec!(0.01), bid_sz: dec!(10), ask: p + dec!(0.01), ask_sz: dec!(10) });
+        }
+        // The four middle rungs have books; the reader's width (4) is taken
+        // around the ladder's own at-the-money rung (no oracle in this test
+        // context reaches those strikes).
+        let rungs: Vec<_> = rungs.into_iter().skip(1).take(4).collect();
+        crate::vipers::scripted::watch::insert_ready_for_test(asset, crate::vipers::scripted::watch::next_hour_close(now), rungs);
+        strat.evaluate_entry(&c).await.unwrap();
+        let status = serde_json::to_string(&viper_status::snapshot(Some(asset))).unwrap();
+        assert!(status.contains("rungs 4 fit 4 first 99900 status ready"), "{status}");
+        // [E130 1d] The card's summary of the same read.
+        let row = viper_status::snapshot(Some(asset)).into_iter().find(|r| r.strategy == strat.name).unwrap();
+        let w = &row.reads.as_ref().expect("reads")["watch"][0];
+        assert_eq!((w["status"].as_str(), w["streamed"].as_i64(), w["quoted"].as_i64()), (Some("ready"), Some(4), Some(4)), "{w}");
+        assert_eq!(w["fit"]["n"].as_i64(), Some(4));
     }
 
     /// [B95] A feed that has not printed yet (oracle 0 after a start, or while

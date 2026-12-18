@@ -322,11 +322,9 @@ pub fn spawn_market_feed(
                         if let Some(price) = book_to_price(&md) {
                             // [E130] Book tape, stamped at receipt.
                             let received = chrono::Utc::now();
-                            crate::helpers::book_clock::note(&symbol, received);
-                            crate::helpers::book_tape::record_book(
-                                tape_src, &symbol, received,
-                                crate::helpers::book_tape::Top { bid: price.0, bid_sz: price.1, ask: price.2, ask_sz: price.3 },
-                            );
+                            let top = crate::helpers::book_tape::Top { bid: price.0, bid_sz: price.1, ask: price.2, ask_sz: price.3 };
+                            crate::helpers::book_clock::note(&symbol, received, top);
+                            crate::helpers::book_tape::record_book(tape_src, &symbol, received, top);
                             let _ = tx.send(price);
                         }
                     }
