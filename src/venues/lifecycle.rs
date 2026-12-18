@@ -2532,7 +2532,7 @@ mod resting_quote_tests {
             opened_at: now, close_time: Some(now + chrono::Duration::minutes(58)),
             entry_price: dec!(0.55), shares: dec!(5), entry_fee: dec!(0.0866), take_profit: Some(dec!(0.65)),
             entry_reason: String::new(), script_hash: "1826995d".into(), closed_at: None, exit_price: None,
-            exit_fee: None, exit_reason: None, close_hash: None, pnl: None,
+            exit_fee: None, exit_reason: None, close_hash: None, pnl: None, basket_id: None, leg_index: None, leg_asset: None, leg_book_age_ms: None,
         });
         assert!(lc.holds_anything(&map).await, "a paper position keeps the squadron on its market");
         crate::vipers::scripted::paper::cache_remove("b103-lifecycle", "my_momentum", 88);

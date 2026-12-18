@@ -31,6 +31,9 @@
 //! * `templates` — the starters the Build a Viper page offers.
 
 pub mod adapter;
+pub mod basket;
+pub mod basket_live;
+pub mod basket_exec;
 pub mod bundle;
 pub mod context;
 pub mod manifest;

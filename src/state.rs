@@ -1201,8 +1201,32 @@ pub enum StrategySignal {
         /// If true, also exit the other leg of a paired position.
         exit_pair: bool,
     },
+    /// [E130] A scripted viper's live basket: 2 to 4 legs on different
+    /// markets, sent one at a time by the shared basket executor
+    /// (`vipers::scripted::basket_live`) after the loop's own entry gates.
+    Basket(Box<BasketOrder>),
     /// No action at this time
     NoSignal,
+}
+
+/// [E130] One live basket as a loop receives it: legs priced and checked by
+/// the adapter, sent by `vipers::scripted::basket_exec` after the loop's own
+/// entry gates.
+#[derive(Debug, Clone)]
+pub struct BasketOrder {
+    pub id: String,
+    /// The script, without the `Script:` prefix.
+    pub script: String,
+    /// The squadron that decided it: its rows are filed under it.
+    pub squadron_id: String,
+    pub legs: Vec<crate::vipers::scripted::basket::PricedLeg>,
+    pub repair: crate::vipers::scripted::basket_live::Repair,
+    /// The viper's sell-slippage cap, for repair sells.
+    pub slippage: rust_decimal::Decimal,
+    pub ghost: bool,
+    pub reason: String,
+    /// What the adapter reserved against the cap until the rows land.
+    pub reserved: rust_decimal::Decimal,
 }
 
 impl StrategySignal {
@@ -1214,7 +1238,7 @@ impl StrategySignal {
     /// exits reduce exposure and must keep flowing in both cases; a position
     /// nobody is allowed to sell is a position nobody is managing.
     pub fn opens_exposure(&self) -> bool {
-        matches!(self, Self::Entry { .. } | Self::MakerQuote { .. })
+        matches!(self, Self::Entry { .. } | Self::MakerQuote { .. } | Self::Basket(_))
     }
 
     /// Tokens this signal would take a NEW position in.
@@ -1226,6 +1250,7 @@ impl StrategySignal {
             Self::MakerQuote { yes, no } => yes.iter().chain(no.iter())
                 .map(|p| p.token_id.clone())
                 .collect(),
+            Self::Basket(b) => b.legs.iter().map(|l| l.quote.token.clone()).collect(),
             _ => Vec::new(),
         }
     }

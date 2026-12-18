@@ -59,6 +59,9 @@ pub(crate) fn ladder_from_pairs(pairs: &[UsMarketPair], asset: &str, close: Date
                 book_key: bare_symbol(p.long.as_str()).to_string(),
                 yes_mid: None,
                 volume: p.volume,
+                condition_id: String::new(),
+                market_name: p.question.clone(),
+                is_neg_risk: false,
             })
         })
         .collect()

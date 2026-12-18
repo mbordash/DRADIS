@@ -43,7 +43,10 @@ use super::store;
 /// gains something a script can depend on (a new `ctx` field, helper, action
 /// or manifest option), so a bundle that needs it is refused cleanly by an
 /// older engine instead of failing every tick.
-pub const API_VERSION: u32 = 1;
+///
+/// Level 2 (E130): manifest `watch`, `ctx.watch`, `ctx.watch_status`,
+/// `ctx.peers`, `ctx.asset` and `ctx.squadron_id`.
+pub const API_VERSION: u32 = 2;
 /// The bundle format this build reads and writes.
 pub const FORMAT: u32 = 1;
 /// Largest readme accepted.
@@ -195,7 +198,9 @@ pub fn export(script: &store::Script) -> Bundle {
     // The level the script was written against; absent means 1, never this
     // build's level, or an old script exported from a newer engine would be
     // refused by older ones that run it fine.
-    let api_version = manifest.api_version.unwrap_or(1);
+    // A script saved before its level was stamped (by an engine between the
+    // E130 build and this one) still exports at the level it needs.
+    let api_version = manifest.api_version.unwrap_or(1).max(store::needed_api_level(&manifest, &script.source));
     let sha256 = content_digest(&manifest, &script.source);
     // An unchanged import keeps saying whose it is and which version.
     let unchanged = origin.filter(|o| o.sha256 == sha256);
@@ -231,7 +236,9 @@ pub fn check_import(bundle: &Bundle, local_name: Option<&str>, now: chrono::Date
     if bundle.format != FORMAT {
         problems.push(format!("bundle format {} is not one this build reads ({FORMAT})", bundle.format));
     }
-    let needs = bundle.api_version.max(bundle.manifest.api_version.unwrap_or(1));
+    let needs = bundle.api_version
+        .max(bundle.manifest.api_version.unwrap_or(1))
+        .max(store::needed_api_level(&bundle.manifest, &bundle.source));
     if needs > API_VERSION {
         problems.push(format!(
             "this viper needs script API level {needs}; this DRADIS provides level {API_VERSION}. Update DRADIS to import it"
@@ -433,5 +440,35 @@ mod tests {
         let c = check_import(&bundle(), None, chrono::Utc::now());
         let back: Manifest = serde_json::from_slice(&serde_json::to_vec(&c.manifest).unwrap()).unwrap();
         assert_eq!(back, c.manifest);
+    }
+
+    /// [E130] Level 2 is what keeps an older engine from importing a viper
+    /// that watches markets or reads peers and then holding it blind.
+    #[test]
+    fn a_viper_using_level_two_reads_exports_at_level_two() {
+        use super::super::manifest::WatchSpec;
+        assert_eq!(store::needed_api_level(&manifest(), SRC), 1);
+        // Only code counts: a comment or a string naming the field does not.
+        let quiet = "// ctx.peers is not read here\nfn entry(ctx) { #{ hold: \"ctx.watch\" } }\nfn exit(ctx, pos) { () }\n";
+        assert_eq!(store::needed_api_level(&manifest(), quiet), 1);
+        for read in ["ctx.peers", "ctx . watch", "ctx.watch_status", "ctx.asset", "ctx.squadron_id"] {
+            let src = format!("fn entry(ctx) {{ let x = {read}; #{{ hold: \"x\" }} }}\nfn exit(ctx, pos) {{ () }}\n");
+            assert_eq!(store::needed_api_level(&manifest(), &src), 2, "{read}");
+        }
+        let mut m = manifest();
+        m.watch = vec![WatchSpec { name: "ladder".into(), kind: "strike_ladder".into(), near_money: 12 }];
+        assert_eq!(store::needed_api_level(&m, SRC), 2, "a watch entry alone needs level 2");
+        let script = store::Script {
+            hash: "h".into(), manifest: m.clone(), source: SRC.into(),
+            ast: std::sync::Arc::new(rhai::Engine::new().compile(SRC).unwrap()), saved_at: chrono::Utc::now(),
+        };
+        let b = export(&script);
+        assert_eq!(b.api_version, 2, "the envelope says level 2 even when the manifest predates the stamp");
+        assert!(API_VERSION >= 2);
+        // A bundle whose envelope understates the level is still judged on
+        // what it uses.
+        let mut low = b.clone();
+        low.api_version = 1;
+        assert!(check_import(&low, None, chrono::Utc::now()).problems.iter().all(|p| !p.contains("API level")));
     }
 }

@@ -2193,6 +2193,47 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) {
     let _ = sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_script_paper_open ON script_paper(asset, closed_at)"
     ).execute(pool).await;
+    // [E130 baskets] A basket's legs share `basket_id` and are numbered by
+    // `leg_index`; `leg_asset` is the coin of the leg's own market (a basket
+    // decided on btc-open can hold an ETH leg) and `leg_book_age_ms` the age
+    // of that leg's book when it was entered. NULL on every single buy, so
+    // every reader written before baskets sees what it always saw. Errors
+    // ignored: the column already exists after the first run.
+    for col in ["basket_id TEXT", "leg_index INTEGER", "leg_asset TEXT", "leg_book_age_ms INTEGER"] {
+        let _ = sqlx::query(&format!("ALTER TABLE script_paper ADD COLUMN {col}")).execute(pool).await;
+    }
+    let _ = sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_script_paper_basket ON script_paper(basket_id)"
+    ).execute(pool).await;
+    // [E130 live baskets] A live basket's legs are ordinary open-positions
+    // rows (the venue's sweep settles them, the cap counts them) marked with
+    // their basket. NULL on every other row.
+    for col in ["basket_id TEXT", "leg_index INTEGER"] {
+        let _ = sqlx::query(&format!("ALTER TABLE open_positions ADD COLUMN {col}")).execute(pool).await;
+    }
+    // [E130 live baskets] Write-ahead record of each leg sent: written as
+    // `sending` before its order goes out and moved to what happened after,
+    // so a restart mid-basket finds the legs it may have bought. A status
+    // table only: positions and P&L stay with open_positions and trades.
+    let _ = sqlx::query(
+        "CREATE TABLE IF NOT EXISTS script_basket_legs (
+            basket_id   TEXT    NOT NULL,
+            leg_index   INTEGER NOT NULL,
+            squadron_id TEXT    NOT NULL,
+            script      TEXT    NOT NULL,
+            token_id    TEXT    NOT NULL,
+            market      TEXT    NOT NULL,
+            side        TEXT    NOT NULL,
+            price       TEXT    NOT NULL,
+            shares      TEXT    NOT NULL,
+            ghost_mode  INTEGER NOT NULL DEFAULT 0,
+            state       TEXT    NOT NULL,
+            filled      TEXT,
+            note        TEXT,
+            ts          TEXT    NOT NULL,
+            PRIMARY KEY (basket_id, leg_index)
+        )"
+    ).execute(pool).await;
     // [E123] Requests each scripted raptor, and each host, has spent per UTC
     // day, so a restart does not hand a raptor a fresh budget. One row per
     // scope (`raptor:<name>` or `host:<host>`) per day; a week is kept.
@@ -5597,7 +5638,147 @@ pub async fn open_row_claims_token_in(pool: &SqlitePool, token_id: &str) -> Resu
     .bind(token_id)
     .fetch_optional(pool)
     .await?;
-    Ok(found.is_some())
+    if found.is_some() { return Ok(true); }
+    // [E130] A live basket leg still being sent owns what it buys: its row
+    // is written when the basket ends, which a slow repair can put past the
+    // adoption grace.
+    let sending: Option<(i64,)> = sqlx::query_as(
+        "SELECT 1 FROM script_basket_legs WHERE token_id = ? AND ghost_mode = 0 AND state = 'sending' LIMIT 1",
+    )
+    .bind(token_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap_or(None);
+    Ok(sending.is_some())
+}
+
+/// [E130] Whether a live basket holds, or is sending, either of `tokens`: a
+/// single buy there would share the basket leg's row (one row, two
+/// holdings) or, on a venue that nets, fold into it.
+pub async fn basket_claims_tokens(tokens: &[&str]) -> Result<bool, sqlx::Error> {
+    for pool in all_pools() {
+        for t in tokens {
+            let row: Option<(i64,)> = sqlx::query_as(
+                "SELECT 1 FROM open_positions WHERE token_id = ? AND basket_id IS NOT NULL LIMIT 1"
+            ).bind(t).fetch_optional(&pool).await?;
+            if row.is_some() { return Ok(true); }
+            let row: Option<(i64,)> = sqlx::query_as(
+                "SELECT 1 FROM script_basket_legs WHERE token_id = ? AND state = 'sending' LIMIT 1"
+            ).bind(t).fetch_optional(&pool).await.unwrap_or(None);
+            if row.is_some() { return Ok(true); }
+        }
+    }
+    Ok(false)
+}
+
+/// [E130] The live basket legs `strategy` holds on `squadron_id`:
+/// (token, market, side, entry price, shares, entry fee, opened at,
+/// basket id, leg index).
+#[allow(clippy::type_complexity)]
+pub async fn live_basket_rows(strategy: &str, squadron_id: &str)
+    -> Vec<(String, String, String, String, String, Option<String>, String, String, i64)> {
+    let mut out = Vec::new();
+    for pool in all_pools() {
+        let rows: Vec<(String, String, String, String, String, Option<String>, String, String, i64)> = sqlx::query_as(
+            "SELECT token_id, market, side, entry_price, shares, entry_fee, ts, basket_id, COALESCE(leg_index, 0)
+               FROM open_positions WHERE strategy = ? AND squadron_id = ? AND basket_id IS NOT NULL"
+        ).bind(strategy).bind(squadron_id).fetch_all(&pool).await.unwrap_or_default();
+        out.extend(rows);
+    }
+    out
+}
+
+/// [E130] Mark an open-positions row as a live basket's leg.
+pub async fn set_open_position_basket(pool: &SqlitePool, squadron_id: &str, strategy: &str, token_id: &str, basket_id: &str, leg_index: usize) {
+    if let Err(e) = sqlx::query(
+        "UPDATE open_positions SET basket_id = ?, leg_index = ? WHERE squadron_id = ? AND strategy = ? AND token_id = ?"
+    ).bind(basket_id).bind(leg_index as i64).bind(squadron_id).bind(strategy).bind(token_id).execute(pool).await {
+        error!("❌ DB basket mark failed for {token_id}: {e}");
+    }
+}
+
+/// [E130] Whether any open-positions row, of any viper and either mode, or a
+/// live basket leg still being sent, is on one of `tokens`: a basket leg is
+/// refused there, as a venue that nets would fold it into that position.
+pub async fn tokens_in_use(tokens: &[&str]) -> Result<bool, sqlx::Error> {
+    for pool in all_pools() {
+        for t in tokens {
+            let row: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM open_positions WHERE token_id = ? LIMIT 1")
+                .bind(t).fetch_optional(&pool).await?;
+            if row.is_some() { return Ok(true); }
+            let row: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM script_basket_legs WHERE token_id = ? AND state = 'sending' LIMIT 1")
+                .bind(t).fetch_optional(&pool).await?;
+            if row.is_some() { return Ok(true); }
+        }
+    }
+    Ok(false)
+}
+
+/// [E130] The live basket `strategy` holds on `squadron_id`, if any.
+pub async fn open_basket_for(strategy: &str, squadron_id: &str) -> Result<Option<String>, sqlx::Error> {
+    for pool in all_pools() {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT basket_id FROM open_positions WHERE strategy = ? AND squadron_id = ? AND basket_id IS NOT NULL LIMIT 1"
+        ).bind(strategy).bind(squadron_id).fetch_optional(&pool).await?;
+        if let Some((id,)) = row { return Ok(Some(id)); }
+    }
+    Ok(None)
+}
+
+/// [E130] One leg of a live basket as the write-ahead table holds it.
+#[derive(Debug, Clone)]
+pub struct BasketLegRecord {
+    pub basket_id: String,
+    pub leg_index: usize,
+    pub squadron_id: String,
+    pub script: String,
+    pub token_id: String,
+    pub market: String,
+    pub side: String,
+    pub price: Decimal,
+    pub shares: Decimal,
+    pub ghost: bool,
+}
+
+/// [E130] Write a leg as `sending`, before its order goes out. `false` when
+/// the write failed: the leg is then not sent.
+pub async fn basket_leg_sending(pool: &SqlitePool, l: &BasketLegRecord) -> bool {
+    match sqlx::query(
+        "INSERT OR REPLACE INTO script_basket_legs
+         (basket_id, leg_index, squadron_id, script, token_id, market, side, price, shares, ghost_mode, state, ts)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'sending', ?)"
+    )
+    .bind(&l.basket_id).bind(l.leg_index as i64).bind(&l.squadron_id).bind(&l.script).bind(&l.token_id)
+    .bind(&l.market).bind(&l.side).bind(l.price.to_string()).bind(l.shares.to_string()).bind(l.ghost as i32)
+    .bind(Utc::now().to_rfc3339())
+    .execute(pool).await {
+        Ok(_) => true,
+        Err(e) => { error!("❌ DB basket leg write failed for {}#{}: {e}", l.basket_id, l.leg_index); false }
+    }
+}
+
+/// [E130] What became of a leg: `filled`, `sold`, `naked`, `unfilled`,
+/// `unsent`, `interrupted`.
+pub async fn basket_leg_done(pool: &SqlitePool, basket_id: &str, leg_index: usize, state: &str, filled: Decimal, note: &str) {
+    if let Err(e) = sqlx::query(
+        "UPDATE script_basket_legs SET state = ?, filled = ?, note = ?, ts = ? WHERE basket_id = ? AND leg_index = ?"
+    ).bind(state).bind(filled.to_string()).bind(note).bind(Utc::now().to_rfc3339()).bind(basket_id).bind(leg_index as i64)
+    .execute(pool).await {
+        error!("❌ DB basket leg update failed for {basket_id}#{leg_index}: {e}");
+    }
+}
+
+/// [E130] Legs still `sending` that were written before `before` (this
+/// process's start): a restart found their basket mid-send.
+pub async fn basket_legs_sending(pool: &SqlitePool, before: DateTime<Utc>) -> Vec<BasketLegRecord> {
+    let rows: Vec<(String, i64, String, String, String, String, String, String, String, i64)> = sqlx::query_as(
+        "SELECT basket_id, leg_index, squadron_id, script, token_id, market, side, price, shares, ghost_mode
+           FROM script_basket_legs WHERE state = 'sending' AND ts < ?"
+    ).bind(before.to_rfc3339()).fetch_all(pool).await.unwrap_or_default();
+    rows.into_iter().map(|(b, i, sq, sc, t, m, sd, p, n, g)| BasketLegRecord {
+        basket_id: b, leg_index: i.max(0) as usize, squadron_id: sq, script: sc, token_id: t, market: m, side: sd,
+        price: p.parse().unwrap_or_default(), shares: n.parse().unwrap_or_default(), ghost: g != 0,
+    }).collect()
 }
 
 /// [`open_row_claims_token_in`] across every registered pool: the squadrons

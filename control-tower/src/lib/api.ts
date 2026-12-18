@@ -302,7 +302,8 @@ export async function getVipersStatus(asset?: string): Promise<ViperStatusRow[]>
  * with a leading `asset` column (prepending to each line is quote-safe).
  */
 /** [E125] `simulated` adds the script vipers' closed paper rows (the engine
- *  labels every row in the file's last column: empty, `ghost` or `paper`). */
+ *  labels every row in its `simulated` column: empty, `ghost` or `paper`;
+ *  [E130] a paper basket leg names its basket and leg in the last column). */
 export async function downloadTradelogCsv(assets: string[], simulated = false): Promise<void> {
   const list = assets.length > 0 ? assets : ['btc'];
   const merged: string[] = [];

@@ -401,6 +401,53 @@ pub fn ladder_view(asset: &str, near_money: u32, reference: Option<f64>, now: Da
     }
 }
 
+/// [E130 baskets] A basket leg on the rung at `strike` of `asset`'s ladder for
+/// the coming hour: the ladder a `strike_ladder` watch reads. Only a rung the
+/// ladder streams has a book; a NO leg is priced off the YES book (the ladder
+/// streams YES only): its ask is 1 - the YES bid, as deep as that bid.
+pub fn rung_quote(asset: &str, strike: Decimal, side: super::runtime::Side, now: DateTime<Utc>)
+    -> Result<super::basket::LegQuote, String>
+{
+    let close = next_hour_close(now);
+    let key = Key { asset: asset.to_string(), close_ts: close.timestamp() };
+    let h = hub();
+    let Some(Slot::Ready(l)) = h.get(&key) else { return Err("the ladder is not ready".into()) };
+    let want = strike.normalize();
+    let Some(i) = l.all.iter().position(|r| r.strike.normalize() == want) else {
+        return Err(format!("no rung at strike {want} on this hour's ladder"));
+    };
+    if i < l.lo || i >= l.hi {
+        return Err(format!("strike {want} is outside the streamed strikes (no book)"));
+    }
+    let r = &l.all[i];
+    let Some((at, top)) = crate::helpers::book_clock::top(&r.book_key)
+        .filter(|(at, _)| l.started(i).is_some_and(|s| *at >= s)) else {
+        return Err(format!("strike {want} has no book yet"));
+    };
+    let (bid, ask) = quotes(&top);
+    let (token, other_token, px, depth) = match side {
+        super::runtime::Side::Yes => (r.yes_token.clone(), r.no_token.clone(), ask, top.ask_sz),
+        super::runtime::Side::No => (r.no_token.clone(), r.yes_token.clone(), bid.map(|b| Decimal::ONE - b), top.bid_sz),
+    };
+    let Some(px) = px.filter(|p| *p > Decimal::ZERO && *p < Decimal::ONE) else {
+        return Err(format!("no {} ask at strike {want}", side.as_str().to_uppercase()));
+    };
+    Ok(super::basket::LegQuote {
+        asset: asset.to_string(),
+        market_name: r.market_name.clone(),
+        condition_id: r.condition_id.clone(),
+        token,
+        other_token,
+        fee_bps: 0,
+        is_neg_risk: r.is_neg_risk,
+        market_key: r.yes_token.as_str().to_string(),
+        close: Some(close),
+        ask: px,
+        ask_depth: depth,
+        book_age_ms: Some((now - at).num_milliseconds().max(0)),
+    })
+}
+
 /// Test support: a ready ladder for `asset` closing at the coming hour, with
 /// no feed behind it (the test notes the books in `book_clock` itself).
 #[cfg(test)]
@@ -584,6 +631,7 @@ mod tests {
         LadderListing {
             strike: Decimal::from(k), yes_token: MarketId::new(format!("w{k}")), no_token: MarketId::new(format!("w{k}n")),
             book_key: format!("watch-test-{k}"), yes_mid: None, volume: 0.0,
+            condition_id: format!("c{k}"), market_name: format!("above {k}"), is_neg_risk: false,
         }
     }
 

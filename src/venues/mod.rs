@@ -355,6 +355,30 @@ pub fn min_order_shares() -> Decimal { dec!(1) }
 #[cfg(feature = "us_retail")]
 pub fn min_order_shares() -> Decimal { dec!(1) }
 
+/// [E130] Whether live baskets may be sent on this venue. Polymarket
+/// International waits on its own ownership fixes (reconcile skip, per-token
+/// balance reads, owning-asset rows); its baskets stay on paper until then.
+#[cfg(feature = "intl_clob")]
+pub fn live_baskets_supported() -> bool { false }
+#[cfg(any(feature = "kalshi", feature = "us_retail"))]
+pub fn live_baskets_supported() -> bool { true }
+
+/// [E130] Did a failed order certainly place nothing? Kalshi says so with a
+/// 4xx answer; elsewhere an error is treated as of unknown outcome.
+#[cfg(feature = "kalshi")]
+pub fn order_refused(e: &anyhow::Error) -> bool { kalshi::post_refused(e) }
+#[cfg(not(feature = "kalshi"))]
+pub fn order_refused(_e: &anyhow::Error) -> bool { false }
+
+/// [E130] How a live basket sizes its legs here: (whole contracts, first leg
+/// fill-or-kill too). Kalshi and Polymarket US fill whole contracts, so the
+/// first leg may fill part and set the size; Polymarket International fills
+/// fractions over a 5-share minimum, so every leg must fill whole.
+#[cfg(feature = "intl_clob")]
+pub fn basket_sizing() -> (bool, bool) { (false, true) }
+#[cfg(any(feature = "kalshi", feature = "us_retail"))]
+pub fn basket_sizing() -> (bool, bool) { (true, false) }
+
 /// The smallest holding an exit can sell, given the caller's own minimum
 /// `floor`. Polymarket US markets publish a `minimumTradeQty` of 0.01 or 1
 /// (68 and 132 of 200 active markets on 2026-12-15). On a 0.01 market a

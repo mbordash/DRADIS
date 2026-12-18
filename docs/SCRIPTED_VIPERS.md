@@ -133,6 +133,11 @@ page writes both, and they travel in the instance backup.
 - `api_version`: optional, default 1: the script API level the viper needs. The
   Build a Viper page shows it under the description; an import that needs a
   higher level than the engine provides is refused with both levels named.
+  Level 2 adds the `watch` field and `ctx.watch`, `ctx.watch_status`,
+  `ctx.peers`, `ctx.asset` and `ctx.squadron_id`. The engine sets level 2 on
+  save and on export when a viper uses any of them (a mention in a comment or
+  a string does not count), so an older engine refuses it at import instead of
+  loading it and reading `()` every tick.
 - `requires_signals`: optional: the [scripted raptors](SCRIPTED_RAPTORS.md)
   this viper reads, as `raptor_name` or `raptor_name.field`, at most 16. For
   display: the viper card says which are provided on this instance. The script
@@ -573,3 +578,147 @@ fn entry(ctx) {
 fn exit(ctx, pos) { () }
 ```
 
+
+## Baskets
+
+A basket is one decision made of 2 to 4 legs on different markets, bought
+together and held to settlement as one position. `entry()` returns:
+
+```rust
+#{ basket: [
+     #{ market: "self",                  side: "yes", price: 0.48, shares: 5 },
+     #{ market: "peer:eth-open:ultra",   side: "no",  price: 0.47, shares: 5 },
+   ],
+   reason: "BTC up, ETH down" }
+```
+
+A leg's `market` is one the engine has a live book for:
+
+- `self`: the viper's own market (its manifest `market` role);
+- `peer:<squadron_id>:<role>`: a market in `ctx.peers`, role `hourly`,
+  `window` or `ultra`;
+- `watch:<name>:<strike>`: a rung of one of the viper's `strike_ladder`
+  watches, the strike as `ctx.watch.<name>.rungs[i].strike` gives it (written
+  any way: `99999.99` and `99999.990` are the same rung). Only a rung the
+  ladder streams has a book. A NO leg on a rung is priced off its YES book:
+  its ask is 1 minus the YES bid, as deep as that bid.
+
+The engine prices every leg on its own book, never the script's numbers,
+and refuses the whole basket, with the reason on the viper card, if any leg:
+
+- names a market it does not know, one that has closed, or one whose
+  15-minute window has not opened;
+- has no ask on its side;
+- is priced below its ask, or more than two ticks over it;
+- shows fewer contracts at the ask than the leg asks for (a single buy is cut
+  to the ask's depth; a basket leg is refused, so the legs stay matched);
+- is under the venue minimum, or not a whole contract where the venue
+  trades whole contracts;
+- is on the same market as another leg (either side);
+- or the basket's cost (every leg's price times shares plus its fee) does
+  not fit the viper's cap, or its share of the cap on this squadron. The cap
+  counts the basket once, as one entry.
+
+A viper holds at most one open basket per squadron; while it holds one, a
+basket returned again is held with "already holds basket ...". `ctx.basket`
+shows it:
+
+```text
+ctx.basket = #{ id, cost, opened_secs_ago,
+                legs: [ #{ market_name, side, shares, avg_entry, secs_to_close } ] }
+```
+
+or `()` when the viper holds none (built only for a script that mentions
+`basket`). `legs` and `cost` cover the legs not yet settled: a leg that
+settles before the others leaves the list.
+
+Each leg's book age at entry is recorded, not refused on: a quiet book on a
+push feed is still current. A script that wants fresh books bounds
+`book_age_ms` itself (`ctx.peers.<id>.<role>.book_age_ms`,
+`ctx.watch.<name>.rungs[i].book_age_ms`).
+
+A basket is held to settlement: `exit()` is never called for a leg and a leg
+takes no `take_profit`. Each leg settles at its own market's close, at the
+venue's resolution; legs may close at different times (a 15-minute leg and
+an hourly rung). The basket is open until its last leg settles, and its P&L
+is the sum of its legs (unscored if any leg is). A basket does not hold its
+squadron at rotation: its legs settle on the squadron's later ticks (the
+squadron id outlives a rotation). A squadron stood down with an open basket
+settles it when it flies again.
+
+On paper, every leg fills at once, at its ask, on the books of one tick.
+That is the best case: **a live basket is sent leg by leg, and a later leg
+can move or fail while an earlier one fills.** Read paper basket results as
+an upper bound. The ledger keeps each leg's book age at entry so the time
+between the legs' prices can be checked.
+
+The Trade Log shows a basket as one row (BASKET, its legs and its cost) that
+opens into its legs; the CSV export keeps one line per leg with the basket
+and leg number in its last column. The viper card's paper line counts a
+basket once.
+
+### Live baskets
+
+A basket runs on paper until both switches are on: the viper's **Live** and its
+own **Baskets** switch (Build a Viper, under the Live switch; off by default).
+A viper live on single buys keeps its baskets on paper until Baskets is on.
+Live baskets run on Kalshi and Polymarket US. On Polymarket International they
+stay on paper for now, and a live basket there is refused with a reason on the
+card.
+
+No venue fills orders on different markets all or none, so a live basket is
+**sequential with leg repair**:
+
+1. The legs go out one at a time, thinnest ask first: the leg most likely to
+   fail goes before the others create exposure.
+2. The first leg is a fill-and-kill buy at its checked limit. If it fills only
+   part, that fraction sizes every later leg.
+3. Every later leg is fill-or-kill at that size: it fills whole or not at all.
+4. If a leg fills nothing or its order fails, the basket stops, and the legs
+   already bought are repaired by the viper's **If a leg fails** setting:
+   - **sell the filled legs** (the default) sells them at the bid, within the
+     manifest's `max_sell_slippage`, never more than the account holds;
+   - **keep the filled legs** holds them to settlement.
+
+   A leg that cannot be sold is kept: no bid, a sell that fills nothing three
+   times, or a sell whose answer was lost. A sell whose answer was lost is
+   never retried, because a second sell could open the other side. Either way, a kept leg is one-sided: its card says so, the log
+   says so, and Telegram alerts if it is configured.
+
+Before the first leg goes out, the engine checks:
+
+- the whole basket against the viper's cap, including the taker fee to sell
+  every leg back;
+- each leg's funding pool (on Kalshi, each exchange shard) against what the
+  basket needs from it;
+- that no position of any viper is open on either side of any leg's market,
+  because a venue that nets would fold the leg into that position;
+- that no leg is inside its market's last two minutes, so a failed basket
+  still has time to sell back.
+
+Only one basket of a viper is sent at a time, across all squadrons. The
+squadron's own entry gates also apply: the wind-down, the cooldown after an
+order, a held squadron, the ultra-short cutoff and a venue pause.
+
+An order whose answer is lost is checked against what the account holds of
+its token. If the account cannot be read either, the leg is marked unknown and
+alerted, and a holding there is adopted by the next account sweep.
+
+While a live basket holds a leg on a market, or is still sending one, no other
+single buy opens there, on either side. This applies to every viper, the
+basket's own included. `ctx.basket` shows a viper's live basket while its
+baskets are live.
+
+Each leg held is a position row under the viper, marked with its basket. The
+venue's settlement sweep books it at its market's close, and no exit, rotation
+or stand-down sells one leg of a basket. **Close Now** on the Positions page
+sells one leg. A leg sold back by a repair is booked as a round trip in the
+Trade Log. Each leg is written down before its order goes out. After a restart
+in the middle of a basket, a leg the account turns out to hold is filed under
+the viper, flagged, and held to settlement.
+
+In ghost mode the same steps run against the live books and nothing is sent.
+A leg fills no more than its ask showed, and fees are charged as for a real
+order.
+
+Baskets need script API level 2.

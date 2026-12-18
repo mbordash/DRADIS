@@ -1355,6 +1355,12 @@ export interface CustomViperConfig {
    *  chosen days; empty or absent means always. Instance-wide like `live`.
    *  Entries only: exits keep running. `null` in a patch clears it. */
   schedule?: ScheduleWindow[] | null;
+  /** [E130] Send the baskets this viper returns as real orders, leg by leg.
+   *  Off by default; only while `live` is on too. Instance-wide. */
+  baskets_live?: boolean;
+  /** [E130] A live basket's filled legs when a later leg fails: sold at the
+   *  bid within the slippage cap (`flatten`, default) or kept (`hold`). */
+  basket_repair?: 'flatten' | 'hold';
 }
 
 export type ScriptParamType = 'decimal' | 'int' | 'bool';
@@ -1560,6 +1566,9 @@ export interface PaperRow {
   exit_fee: string | null;
   exit_reason: string | null;
   close_hash: string | null;
+  /** [E130] Set on a basket leg: the basket and the leg's place in it. */
+  basket_id?: string | null;
+  leg_index?: number | null;
   pnl: string | null;
 }
 
@@ -1588,6 +1597,14 @@ export interface PaperTradeRow {
   market_class?: string | null;
   /** Null for a market with no underlying (sports, politics). */
   underlying?: string | null;
+  /** [E130] Set on each leg of a basket: the basket's id and the leg's place
+   *  in it. Null on a single buy. */
+  basket_id?: string | null;
+  leg_index?: number | null;
+  /** [E130] The coin of the leg's own market, when it differs from the
+   *  squadron's (an ETH leg of a basket decided on btc-open). */
+  leg_asset?: string | null;
+  leg_book_age_ms?: number | null;
 }
 
 /** Totals over one posture's trades in a Trade Log window (`/api/tradelog`). [E112] */

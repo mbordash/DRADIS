@@ -71,6 +71,10 @@ interface LogEntry {
    *  like a ghost row and shown as one ([E115]); the two differ only in
    *  which ledger recorded them, which the row's tooltip says. */
   paper:     boolean;
+  /** [E130] A paper basket: one row for its legs, which it lists. `entry` is
+   *  then the basket's whole cost and `shares` 1, so the P&L percent reads
+   *  against what the basket cost. */
+  basket?: { id: string; cost: number; legs: BasketLeg[] };
   /** Set only on Helm trades; links the row to the conviction behind it. */
   intentId?: number | null;
   /** Why the viper entered, in its own words at the order; null when it gave none. */
@@ -78,6 +82,18 @@ interface LogEntry {
   chainAdopted: boolean;
   tokenId?:  string;        // for RTB on open positions
   rawPosition?: OpenPositionRow; // kept for RTB modal
+}
+
+/** [E130] One leg of a paper basket, as its expanded row lists it. */
+interface BasketLeg {
+  market: string;
+  side: string;
+  shares: number;
+  entry: number;
+  exit: number | null;
+  pnl: number | null;
+  closed: boolean;
+  underlying: string | null;
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -331,7 +347,58 @@ function assetToEntries(
  *  keeps none), so its P&L reads as a dash rather than an invented figure. */
 function paperToEntries(shard: string, rows: PaperTradeRow[]): LogEntry[] {
   const num = (x: string | null) => (x == null ? null : parseFloat(x));
-  return rows.map((r) => {
+  // [E130] A basket's legs become one row; single buys are their own rows.
+  const baskets = new Map<string, PaperTradeRow[]>();
+  const singles: PaperTradeRow[] = [];
+  for (const r of rows) {
+    if (r.basket_id) {
+      const legs = baskets.get(r.basket_id) ?? [];
+      legs.push(r);
+      baskets.set(r.basket_id, legs);
+    } else singles.push(r);
+  }
+  const basketEntries: LogEntry[] = [...baskets.entries()].map(([id, legRows]) => {
+    legRows.sort((a, b) => (a.leg_index ?? 0) - (b.leg_index ?? 0));
+    const legs: BasketLeg[] = legRows.map((r) => ({
+      market: r.market, side: r.side, shares: parseFloat(r.shares), entry: parseFloat(r.entry_price),
+      exit: num(r.exit_price), pnl: num(r.pnl), closed: r.closed_at != null, underlying: r.underlying ?? null,
+    }));
+    const closed = legs.every((l) => l.closed);
+    const scored = closed && legs.every((l) => l.pnl != null);
+    const cost = legRows.reduce((a, r) => a + parseFloat(r.entry_price) * parseFloat(r.shares) + parseFloat(r.entry_fee), 0);
+    const fees = legRows.reduce((a, r) => a + parseFloat(r.entry_fee) + (num(r.exit_fee) ?? 0), 0);
+    const first = legRows[0];
+    return {
+      key:         `${shard}-basket-${id}`,
+      // Filed under its open, as the server pages it.
+      ts:          new Date(first.opened_at),
+      shard,
+      venue:       first.venue ?? null,
+      marketClass: first.market_class ?? null,
+      underlying:  first.underlying ?? null,
+      fees:        scored ? fees : null,
+      status:      closed ? 'completed' : 'inflight',
+      strategy:    `Script:${first.script}`,
+      market:      legs.map((l) => `${l.side} ${l.market}`).join(' + '),
+      side:        'BASKET',
+      entry:       cost,
+      curOrExit:   null,
+      priceAgeSecs: null,
+      priceIsLiveBid: false,
+      quoteSeen:   false,
+      liveAsk:     null,
+      settledAt:   null,
+      shares:      1,
+      pnl:         scored ? legs.reduce((a, l) => a + (l.pnl ?? 0), 0) : null,
+      reason:      closed ? (scored ? 'all legs settled' : 'a leg closed unscored') : '',
+      ghost:       false,
+      paper:       true,
+      entryReason: first.entry_reason ?? null,
+      chainAdopted: false,
+      basket:      { id, cost, legs },
+    } satisfies LogEntry;
+  });
+  return [...basketEntries, ...singles.map((r) => {
     const closed = r.closed_at != null;
     const fees = (num(r.entry_fee) ?? 0) + (num(r.exit_fee) ?? 0);
     return {
@@ -363,7 +430,7 @@ function paperToEntries(shard: string, rows: PaperTradeRow[]): LogEntry[] {
       entryReason: r.entry_reason ?? null,
       chainAdopted: false,
     } satisfies LogEntry;
-  });
+  })];
 }
 
 // ── Sub-components ────────────────────────────────────────────────────────────
@@ -1153,6 +1220,32 @@ export default function TradelogPage({ availableAssets }: Props) {
                       {/* Entry → Exit. Side rides along as a LABEL plus color,
                           never color alone, so it survives a mono display. */}
                       <td className="px-3 py-2 whitespace-nowrap">
+                        {e.basket ? (
+                          /* [E130] A paper basket: its cost, and its legs folded. */
+                          <details>
+                            <summary className="cursor-pointer list-none">
+                              <span className="mr-1.5 text-[10px] font-bold text-sky-300"
+                                    title="A paper basket: several legs on different markets, bought together and held to settlement as one position. Paper fills every leg at once at the touch; a live basket is sent leg by leg and can leave a leg unfilled.">
+                                BASKET
+                              </span>
+                              <span className="text-gray-500">{e.basket.legs.length} legs</span>
+                              <span className="mx-1 text-gray-600">·</span>
+                              <span className="text-gray-300" title="What the basket cost: every leg's price times shares, plus its fee.">${e.basket.cost.toFixed(2)}</span>
+                              <span className="ml-1 text-[10px] text-gray-600">▾</span>
+                            </summary>
+                            <ul className="mt-1 space-y-0.5 text-[10px] text-gray-400">
+                              {e.basket.legs.map((l, i) => (
+                                <li key={i}>
+                                  <span className={['YES', 'UP'].includes(l.side.toUpperCase()) ? 'text-green-400' : 'text-red-400'}>{l.side}</span>
+                                  {' '}{l.shares} @ {l.entry.toFixed(4)}
+                                  {' → '}{l.exit != null ? l.exit.toFixed(4) : l.closed ? 'unscored' : 'open'}
+                                  {l.pnl != null && <span className={l.pnl >= 0 ? 'text-green-400' : 'text-red-400'}> {l.pnl >= 0 ? '+' : ''}{l.pnl.toFixed(4)}</span>}
+                                  <span className="text-gray-600"> {l.underlying ? `${l.underlying.toUpperCase()} · ` : ''}{l.market}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          </details>
+                        ) : <>
                         <span className={`mr-1.5 text-[10px] font-bold ${isLong ? 'text-green-400' : 'text-red-400'}`}>
                           {e.side}
                         </span>
@@ -1241,6 +1334,7 @@ export default function TradelogPage({ availableAssets }: Props) {
                             {e.liveAsk !== null ? `no bid · ask ${e.liveAsk.toFixed(4)}` : 'no bid, no ask'}
                           </span>
                         ) : <span className="text-gray-600">—</span>}
+                        </>}
                       </td>
 
                       {/* P&L, with fees folded in beneath it. The two belong

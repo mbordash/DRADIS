@@ -997,10 +997,10 @@ fn tradelog_csv(trades: &[db::TradeRow], paper: &[(String, crate::vipers::script
         }
     }
     let mut csv = String::with_capacity((trades.len() + paper.len()) * 112 + 128);
-    csv.push_str("timestamp,strategy,market,side,entry_price,exit_price,shares,pnl_usdc,exit_reason,entry_reason,simulated\n");
+    csv.push_str("timestamp,strategy,market,side,entry_price,exit_price,shares,pnl_usdc,exit_reason,entry_reason,simulated,basket,leg_asset\n");
     for t in trades {
         csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},,\n",
             esc(&t.ts), esc(&t.strategy), esc(&t.market), esc(&t.side),
             esc(&t.entry_price), esc(&t.exit_price), esc(&t.shares),
             esc(&t.pnl), esc(&t.reason), esc(t.entry_reason.as_deref().unwrap_or("")),
@@ -1010,12 +1010,16 @@ fn tradelog_csv(trades: &[db::TradeRow], paper: &[(String, crate::vipers::script
     for (_, r) in paper {
         let Some(closed) = r.closed_at else { continue };
         csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},paper\n",
+            "{},{},{},{},{},{},{},{},{},{},paper,{},{}\n",
             esc(&closed.to_rfc3339()), esc(&format!("{}{}", crate::vipers::scripted::store::NAME_PREFIX, r.script)),
             esc(&r.market), esc(&r.side), r.entry_price,
             r.exit_price.map(|p| p.to_string()).unwrap_or_default(), r.shares,
             r.pnl.map(|p| p.to_string()).unwrap_or_default(),
             esc(r.exit_reason.as_deref().unwrap_or("")), esc(&r.entry_reason),
+            // [E130] A basket leg: the basket and the leg's place in it.
+            r.basket_id.as_deref().map(|b| esc(&format!("{b}#{}", r.leg_index.unwrap_or(0)))).unwrap_or_default(),
+            // The coin of the leg's own market, when it is not the file's.
+            r.leg_asset.as_deref().map(esc).unwrap_or_default(),
         ));
     }
     csv
@@ -3557,7 +3561,7 @@ mod export_csv_tests {
             opened_at: now, close_time: Some(now), entry_price: dec!(0.981), shares: dec!(5), entry_fee: dec!(0.0065),
             take_profit: None, entry_reason: "no favorite at 0.9810, bid held above 0.94 for 147s, 127s to close".into(),
             script_hash: "543f581c".into(), closed_at: closed.then_some(now), exit_price: Some(dec!(0)), exit_fee: Some(dec!(0)),
-            exit_reason: Some(exit_reason.into()), close_hash: Some("543f581c".into()), pnl: Some(dec!(-4.91152365)),
+            exit_reason: Some(exit_reason.into()), close_hash: Some("543f581c".into()), pnl: Some(dec!(-4.91152365)), basket_id: None, leg_index: None, leg_asset: None, leg_book_age_ms: None,
         })
     }
 
@@ -3569,13 +3573,13 @@ mod export_csv_tests {
         let long = "stop: bid 0.5000 depth 656.35 oracle-strike -0.005943 vel 0.01000000 158s left, held 127s, \"quoted\" and long enough that the page would have cut it";
         let csv = tradelog_csv(&[trade("Settlement (lost — cash settled)", false), trade("Settlement (lost — cash settled)", true)], &[paper(long, true), paper("never written", false)]);
         let lines: Vec<&str> = csv.lines().collect();
-        assert_eq!(lines[0], "timestamp,strategy,market,side,entry_price,exit_price,shares,pnl_usdc,exit_reason,entry_reason,simulated");
+        assert_eq!(lines[0], "timestamp,strategy,market,side,entry_price,exit_price,shares,pnl_usdc,exit_reason,entry_reason,simulated,basket,leg_asset");
         assert_eq!(lines.len(), 4, "two ledger rows and one closed paper row; the open paper row is not a trade yet");
         // The entry reason holds commas, so it is quoted; the real row's last column is empty after it.
-        assert!(lines[1].ends_with("127s to close\","), "real row: simulated column empty\n{}", lines[1]);
-        assert!(lines[2].ends_with(",ghost"), "ghost row labeled\n{}", lines[2]);
+        assert!(lines[1].ends_with("127s to close\",,,"), "real row: simulated and basket columns empty\n{}", lines[1]);
+        assert!(lines[2].ends_with(",ghost,,"), "ghost row labeled\n{}", lines[2]);
         assert!(lines[3].starts_with("20") && lines[3].contains(",Script:sniper_stop_oracle,"), "paper row at its close time under the ledger name\n{}", lines[3]);
-        assert!(lines[3].ends_with(",paper"));
+        assert!(lines[3].ends_with(",paper,,"), "a single paper buy has no basket");
         // The quoted reason survives whole: a comma and quotes inside, doubled quotes outside.
         let expect = format!("\"{}\"", long.replace('"', "\"\""));
         assert!(lines[3].contains(&expect), "{}", lines[3]);
@@ -3593,16 +3597,17 @@ mod export_csv_tests {
         assert!(lines[2].contains(",exit with a break,"), "{}", lines[2]);
     }
 
-    /// [E125] Without paper rows the file is the old one plus the label column.
+    /// [E125] Without paper rows the file is the old one plus the label column
+    /// ([E130] and the two basket columns, empty on a trade).
     #[test]
-    fn without_paper_rows_every_row_has_the_eleven_columns() {
+    fn without_paper_rows_every_row_has_the_thirteen_columns() {
         let csv = tradelog_csv(&[trade("Settlement (won — cash settled)", false)], &[]);
         let lines: Vec<&str> = csv.lines().collect();
         assert_eq!(lines.len(), 2);
         // The reason fields are quoted (commas inside), so count columns outside quotes.
         let cols = |l: &str| { let mut n = 1; let mut q = false; for c in l.chars() { match c { '"' => q = !q, ',' if !q => n += 1, _ => {} } } n };
-        assert_eq!(cols(lines[0]), 11);
-        assert_eq!(cols(lines[1]), 11, "{}", lines[1]);
+        assert_eq!(cols(lines[0]), 13);
+        assert_eq!(cols(lines[1]), 13, "{}", lines[1]);
     }
 
     #[test]

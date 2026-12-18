@@ -157,6 +157,12 @@ fn load_source(src: &Path) -> R<Source> {
     if manifest.api_version.unwrap_or(1) > bundle::API_VERSION {
         problems.push(format!("needs script API level {}; this tool provides {}", manifest.api_version.unwrap_or(1), bundle::API_VERSION));
     }
+    let needed = store::needed_api_level(&manifest, &source);
+    if manifest.api_version.unwrap_or(1) < needed {
+        problems.push(format!(
+            "this viper uses script API level {needed} (a `watch` entry, a returned `basket`, or ctx.peers, ctx.watch, ctx.watch_status, ctx.basket, ctx.asset or ctx.squadron_id); set \"api_version\": {needed} in manifest.json so older engines refuse it instead of running it blind"
+        ));
+    }
     if let Err(p) = store::check_for_save(&manifest, &source) { problems.extend(p); }
     // The folder layout is `.../<publisher>/<name>/`.
     let folder = src.file_name().and_then(|f| f.to_str()).unwrap_or("");

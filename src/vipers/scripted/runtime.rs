@@ -46,6 +46,8 @@ pub enum Action {
     Sell { price: Decimal, reason: Option<String> },
     /// Rest (or move) the position's take-profit at `price`.
     TakeProfit { price: Decimal },
+    /// [E130] Buy 2 to 4 legs on different markets as one position.
+    Basket { legs: Vec<super::basket::LegSpec>, reason: Option<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,8 +201,12 @@ fn as_map(out: Dynamic, f: &str) -> Result<Option<Map>, String> {
 pub fn parse_entry(out: Dynamic) -> Result<Action, String> {
     let Some(m) = as_map(out, "entry")? else { return Ok(Action::Hold(None)) };
     if let Some(h) = hold_of(&m) { return Ok(h); }
+    if let Some(b) = m.get("basket") {
+        if m.contains_key("buy") { return Err("entry() returned both 'buy' and 'basket'".into()); }
+        return Ok(Action::Basket { legs: super::basket::parse(b)?, reason: reason_of(&m) });
+    }
     let Some(side) = m.get("buy") else {
-        return Err("entry() returned a map with neither 'hold' nor 'buy'".into());
+        return Err("entry() returned a map with neither 'hold', 'buy' nor 'basket'".into());
     };
     let side = match side.to_string().to_ascii_lowercase().as_str() {
         "yes" => Side::Yes,
@@ -314,7 +320,7 @@ mod tests {
             ("#{ buy: \"maybe\", price: 0.4, shares: 5 }", "\"yes\" or \"no\""),
             ("#{ buy: \"yes\", shares: 5 }", "needs 'price'"),
             ("#{ buy: \"yes\", price: \"cheap\", shares: 5 }", "must be a number"),
-            ("#{ foo: 1 }", "neither 'hold' nor 'buy'"),
+            ("#{ foo: 1 }", "neither 'hold', 'buy' nor 'basket'"),
             ("42", "must return ()"),
         ] {
             let ast = compile(&format!("fn entry(ctx) {{ {src} }} fn exit(ctx, pos) {{ () }}")).unwrap();

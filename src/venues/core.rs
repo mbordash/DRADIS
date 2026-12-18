@@ -1273,4 +1273,12 @@ pub struct LadderListing {
     /// subscription when the oracle is not available.
     pub yes_mid: Option<f64>,
     pub volume: f64,
+    /// [E130 baskets] What a position on this rung is settled and ordered by:
+    /// the venue's `condition_id` convention (the Kalshi ticker, the
+    /// Polymarket International condition id, empty on Polymarket US, which
+    /// resolves by token), the market's name for the ledger, and whether it
+    /// is a neg-risk market (Polymarket International order signing).
+    pub condition_id: String,
+    pub market_name: String,
+    pub is_neg_risk: bool,
 }

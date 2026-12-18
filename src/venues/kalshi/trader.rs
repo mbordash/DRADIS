@@ -2635,6 +2635,13 @@ async fn trade_one_market(
         // [E130] This tick's markets, for other squadrons' scripts.
         crate::vipers::scripted::peers::publish(&ctx);
 
+        // [E130] Once per process per database: legs a restart left `sending`.
+        if let Some(p) = &pool {
+            if crate::vipers::scripted::basket_exec::recovery_due(&scope.shard) {
+                let v: Arc<dyn crate::venues::core::Execution> = venue.clone();
+                crate::vipers::scripted::basket_exec::recover(v, p, &scope).await;
+            }
+        }
         let eval = match evaluate_strategies(&strategies, &ctx).await {
             Ok(e) => e,
             Err(e) => { warn!("Kalshi strategy evaluation error: {e}"); continue; }
@@ -2690,6 +2697,14 @@ async fn trade_one_market(
                     }
                 }
             }
+            // [E130] A live basket passed the gates: sent off the tick by the
+            // shared executor, so no other viper's exits wait on its legs.
+            if let StrategySignal::Basket(b) = &signal {
+                let v: Arc<dyn crate::venues::core::Execution> = venue.clone();
+                tokio::spawn(crate::vipers::scripted::basket_exec::run(v, (**b).clone(), pool.clone(), scope.clone()));
+                acted = true;
+                continue;
+            }
             if dispatch_signal(&squadron_id, venue.as_ref(), &pool, &scope, &positions, &lifecycle, &strategy_name, status_scope, &signal, starting, dyn_cfg.exit_retry_cooldown_secs_floored()).await {
                 acted = true;
             } else if signal.opens_exposure() {
@@ -2706,6 +2721,7 @@ async fn trade_one_market(
 /// entry or it fills nothing, so it neither blocks the script's own retry nor
 /// holds the cap against other squadrons until it expires.
 fn release_entry_reservations(squadron_id: &str, strategy_name: &str, signal: &StrategySignal) {
+    crate::vipers::scripted::adapter::release_basket(signal);
     for t in signal.tokens_opened() {
         crate::vipers::scripted::adapter::release_reservation(strategy_name, squadron_id, t.as_str());
     }
@@ -3179,6 +3195,13 @@ async fn dispatch_signal(
     exit_pace_secs: u64,
 ) -> bool {
     match signal {
+        // [E130] Unreachable: the loop sends a basket through the shared
+        // executor before it calls this.
+        StrategySignal::Basket(b) => {
+            warn!("📜 [{strategy_name}] live basket {} reached the single-order dispatcher; not sent", b.id);
+            crate::vipers::scripted::basket_exec::end(&b.script, &b.id);
+            false
+        }
         StrategySignal::Entry { params, pair_params: Some(pp) } => {
             if params.ghost_mode {
                 info!("👻 [{strategy_name}] ghost entry pair: {} + {}", params.token_id, pp.token_id);
@@ -3726,6 +3749,21 @@ async fn dispatch_single(
     side: Side,
     starting: Decimal,
 ) -> Option<Fill> {
+    // [E130] A live basket's leg is a row with no guard: a buy on its market,
+    // either side, would share that row or be netted into it.
+    if matches!(side, Side::Buy) {
+        let (ticker, is_yes) = super::split_market_id(params.token_id.as_str());
+        let other = leg_id(&ticker, !is_yes);
+        match db::basket_claims_tokens(&[params.token_id.as_str(), other.as_str()]).await {
+            Ok(false) => {}
+            Ok(true) => {
+                crate::helpers::viper_status::report_buy_refused(status_scope, strategy_name, "a live basket holds a leg on this market");
+                debug!("[{strategy_name}] buy on {} refused: a live basket holds a leg on this market", params.token_id);
+                return None;
+            }
+            Err(e) => { warn!("[{strategy_name}] buy on {} refused: could not check for basket legs ({e})", params.token_id); return None; }
+        }
+    }
     if params.ghost_mode {
         info!("👻 [{strategy_name}] ghost {side:?}: {} @ {:.4} × {:.2}",
             params.token_id, params.price, params.shares);

@@ -240,11 +240,12 @@ function ManifestForm({ draft, setDraft, disabled }: { draft: Draft; setDraft: (
         <label className={labelCls} htmlFor="viper-desc">Description</label>
         <input id="viper-desc" className={inputCls} value={m.description ?? ''} disabled={disabled}
                onChange={(e) => set({ description: e.target.value })} />
-        {/* [E114] The manifest's api_version, read-only: every DRADIS so far provides
-            level 1, so there is nothing to choose yet; the line exists so the field
-            is visible here and not only in the manifest file or the import panel. */}
+        {/* [E114] The manifest's api_version, read-only: the engine stamps level 2 on
+            save when the viper needs it (E130), so there is nothing to choose; the
+            line exists so the field is visible here and not only in the manifest
+            file or the import panel. */}
         <p className="mt-1 text-[10px] font-mono text-gray-500"
-           title="The script API level this viper's manifest declares (api_version). Every DRADIS release so far provides level 1. A viper that needs a higher level than the engine provides is refused at import, with both levels named.">
+           title="The script API level this viper's manifest declares (api_version). Level 2 adds watched markets, baskets and ctx.peers, ctx.asset and ctx.squadron_id; it is set when you save a viper that uses them. A viper that needs a higher level than the engine provides is refused at import, with both levels named.">
           Script API level {m.api_version ?? 1}
         </p>
       </div>
@@ -443,6 +444,8 @@ function SettingsPanel({ name, manifest, cfg, instanceGhost, paperCount, paperPn
   const [error, setError] = useState<string | null>(null);
   const enabled = cfg.enabled ?? true;
   const live = cfg.live ?? false;
+  const basketsLive = cfg.baskets_live ?? false;
+  const repair = cfg.basket_repair ?? 'flatten';
 
   // Keyed on content, not object identity: the list and config refresh in the
   // background, and a new object with the same values must not wipe what the
@@ -533,6 +536,29 @@ function SettingsPanel({ name, manifest, cfg, instanceGhost, paperCount, paperPn
       : instanceGhost
         ? `${manifest.display_name} is set to live. The instance is in simulation, so it still paper-trades.`
         : `${manifest.display_name} is live: it sends real orders from the next tick.`);
+  };
+
+  // [E130] Live baskets: real multi-leg orders, so their own switch.
+  const setBasketsLive = async (on: boolean) => {
+    if (on) {
+      const ok = await confirm({
+        title: `Send ${manifest.display_name}'s baskets live?`,
+        tone: 'danger',
+        confirmLabel: 'Baskets live',
+        body: (
+          <div className="space-y-2 text-xs font-mono text-gray-300">
+            <p>While the viper is Live, a basket it returns is sent as real orders, <span className="text-gray-100">one leg at a time</span>, thinnest ask first. No venue offers an all-or-none order across markets.</p>
+            <p>If a later leg fills nothing, the legs already bought are {repair === 'flatten' ? 'sold back at the bid, within the viper\u2019s sell-slippage cap: a small loss instead of a one-sided position' : 'kept to settlement and flagged on the card: a one-sided position'}. The first leg may fill only part; that sets the size of every later leg, which must then fill in full.</p>
+            <p>The basket&apos;s whole cost, plus the fees to sell every leg back, counts against the cap before the first leg goes out.</p>
+            <p className="text-gray-500">Paper baskets fill every leg at once; live ones will do worse than the paper record when legs move between orders.</p>
+          </div>
+        ),
+      });
+      if (!ok) return;
+    }
+    await patch({ baskets_live: on }, on
+      ? `${manifest.display_name}'s baskets go live while the viper is Live.`
+      : `${manifest.display_name}'s baskets are back on paper.`);
   };
 
   const capChanged = cap !== num(cfg.max_exposure_usdc);
@@ -626,6 +652,33 @@ function SettingsPanel({ name, manifest, cfg, instanceGhost, paperCount, paperPn
               : 'Paper: trades in its own ledger. Nothing reaches the venue.'}
           </p>
         </div>
+      </div>
+
+      {/* [E130] Baskets: only for a script that returns `basket:`. */}
+      <div className={`card p-3 border space-y-2 ${basketsLive && live ? 'border-red-500/40' : 'border-[#1e1e32]'}`}>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-mono text-gray-200">Baskets</span>
+          <div className="flex items-center gap-2">
+            <label className="text-[10px] font-mono text-gray-500" htmlFor="basket-repair"
+                   title="What a live basket does with the legs already bought when a later leg fills nothing.">If a leg fails</label>
+            <select id="basket-repair" className="bg-[#0f0f1a] border border-[#2a2a40] rounded px-1 py-0.5 text-[11px] font-mono text-gray-200"
+                    value={repair} disabled={busy}
+                    onChange={(e) => patch({ basket_repair: e.target.value as 'flatten' | 'hold' },
+                      e.target.value === 'flatten' ? 'Failed baskets sell their filled legs back.' : 'Failed baskets keep their filled legs to settlement.')}>
+              <option value="flatten">sell the filled legs</option>
+              <option value="hold">keep the filled legs</option>
+            </select>
+            <button className={basketsLive ? btnDanger : btnPlain} disabled={busy} aria-pressed={basketsLive}
+                    onClick={() => setBasketsLive(!basketsLive)}>{basketsLive ? 'Live' : 'Paper'}</button>
+          </div>
+        </div>
+        <p className="text-[10px] font-mono text-gray-500">
+          For a script that returns <code>basket:</code>. {basketsLive
+            ? live
+              ? 'Baskets are sent as real orders, leg by leg, thinnest ask first.'
+              : 'Baskets live, but the viper is on paper: baskets stay on paper until Live is on.'
+            : 'Baskets paper-trade, even while the viper is Live on single buys.'}
+        </p>
       </div>
 
       <div className="card p-3 border border-[#1e1e32] space-y-3">
@@ -962,7 +1015,15 @@ function PaperPanel({ name }: { name: string }) {
                 <tr key={r.id} className="border-t border-[#1e1e32] align-top">
                   <td className="py-1 pr-3 whitespace-nowrap">{new Date(r.opened_at).toLocaleString()}</td>
                   <td className="pr-3">{r.market}</td>
-                  <td className="pr-3">{r.side}</td>
+                  <td className="pr-3">
+                    {r.side}
+                    {/* [E130] A basket leg: the summary above counts the basket once. */}
+                    {r.basket_id != null && (
+                      <span className="ml-1 text-[10px] text-sky-300" title={`Leg ${(r.leg_index ?? 0) + 1} of basket ${r.basket_id}. The basket is one position: the summary counts it once, and its P&L is the sum of its legs.`}>
+                        basket leg {(r.leg_index ?? 0) + 1}
+                      </span>
+                    )}
+                  </td>
                   <td className="pr-3">{Number(r.entry_price).toFixed(2)}</td>
                   <td className="pr-3">{Number(r.shares)}</td>
                   <td className="pr-3">{r.exit_price === null ? (r.closed_at ? '—' : 'open') : Number(r.exit_price).toFixed(2)}</td>
@@ -1000,6 +1061,7 @@ function ReferencePanel() {
         <table className="w-full"><tbody>
           {row('entry(ctx) → ()', 'or #{ hold: "why" }: sit out; the reason shows on the viper card')}
           {row('entry(ctx) → #{ buy: … }', '#{ buy: "yes"|"no", price, shares, take_profit?, reason? }: a taker buy, limited to 2¢ over the ask')}
+          {row('entry(ctx) → #{ basket: … }', '#{ basket: [ #{ market, side, price, shares }, … ], reason? }: 2 to 4 legs bought as one position and held to settlement (no exit() or take_profit on a leg); market is "self", "peer:<squadron>:<hourly|window|ultra>" or "watch:<name>:<strike>"; every leg is priced on the engine\u2019s own book and the whole basket is refused if one leg cannot be bought as asked (no ask, thin ask, over the cap); paper fills every leg at once, a live basket is sent leg by leg')}
           {row('exit(ctx, pos) → ()', 'hold the position')}
           {row('exit(ctx, pos) → #{ sell: … }', '#{ sell: price, reason? }: a taker sale at or under the bid, never more than 2¢ under it')}
           {row('exit(ctx, pos) → #{ take_profit: p }', 'set or move the take-profit; the engine sells as a taker when the bid reaches it')}
@@ -1027,6 +1089,7 @@ function ReferencePanel() {
           {row('tide_coherence, tradfi_velocity, vix_proxy', 'macro signals (BTC, US hours)')}
           {row('sports', '#{ yes, no } each #{ consensus, num_books, dispersion, odds_age_secs, secs_to_start, league }; () until the sports ledger matches the market')}
           {row('signals', 'one entry per scripted raptor by name (Build a Raptor): its published fields plus feed_age_secs, or () while that raptor has no fresh, healthy, in-budget sample; test ctx.signals.name == () first')}
+          {row('basket', 'the basket this viper holds on this squadron: #{ id, cost, opened_secs_ago, legs: [ #{ market_name, side, shares, avg_entry, secs_to_close } ] } (the legs not yet settled), or () when it holds none; built only for scripts that mention basket')}
           {row('peers', 'every squadron’s markets (this one’s included), read only, by squadron id: ctx.peers["eth-open"].ultra.yes.ask; roles hourly, window, ultra, each with secs_to_close and book_age_ms (ms since the venue sent that book); () when the squadron is quiet for 3 s, the role is not flown or has closed, and for a bid or ask nobody is quoting; built only for scripts that mention peers; orders still go only to this squadron’s market')}
           {row('watch, watch_status', 'the markets the manifest watches, by name: a strike_ladder is #{ close_secs, close_ts, listed, rungs: [ #{ strike, book_age_ms, yes: #{ bid, ask, bid_depth, ask_depth } } ], fit: #{ center, sigma, n, max_resid_z } }, or () while it is listed, missing on this venue or failed; watch_status.<name> is "ready" or why')}
           {row('collateral, day_pnl', 'the account')}

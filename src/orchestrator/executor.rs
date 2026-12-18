@@ -58,6 +58,7 @@ fn hold_entry_for_pause(ctx: &StrategyContext, strategy_name: &str, signal: &Str
     for t in signal.tokens_opened() {
         crate::vipers::scripted::adapter::release_reservation(strategy_name, &ctx.squadron_id, t.as_str());
     }
+    crate::vipers::scripted::adapter::release_basket(signal);
     crate::helpers::viper_status::record_idle(
         &ctx.crypto_filter, strategy_name, crate::helpers::venue_status::PAUSED_REASON);
     debug!("⏸️ {} entry held: {}", strategy_name, crate::helpers::venue_status::PAUSED_REASON);
@@ -225,6 +226,7 @@ fn suppress_reentry(
             }
         }
         other if other.tokens_opened().iter().any(blocked) => {
+            crate::vipers::scripted::adapter::release_basket(&other);
             if reentry_log_permitted(strategy_name, "entry") {
                 warn!(
                     "🚫 {strategy_name}: dropping entry into a position being closed this tick \

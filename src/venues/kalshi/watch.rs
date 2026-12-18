@@ -81,6 +81,9 @@ pub async fn hourly_ladder(venue: &KalshiVenue, asset: &str, close: DateTime<Utc
                 book_key: m.ticker.clone(),
                 yes_mid: mid,
                 volume: fp(&m.volume_fp).and_then(|v| rust_decimal::prelude::ToPrimitive::to_f64(&v)).unwrap_or(0.0),
+                condition_id: m.ticker.clone(),
+                market_name: format!("{} above {}", asset.to_uppercase(), strike.normalize()),
+                is_neg_risk: false,
             });
         }
         if resp.cursor.is_empty() || n == 0 {

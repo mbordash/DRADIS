@@ -125,6 +125,64 @@ pub struct CheckedBuy {
 /// The most a taker order's limit may sit past the touch: two ticks.
 pub const MAX_SLIPPAGE: Decimal = rust_decimal_macros::dec!(0.02);
 
+/// [E130] `ctx.basket`: the open basket among `rows` (a viper holds at most
+/// one per squadron), or `()`. `rows` are the open rows, so `legs` and `cost`
+/// are the legs not yet settled: a leg that has settled leaves the list.
+pub fn basket_value(rows: &[PaperRow], now: chrono::DateTime<Utc>) -> rhai::Dynamic {
+    let Some(id) = rows.iter().filter(|r| r.closed_at.is_none()).find_map(|r| r.basket_id.clone()) else {
+        return rhai::Dynamic::UNIT;
+    };
+    let mut legs: Vec<&PaperRow> = rows.iter().filter(|r| r.basket_id.as_deref() == Some(id.as_str())).collect();
+    legs.sort_by_key(|r| r.leg_index.unwrap_or(0));
+    let d = rhai::Dynamic::from_decimal;
+    let arr: rhai::Array = legs.iter().map(|r| {
+        let mut m = rhai::Map::new();
+        m.insert("market_name".into(), r.market.clone().into());
+        m.insert("side".into(), r.side.to_ascii_lowercase().into());
+        m.insert("shares".into(), d(r.shares));
+        m.insert("avg_entry".into(), d(r.entry_price));
+        m.insert("secs_to_close".into(), r.close_time.map_or(rhai::Dynamic::UNIT, |t| rhai::Dynamic::from_int((t - now).num_seconds())));
+        rhai::Dynamic::from_map(m)
+    }).collect();
+    let mut m = rhai::Map::new();
+    m.insert("id".into(), id.into());
+    m.insert("cost".into(), d(legs.iter().map(|r| r.cost()).sum()));
+    m.insert("opened_secs_ago".into(), rhai::Dynamic::from_int(legs.first().map_or(0, |r| (now - r.opened_at).num_seconds())));
+    m.insert("legs".into(), rhai::Dynamic::from_array(arr));
+    rhai::Dynamic::from_map(m)
+}
+
+/// [E130] A live basket's legs as rows `basket_value` reads, per (squadron,
+/// script), refreshed at most every two seconds from `open_positions`.
+type LiveBaskets = HashMap<(String, String), (std::time::Instant, Vec<PaperRow>)>;
+
+fn live_baskets() -> &'static std::sync::Mutex<LiveBaskets> {
+    static L: std::sync::OnceLock<std::sync::Mutex<LiveBaskets>> = std::sync::OnceLock::new();
+    L.get_or_init(Default::default)
+}
+
+async fn refresh_live_basket(strategy: &str, script: &str, squadron: &str) {
+    let key = (squadron.to_string(), script.to_string());
+    if live_baskets().lock().unwrap_or_else(|p| p.into_inner()).get(&key).is_some_and(|(at, _)| at.elapsed().as_secs() < 2) {
+        return;
+    }
+    let rows = crate::helpers::db::live_basket_rows(strategy, squadron).await.into_iter()
+        .map(|(token, market, side, px, n, fee, ts, basket, leg)| PaperRow {
+            id: 0, script: script.to_string(), squadron_id: squadron.to_string(), condition_id: String::new(),
+            token_id: token, market, side, opened_at: chrono::DateTime::parse_from_rfc3339(&ts).map(|t| t.with_timezone(&Utc)).unwrap_or_else(|_| Utc::now()),
+            close_time: None, entry_price: px.parse().unwrap_or_default(), shares: n.parse().unwrap_or_default(),
+            entry_fee: fee.and_then(|f| f.parse().ok()).unwrap_or_default(), take_profit: None, entry_reason: String::new(),
+            script_hash: String::new(), closed_at: None, exit_price: None, exit_fee: None, exit_reason: None, close_hash: None,
+            pnl: None, basket_id: Some(basket), leg_index: Some(leg), leg_asset: None, leg_book_age_ms: None,
+        }).collect();
+    live_baskets().lock().unwrap_or_else(|p| p.into_inner()).insert(key, (std::time::Instant::now(), rows));
+}
+
+fn live_basket_cached(squadron: &str, script: &str) -> Vec<PaperRow> {
+    live_baskets().lock().unwrap_or_else(|p| p.into_inner())
+        .get(&(squadron.to_string(), script.to_string())).map(|(_, r)| r.clone()).unwrap_or_default()
+}
+
 /// Everything about a buy the adapter decides, with the book and the viper's
 /// budget as plain values so it can be checked without a squadron.
 #[allow(clippy::too_many_arguments)]
@@ -411,9 +469,30 @@ pub fn reserve_entry(
         reserved += *c;
         if q == squadron { reserved_here += *c; }
     }
+    // [E130] A basket of this script still being sent holds its whole cost.
+    if let Some((_, q, c)) = super::basket_exec::in_flight(script) {
+        reserved += c;
+        if q == squadron { reserved_here += c; }
+    }
     entry_fits(exposure, exposure_here, reserved, reserved_here, cost, max_exposure, max_here)?;
     r.insert(me, (cost, std::time::Instant::now()));
     Ok(())
+}
+
+/// [E130] A live basket leg inside its market's last this-many seconds is
+/// refused: a failed basket needs a market still trading to sell back into.
+pub const BASKET_MIN_SECS_TO_CLOSE: i64 = 120;
+
+/// [E130] After a basket's rows are written: a reservation for its cost that
+/// lapses on its own in [`RESERVATION_SECS`], bridging the exposure cache.
+pub fn hold_after_basket(script: &str, squadron: &str, id: &str, cost: Decimal) {
+    let mut r = reservations().lock().unwrap_or_else(|p| p.into_inner());
+    r.insert((script.to_string(), squadron.to_string(), format!("basket:{id}")), (cost, std::time::Instant::now()));
+}
+
+/// [E130] A loop dropped a basket at its gates: free the in-flight slot.
+pub fn release_basket(signal: &StrategySignal) {
+    if let StrategySignal::Basket(b) = signal { super::basket_exec::end(&b.script, &b.id); }
 }
 
 /// [E102b] Free a script entry's reservation: the venue loop dropped it or it
@@ -541,6 +620,9 @@ impl ScriptedStrategy {
             // position map, so the map alone would let the cap multiply by the
             // number of loops. `open_positions` is written by every loop; the
             // larger of the two counts an entry still in flight as well.
+            if store::get(&self.script).is_some_and(|s| s.source.contains("basket")) {
+                refresh_live_basket(&self.name, &self.script, &ctx.squadron_id).await;
+            }
             let here = self.order_positions(ctx, true).await;
             let in_map: Decimal = here.iter().map(|(_, p)| p.avg_entry * p.shares + p.entry_fee).sum();
             let (db_total, mut landed) = db_exposure_landed(&self.name).await;
@@ -655,6 +737,9 @@ impl ScriptedStrategy {
                 return StrategySignal::NoSignal;
             }
         };
+        if let Action::Basket { legs, reason } = action {
+            return self.basket_entry(ctx, &live, legs, reason, (exposure, exposure_here, held), pool.as_ref()).await;
+        }
         let (side, price, shares, tp, why) = match action {
             Action::Hold(r) => {
                 self.reason(ctx, r.as_deref().unwrap_or("holding"));
@@ -736,7 +821,7 @@ impl ScriptedStrategy {
                 close_time: ctx.market.market_close_time, entry_price: b.price, shares: b.shares,
                 entry_fee: b.fee, take_profit: b.take_profit, entry_reason: why.clone(),
                 script_hash: live.script.hash.clone(), closed_at: None, exit_price: None,
-                exit_fee: None, exit_reason: None, close_hash: None, pnl: None,
+                exit_fee: None, exit_reason: None, close_hash: None, pnl: None, basket_id: None, leg_index: None, leg_asset: None, leg_book_age_ms: None,
             };
             match paper::insert(&pool, &asset, &r).await {
                 Some(id) => {
@@ -769,6 +854,176 @@ impl ScriptedStrategy {
         }
     }
 
+    /// [E130] A basket from `entry()`: every leg priced against the engine's
+    /// books and checked, then all legs written at once or none.
+    async fn basket_entry(&self, ctx: &StrategyContext, live: &Live, legs: Vec<super::basket::LegSpec>,
+                          reason: Option<String>, (exposure, exposure_here, held): (Decimal, Decimal, Option<Side>),
+                          pool: Option<&sqlx::SqlitePool>) -> StrategySignal {
+        if crate::helpers::venue_status::paused() {
+            self.reason(ctx, crate::helpers::venue_status::PAUSED_REASON);
+            return StrategySignal::NoSignal;
+        }
+        // [E130] Baskets go live only with their own switch: a viper live on
+        // single buys keeps its baskets on paper until `baskets_live` is on.
+        let paper = live.mode == Mode::Paper || !live.cfg.baskets_live;
+        if !paper {
+            return self.live_basket(ctx, live, legs, reason).await;
+        }
+        // A live viper's holdings were read from the order path; its paper
+        // baskets are checked against its paper ledger.
+        let (exposure, exposure_here, held) = if live.mode == Mode::Paper {
+            (exposure, exposure_here, held)
+        } else {
+            match self.holdings(ctx, true).await {
+                Some((e, h, s, _)) => (e, h, s),
+                None => { self.reason(ctx, "no database for the paper ledger"); return StrategySignal::NoSignal; }
+            }
+        };
+        let Some(pool) = pool else { return StrategySignal::NoSignal };
+        // One open basket per viper per squadron: a script that returns its
+        // basket every tick holds quietly while it has one.
+        let open = paper::cached_open(pool, &ctx.squadron_id, &self.script).await;
+        if let Some(b) = open.iter().find_map(|r| r.basket_id.clone()) {
+            self.reason(ctx, &format!("already holds basket {b}"));
+            return StrategySignal::NoSignal;
+        }
+        // A single position already held on the viper's own market: a `self`
+        // leg would box it or double it.
+        if let Some(h) = held.filter(|_| legs.iter().any(|l| l.market == super::basket::LegRef::Own)) {
+            self.reason(ctx, &format!("already holds {} on this market; a basket's self leg would add to it", h.as_str().to_uppercase()));
+            return StrategySignal::NoSignal;
+        }
+        let now = Utc::now();
+        let budget = super::basket::Budget { paper, exposure, max_exposure: live.max_exposure, collateral: None };
+        let priced = match super::basket::price(ctx, &legs, &live.script.manifest.watch, &budget, now) {
+            Ok(p) => p,
+            Err(r) => {
+                let r = format!("basket refused: {r}");
+                viper_status::report_buy_refused(&ctx.crypto_filter, &self.name, &r);
+                if throttle_ok(&format!("{}#basket-refused#{}", self.script, ctx.squadron_id), 300) {
+                    warn!("📜 [{}] {r}{}", self.name, cap_hint(&r, live));
+                }
+                return StrategySignal::NoSignal;
+            }
+        };
+        // Counted once, as one entry, against the viper's cap and this
+        // squadron's share of it.
+        let cost = super::basket::cost(&priced);
+        if let Err(r) = entry_fits(exposure, exposure_here, Decimal::ZERO, Decimal::ZERO, cost, live.max_exposure, live.cfg.max_exposure_here_usdc) {
+            let r = format!("basket refused: {r}");
+            viper_status::report_buy_refused(&ctx.crypto_filter, &self.name, &r);
+            return StrategySignal::NoSignal;
+        }
+        let why = reason.unwrap_or_else(|| "script basket".into());
+        let id = super::basket::new_id(&self.script, &ctx.squadron_id, now);
+        let own_asset = Self::asset(ctx).to_lowercase();
+        let rows: Vec<PaperRow> = priced.iter().enumerate().map(|(i, l)| PaperRow {
+            id: 0, script: self.script.clone(), squadron_id: ctx.squadron_id.clone(),
+            condition_id: l.quote.condition_id.clone(), token_id: l.quote.token.as_str().to_string(),
+            market: l.quote.market_name.clone(), side: l.spec.side.as_str().to_uppercase(), opened_at: now,
+            close_time: l.quote.close, entry_price: l.buy.price, shares: l.buy.shares, entry_fee: l.buy.fee,
+            take_profit: None, entry_reason: why.clone(), script_hash: live.script.hash.clone(),
+            closed_at: None, exit_price: None, exit_fee: None, exit_reason: None, close_hash: None, pnl: None,
+            basket_id: Some(id.clone()), leg_index: Some(i as i64),
+            leg_asset: (l.quote.asset.to_lowercase() != own_asset).then(|| l.quote.asset.to_lowercase()),
+            leg_book_age_ms: l.quote.book_age_ms,
+        }).collect();
+        let Some(ids) = paper::insert_basket(pool, &Self::asset(ctx), &rows).await else {
+            self.reason(ctx, "paper ledger write failed");
+            return StrategySignal::NoSignal;
+        };
+        for (mut r, rid) in rows.into_iter().zip(ids) {
+            r.id = rid;
+            paper::cache_add(&ctx.squadron_id, &self.script, r);
+        }
+        let legs_text: Vec<String> = priced.iter().map(|l| format!("{} {} @ ${:.3} on {}",
+            l.spec.side.as_str().to_uppercase(), l.buy.shares, l.buy.price, l.quote.market_name)).collect();
+        info!("📜 [{}] PAPER BASKET {id}: {} (cost ${cost:.2}, leg books {}) — {why} [v{}]",
+              self.name, legs_text.join(" + "),
+              super::basket::book_age_spread_ms(&priced).map_or("unstamped".into(), |s| format!("{s} ms apart")),
+              live.script.hash);
+        self.paper_summary(ctx).await;
+        StrategySignal::NoSignal
+    }
+
+    /// [E130] A live basket: checked and priced here, sent by the loop after
+    /// its own entry gates (`basket_exec::run`), never from this tick.
+    async fn live_basket(&self, ctx: &StrategyContext, live: &Live, legs: Vec<super::basket::LegSpec>,
+                         reason: Option<String>) -> StrategySignal {
+        let Mode::Orders { ghost } = live.mode else { return StrategySignal::NoSignal };
+        let refuse = |r: String| {
+            viper_status::report_buy_refused(&ctx.crypto_filter, &self.name, &r);
+            if throttle_ok(&format!("{}#basket-refused#{}", self.script, ctx.squadron_id), 300) {
+                warn!("📜 [{}] {r}{}", self.name, cap_hint(&r, live));
+            }
+            StrategySignal::NoSignal
+        };
+        if !crate::venues::live_baskets_supported() {
+            return refuse(format!("basket refused: live baskets are not available on {} yet; switch this viper's Baskets to Paper", crate::venues::venue_display_name()));
+        }
+        if let Some((b, _, _)) = super::basket_exec::in_flight(&self.script) {
+            self.reason(ctx, &format!("basket {b} is being sent"));
+            return StrategySignal::NoSignal;
+        }
+        match crate::helpers::db::open_basket_for(&self.name, &ctx.squadron_id).await {
+            Ok(Some(b)) => { self.reason(ctx, &format!("already holds basket {b}")); return StrategySignal::NoSignal; }
+            Ok(None) => {}
+            Err(e) => return refuse(format!("basket refused: could not read the open baskets ({e})")),
+        }
+        let now = Utc::now();
+        let (exposure, mut landed) = db_exposure_landed(&self.name).await;
+        let exposure_here = db_exposure_here(&self.name, &ctx.squadron_id).await;
+        let budget = super::basket::Budget { paper: false, exposure, max_exposure: live.max_exposure, collateral: Some(ctx.available_collateral) };
+        let priced = match super::basket::price(ctx, &legs, &live.script.manifest.watch, &budget, now) {
+            Ok(p) => p,
+            Err(r) => return refuse(format!("basket refused: {r}")),
+        };
+        // A venue that nets folds a leg into any position on its market, the
+        // viper's own or another's: refused, on either side.
+        for l in &priced {
+            let tokens = [l.quote.token.as_str(), l.quote.other_token.as_str()];
+            match crate::helpers::db::tokens_in_use(&tokens).await {
+                Ok(false) => {}
+                Ok(true) => return refuse(format!("basket refused: a position is already open on {} (any viper, either side)", l.quote.market_name)),
+                Err(e) => return refuse(format!("basket refused: could not check {} for open positions ({e})", l.quote.market_name)),
+            }
+            // Time to repair: a leg inside its market's last two minutes is
+            // refused, so a failed basket can still sell what it bought.
+            if l.quote.close.is_none_or(|c| (c - now).num_seconds() < BASKET_MIN_SECS_TO_CLOSE) {
+                return refuse(format!("basket refused: {} closes within {BASKET_MIN_SECS_TO_CLOSE}s (or has no known close), too late to repair a failed basket", l.quote.market_name));
+            }
+        }
+        // The whole basket, entry fees and the taker fee of selling every leg
+        // back, against the cap before the first leg goes out.
+        let cost = super::basket::cost(&priced)
+            + priced.iter().map(|l| crate::venues::taker_fee_per_share(l.buy.price) * l.buy.shares).sum::<Decimal>();
+        let id = super::basket::new_id(&self.script, &ctx.squadron_id, now);
+        let key = format!("basket:{id}");
+        landed.remove(&(ctx.squadron_id.clone(), key.clone()));
+        if let Err(r) = reserve_entry(&self.script, &ctx.squadron_id, &key, &landed, exposure, exposure_here, cost,
+                                      live.max_exposure, live.cfg.max_exposure_here_usdc) {
+            return refuse(format!("basket refused: {r}"));
+        }
+        // The in-flight slot carries the reservation from here (the 15 s one
+        // could expire while a repair still runs); taken before the short one
+        // is let go, so the cost is never held by neither.
+        if !super::basket_exec::begin(&self.script, &id, &ctx.squadron_id, cost) {
+            release_reservation(&self.name, &ctx.squadron_id, &key);
+            self.reason(ctx, "another basket of this viper is being sent");
+            return StrategySignal::NoSignal;
+        }
+        release_reservation(&self.name, &ctx.squadron_id, &key);
+        let why = reason.unwrap_or_else(|| "script basket".into());
+        let legs_text: Vec<String> = priced.iter().map(|l| format!("{} {} @ ${:.3} on {}",
+            l.spec.side.as_str().to_uppercase(), l.buy.shares, l.buy.price, l.quote.market_name)).collect();
+        info!("📜 [{}] {}BASKET {id}: {} (up to ${cost:.2} with exit fees) — {why} [v{}]",
+              self.name, if ghost { "👻 GHOST " } else { "LIVE " }, legs_text.join(" + "), live.script.hash);
+        StrategySignal::Basket(Box::new(crate::state::BasketOrder {
+            id, script: self.script.clone(), squadron_id: ctx.squadron_id.clone(), legs: priced,
+            repair: live.cfg.basket_repair, slippage: live.script.manifest.max_sell_slippage, ghost, reason: why, reserved: cost,
+        }))
+    }
+
     fn context(&self, ctx: &StrategyContext, live: &Live, exposure: Decimal) -> rhai::Map {
         self.context_as(ctx, live, exposure, !matches!(live.mode, Mode::Orders { ghost: false }))
     }
@@ -790,6 +1045,17 @@ impl ScriptedStrategy {
             let peers = super::peers::ctx_value();
             reads.insert("peers".into(), super::reads::peers_summary(&peers));
             map.insert("peers".into(), peers);
+        }
+        // [E130] The basket this viper holds on this squadron, or `()`.
+        if live.script.source.contains("basket") {
+            // A viper whose baskets go live reads its live basket (rows in
+            // `open_positions`, refreshed by `holdings`); otherwise its paper one.
+            let rows = if live.mode != Mode::Paper && live.cfg.baskets_live {
+                live_basket_cached(&ctx.squadron_id, &self.script)
+            } else {
+                paper::cached_for(&ctx.squadron_id, &self.script)
+            };
+            map.insert("basket".into(), basket_value(&rows, Utc::now()));
         }
         // [E130] The markets this viper declared under `watch`, each a value
         // or `()`, with `ctx.watch_status.<name>` saying which and why.
@@ -879,6 +1145,9 @@ impl ScriptedStrategy {
         let Some(pool) = crate::helpers::db::pool_for(&Self::asset(ctx)) else { return };
         let now = Utc::now();
         for r in paper::cached_open(&pool, &ctx.squadron_id, &self.script).await {
+            // [E130] A basket is held to settlement as one position: no
+            // exit() and no take-profit on a single leg.
+            if r.basket_id.is_some() { continue; }
             let Some((side, m, snap)) = Self::resolve(full, &r.token_id) else { continue };
             let (bid, _) = Self::bid_fee(m, snap, side);
             let decided = if r.take_profit.is_some_and(|tp| bid > Decimal::ZERO && bid >= tp) {
@@ -1119,6 +1388,8 @@ pub fn dry_run(squadron: &str, script: &str, source: Option<&str>,
     }
     let exposure: Decimal = paper::cached_all(script).iter().map(PaperRow::cost).sum();
     ctx.insert("exposure".into(), rhai::Dynamic::from_decimal(exposure));
+    // [E130] This viper's own basket, not whichever script ticked last.
+    ctx.insert("basket".into(), basket_value(&paper::cached_for(squadron, script), Utc::now()));
     let last = store::LastContext { at: last.at, ctx };
     let mut st = store::state_copy(squadron, script);
     let t = std::time::Instant::now();
@@ -1130,6 +1401,7 @@ pub fn dry_run(squadron: &str, script: &str, source: Option<&str>,
     let market = last.ctx.get("market_name").map(|m| m.to_string()).unwrap_or_default();
     let now = Utc::now();
     let exits: Vec<serde_json::Value> = paper::cached_for(squadron, script).into_iter()
+        .filter(|r| r.basket_id.is_none())
         .filter(|r| r.market == market)
         .map(|r| {
             let pv = PosView {
@@ -1149,7 +1421,7 @@ pub fn dry_run(squadron: &str, script: &str, source: Option<&str>,
         "entry": show(entry),
         "exits": exits,
         "micros": micros,
-        "note": "evaluated against a copy of the viper's state; nothing was sent. The adapter's exposure, size and price checks still apply on a real tick.",
+        "note": "evaluated against a copy of the viper's state; nothing was sent. The adapter's exposure, size and price checks still apply on a real tick; a basket's legs are priced and checked only on a real tick, and a refusal shows on the viper card.",
     }))
 }
 
@@ -1782,6 +2054,7 @@ mod tests {
         let rungs: Vec<crate::venues::core::LadderListing> = (0..6).map(|i| crate::venues::core::LadderListing {
             strike: Decimal::from(99_800 + 100 * i), yes_token: MarketId::new(&format!("{asset}-r{i}#yes")),
             no_token: MarketId::new(&format!("{asset}-r{i}#no")), book_key: format!("{asset}-r{i}"), yes_mid: None, volume: 0.0,
+            condition_id: format!("{asset}-r{i}"), market_name: format!("{asset} r{i}"), is_neg_risk: false,
         }).collect();
         let now = Utc::now();
         // Not across an hour boundary: the ladder inserted below must be the
@@ -1807,6 +2080,154 @@ mod tests {
         let w = &row.reads.as_ref().expect("reads")["watch"][0];
         assert_eq!((w["status"].as_str(), w["streamed"].as_i64(), w["quoted"].as_i64()), (Some("ready"), Some(4), Some(4)), "{w}");
         assert_eq!(w["fit"]["n"].as_i64(), Some(4));
+    }
+
+    /// [E130] A paper basket on the viper's own market and a peer's: both
+    /// legs written at once under one id, counted once, never sold leg by
+    /// leg, never holding the squadron's rotation, and a second basket
+    /// refused while the first is open.
+    #[tokio::test]
+    async fn a_paper_basket_buys_its_legs_together_and_holds_them_as_one() {
+        let asset = "basketself";
+        let pool = pool(asset).await;
+        let peer = ctx("basketpeer", DynamicConfig::default());
+        crate::vipers::scripted::peers::publish(&peer);
+        store::insert_hidden_for_test(manifest(asset, dec!(20)), "fn entry(ctx) { \
+            #{ basket: [ #{ market: \"self\", side: \"yes\", price: 0.42, shares: 5 }, \
+                         #{ market: \"peer:basketpeer-open:hourly\", side: \"no\", price: 0.59, shares: 5 } ], \
+               reason: `pair, holding ${ctx.basket}` } } \
+            fn exit(ctx, pos) { #{ sell: 0.01, reason: \"must not run on a leg\" } }");
+        let strat = ScriptedStrategy::new(asset);
+        let c = ctx(asset, DynamicConfig::default());
+        strat.evaluate_entry(&c).await.unwrap();
+        let rows = paper::open_rows(&pool, &c.squadron_id, asset).await;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let id = rows[0].basket_id.clone().expect("a basket id");
+        assert!(rows.iter().all(|r| r.basket_id.as_deref() == Some(id.as_str())));
+        let mut legs: Vec<_> = rows.iter().map(|r| (r.leg_index, r.token_id.clone(), r.side.clone(), r.leg_asset.clone())).collect();
+        legs.sort();
+        assert_eq!(legs, vec![
+            (Some(0), "basketself-yes".to_string(), "YES".to_string(), None),
+            (Some(1), "basketpeer-no".to_string(), "NO".to_string(), Some("basketpeer".to_string())),
+        ]);
+        assert!(rows.iter().all(|r| r.entry_reason.starts_with("pair, holding")), "the script saw no basket before it had one");
+
+        strat.evaluate_entry(&c).await.unwrap();
+        let status = serde_json::to_string(&viper_status::snapshot(Some(asset))).unwrap();
+        assert!(status.contains("already holds basket"), "{status}");
+        assert_eq!(paper::open_rows(&pool, &c.squadron_id, asset).await.len(), 2, "no second basket");
+
+        strat.evaluate_exit(&c).await.unwrap();
+        assert_eq!(paper::open_rows(&pool, &c.squadron_id, asset).await.len(), 2, "exit() never sells a leg");
+        assert!(!paper::holds_open(&c.squadron_id, Utc::now()), "a basket does not hold the squadron's rotation");
+        let s = paper::summary(&pool, asset).await;
+        assert_eq!((s.open, s.closed), (1, 0), "one basket is one open position");
+
+        // The script sees what it holds.
+        let v = basket_value(&paper::cached_for(&c.squadron_id, asset), Utc::now()).cast::<rhai::Map>();
+        assert_eq!(v["id"].clone().into_string().unwrap(), id);
+        assert_eq!(v["legs"].clone().cast::<rhai::Array>().len(), 2);
+    }
+
+    /// [E130] A basket's legs settle one by one at their own close; the basket
+    /// scores once every leg has, as the sum of its legs.
+    #[tokio::test]
+    async fn a_basket_scores_once_its_last_leg_settles() {
+        let asset = "basketsettle";
+        let pool = pool(asset).await;
+        store::insert_hidden_for_test(manifest(asset, dec!(20)), E2E);
+        let strat = ScriptedStrategy::new(asset);
+        let c = ctx(asset, DynamicConfig::default());
+        let now = Utc::now();
+        let leg = |i: i64, token: &str, close: chrono::DateTime<Utc>| PaperRow {
+            id: 0, script: asset.into(), squadron_id: c.squadron_id.clone(), condition_id: format!("{token}-c"),
+            token_id: token.into(), market: token.into(), side: "YES".into(), opened_at: now - chrono::Duration::minutes(30),
+            close_time: Some(close), entry_price: dec!(0.40), shares: dec!(5), entry_fee: dec!(0.05), take_profit: None,
+            entry_reason: "t".into(), script_hash: "h".into(), closed_at: None, exit_price: None, exit_fee: None,
+            exit_reason: None, close_hash: None, pnl: None, basket_id: Some("b-test".into()), leg_index: Some(i),
+            leg_asset: None, leg_book_age_ms: Some(10),
+        };
+        let early = now - chrono::Duration::minutes(5);
+        let late = now + chrono::Duration::minutes(30);
+        paper::insert_basket(&pool, asset, &[leg(0, "bs-a", early), leg(1, "bs-b", late)]).await.unwrap();
+        paper::set_resolution_for_test("bs-a", dec!(1));
+        strat.evaluate_exit(&c).await.unwrap();
+        let s = paper::summary(&pool, asset).await;
+        assert_eq!((s.open, s.closed, s.scored), (1, 0, 0), "one leg settled, the basket is still open");
+        let page = paper::window_page(&pool, &paper::PaperWindowFilter::default(), None, 1).await;
+        assert_eq!(page.len(), 2, "a page never splits a basket");
+        // The second leg's close passes and it settles at 0.
+        sqlx::query("UPDATE script_paper SET close_time = ? WHERE token_id = 'bs-b'").bind(early.to_rfc3339()).execute(&pool).await.unwrap();
+        paper::cache_remove(&c.squadron_id, asset, 0);
+        let mut b = paper::open_rows(&pool, &c.squadron_id, asset).await;
+        assert_eq!(b.len(), 1);
+        let mut r = b.remove(0);
+        paper::cache_remove(&c.squadron_id, asset, r.id);
+        r.close_time = Some(early);
+        paper::cache_add(&c.squadron_id, asset, r);
+        paper::set_resolution_for_test("bs-b", dec!(0));
+        strat.evaluate_exit(&c).await.unwrap();
+        let s = paper::summary(&pool, asset).await;
+        assert_eq!((s.open, s.closed, s.scored, s.wins), (0, 1, 1, 1));
+        // (1 - 0.40) * 5 - 0.05 + (0 - 0.40) * 5 - 0.05
+        assert_eq!(s.pnl, dec!(0.90));
+        let t = paper::window_totals(&pool, &paper::PaperWindowFilter::default()).await;
+        assert_eq!((t.closed, t.wins, t.open), (1, 1, 0));
+    }
+
+    /// [E130] Ladder legs from a declared watch, YES at the rung's ask and NO
+    /// off its YES bid, and the refusals that keep a basket whole.
+    #[tokio::test]
+    async fn watch_legs_price_off_the_rung_and_a_bad_leg_refuses_the_basket() {
+        use crate::vipers::scripted::basket::{price, Budget, LegSpec, LegRef};
+        use crate::vipers::scripted::runtime::Side;
+        let asset = "basketwatch";
+        let now = Utc::now();
+        if crate::vipers::scripted::watch::next_hour_close(now) - now < chrono::Duration::seconds(5) {
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        }
+        let now = Utc::now();
+        let rungs: Vec<crate::venues::core::LadderListing> = (0..3).map(|i| crate::venues::core::LadderListing {
+            strike: Decimal::from(99_900 + 100 * i), yes_token: MarketId::new(&format!("{asset}-r{i}#yes")),
+            no_token: MarketId::new(&format!("{asset}-r{i}#no")), book_key: format!("{asset}-r{i}"), yes_mid: None, volume: 0.0,
+            condition_id: format!("{asset}-r{i}"), market_name: format!("{asset} above {}", 99_900 + 100 * i), is_neg_risk: false,
+        }).collect();
+        crate::helpers::book_clock::note(&format!("{asset}-r0"), now,
+            crate::helpers::book_tape::Top { bid: dec!(0.60), bid_sz: dec!(40), ask: dec!(0.62), ask_sz: dec!(30) });
+        crate::helpers::book_clock::note(&format!("{asset}-r1"), now - chrono::Duration::seconds(30),
+            crate::helpers::book_tape::Top { bid: dec!(0.45), bid_sz: dec!(40), ask: dec!(0.47), ask_sz: dec!(30) });
+        crate::helpers::book_clock::note(&format!("{asset}-r2"), now,
+            crate::helpers::book_tape::Top { bid: dec!(0), bid_sz: dec!(0), ask: dec!(0.30), ask_sz: dec!(3) });
+        crate::vipers::scripted::watch::insert_ready_for_test(asset, crate::vipers::scripted::watch::next_hour_close(now), rungs);
+        let watch = vec![crate::vipers::scripted::manifest::WatchSpec { name: "ladder".into(), kind: "strike_ladder".into(), near_money: 12 }];
+        let c = ctx(asset, DynamicConfig::default());
+        let budget = Budget { paper: true, exposure: Decimal::ZERO, max_exposure: dec!(20), collateral: None };
+        let leg = |m: &str, side: Side, price: Decimal, shares: Decimal| LegSpec {
+            market: LegRef::parse(m).unwrap(), label: m.into(), side, price, shares,
+        };
+        let ok = price(&c, &[leg("self", Side::Yes, dec!(0.42), dec!(5)), leg("watch:ladder:99900", Side::No, dec!(0.40), dec!(5))],
+                       &watch, &budget, Utc::now()).unwrap();
+        assert_eq!(ok[1].quote.ask, dec!(0.40), "NO at 1 - the YES bid 0.60");
+        assert_eq!(ok[1].quote.token.as_str(), "basketwatch-r0#no");
+        assert_eq!(ok[1].quote.condition_id, "basketwatch-r0");
+        let yes = price(&c, &[leg("self", Side::No, dec!(0.59), dec!(5)), leg("watch:ladder:99900.00", Side::Yes, dec!(0.62), dec!(5))],
+                        &watch, &budget, Utc::now()).unwrap();
+        assert_eq!(yes[1].quote.ask, dec!(0.62), "a strike matches however it is written");
+        let refused = |legs: &[LegSpec]| price(&c, legs, &watch, &budget, Utc::now()).unwrap_err();
+        let quiet = price(&c, &[leg("self", Side::Yes, dec!(0.42), dec!(5)), leg("watch:ladder:100000", Side::Yes, dec!(0.47), dec!(5))],
+                          &watch, &budget, Utc::now()).unwrap();
+        assert!(quiet[1].quote.book_age_ms.is_some_and(|a| a >= 30_000), "a quiet book is priced, its age recorded");
+        assert!(refused(&[leg("self", Side::Yes, dec!(0.42), dec!(5)), leg("watch:ladder:100100", Side::No, dec!(0.99), dec!(5))]).contains("no NO ask"),
+                "an empty YES bid is no NO ask, not a NO at $1");
+        assert!(refused(&[leg("self", Side::Yes, dec!(0.42), dec!(5)), leg("watch:ladder:100100", Side::Yes, dec!(0.30), dec!(5))]).contains("shows only"),
+                "a leg is refused, not cut, when the ask is shallower than asked");
+        assert!(refused(&[leg("self", Side::Yes, dec!(0.42), dec!(5)), leg("self", Side::No, dec!(0.59), dec!(5))]).contains("two legs on one market"));
+        assert!(refused(&[leg("self", Side::Yes, dec!(0.42), dec!(5)), leg("watch:other:99900", Side::Yes, dec!(0.62), dec!(5))]).contains("no watch named"));
+        assert!(refused(&[leg("self", Side::Yes, dec!(0.42), dec!(5)), leg("peer:nobody-open:hourly", Side::Yes, dec!(0.5), dec!(5))]).contains("no squadron"));
+        assert!(refused(&[leg("self", Side::Yes, dec!(0.30), dec!(5)), leg("watch:ladder:99900", Side::No, dec!(0.40), dec!(5))]).contains("below the YES ask"));
+        let tight = Budget { max_exposure: dec!(3), ..budget };
+        assert!(price(&c, &[leg("self", Side::Yes, dec!(0.42), dec!(5)), leg("watch:ladder:99900", Side::No, dec!(0.40), dec!(5))],
+                      &watch, &tight, Utc::now()).unwrap_err().contains("exposure cap"), "the cap counts the legs together");
     }
 
     /// [B95] A feed that has not printed yet (oracle 0 after a start, or while

@@ -91,6 +91,14 @@ struct RoleView {
     book_at: Option<DateTime<Utc>>,
     yes: SideView,
     no: SideView,
+    /// [E130 baskets] What a basket leg on this market is ordered and settled
+    /// by. Internal: never rendered into `ctx.peers`.
+    condition_id: String,
+    yes_token: crate::venues::core::MarketId,
+    no_token: crate::venues::core::MarketId,
+    yes_fee_bps: u32,
+    no_fee_bps: u32,
+    is_neg_risk: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +134,12 @@ fn role(m: &MarketConfig, s: &MarketSnapshot, whole_book: bool) -> Option<RoleVi
         book_at: crate::helpers::book_clock::last_for_tokens(m.yes_token.as_str(), m.no_token.as_str()),
         yes: SideView { bid: s.yes_bid, ask: s.yes_ask, bid_depth: s.yes_bid_depth, ask_depth: s.yes_ask_depth, obi: s.yes_obi(whole_book) },
         no: SideView { bid: s.no_bid, ask: s.no_ask, bid_depth: s.no_bid_depth, ask_depth: s.no_ask_depth, obi: s.no_obi(whole_book) },
+        condition_id: m.condition_id.clone(),
+        yes_token: m.yes_token.clone(),
+        no_token: m.no_token.clone(),
+        yes_fee_bps: m.yes_fee_bps,
+        no_fee_bps: m.no_fee_bps,
+        is_neg_risk: m.is_neg_risk,
     })
 }
 
@@ -250,6 +264,64 @@ pub fn ctx_value() -> Dynamic {
     Dynamic::from_map(out)
 }
 
+/// [E130 baskets] A basket leg on `squadron`'s `role` market (`hourly`,
+/// `window` or `ultra`), read under the same rules as `ctx.peers`: a squadron
+/// silent past [`PEER_MAX_AGE_MS`], a role it does not fly, a closed market,
+/// or a side nobody is selling is an error saying which.
+pub fn leg_quote(squadron: &str, role_name: &str, side: super::runtime::Side, now: DateTime<Utc>)
+    -> Result<super::basket::LegQuote, String>
+{
+    let p = {
+        let map = match peers().read() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        map.get(squadron).cloned()
+    };
+    let Some(p) = p else { return Err(format!("no squadron '{squadron}' in ctx.peers")) };
+    if (now - p.published).num_milliseconds() > PEER_MAX_AGE_MS {
+        return Err(format!("squadron '{squadron}' has not published for over {} s", PEER_MAX_AGE_MS / 1000));
+    }
+    let r = match role_name {
+        "hourly" => p.hourly.as_ref(),
+        "window" => p.window.as_ref(),
+        "ultra" => p.ultra.as_ref(),
+        other => return Err(format!("'{other}' is not a peer role (hourly, window or ultra)")),
+    };
+    let Some(r) = r else { return Err(format!("squadron '{squadron}' has no {role_name} market")) };
+    if r.close.is_some_and(|t| t <= now) {
+        return Err(format!("{} has closed", r.market_name));
+    }
+    // A 15-minute market lists before its window opens; it is not trading yet.
+    if let (Some(close), Some(w)) = (r.close, r.window_secs) {
+        if w > 0 && now < close - chrono::Duration::seconds(w) {
+            return Err(format!("{}'s window has not opened", r.market_name));
+        }
+    }
+    let (sv, token, other_token, fee_bps) = match side {
+        super::runtime::Side::Yes => (&r.yes, r.yes_token.clone(), r.no_token.clone(), r.yes_fee_bps),
+        super::runtime::Side::No => (&r.no, r.no_token.clone(), r.yes_token.clone(), r.no_fee_bps),
+    };
+    let no_ask = sv.ask >= Decimal::ONE && sv.ask_depth <= Decimal::ZERO;
+    if no_ask || sv.ask <= Decimal::ZERO || sv.ask >= Decimal::ONE {
+        return Err(format!("no {} ask on {}", side.as_str().to_uppercase(), r.market_name));
+    }
+    Ok(super::basket::LegQuote {
+        asset: p.asset.clone(),
+        market_name: r.market_name.clone(),
+        condition_id: r.condition_id.clone(),
+        token,
+        other_token,
+        fee_bps,
+        is_neg_risk: r.is_neg_risk,
+        market_key: r.yes_token.as_str().to_string(),
+        close: r.close,
+        ask: sv.ask,
+        ask_depth: sv.ask_depth,
+        book_age_ms: r.book_at.map(|t| (now - t).num_milliseconds().max(0)),
+    })
+}
+
 /// Does a script read `ctx.peers`? Only those get it built (a plain substring
 /// test: a mention in a comment just costs the build).
 pub fn reads_peers(source: &str) -> bool {
@@ -288,6 +360,8 @@ mod tests {
         RoleView {
             market_name: "ETH 15m".into(), strike: Some(dec!(3000)), close: None, window_secs: Some(900),
             book_at: None, yes: side(dec!(0.47), dec!(0.49)), no: side(dec!(0.51), dec!(0.53)),
+            condition_id: "eth-15m".into(), yes_token: crate::venues::core::MarketId::new("eth-15m#yes"),
+            no_token: crate::venues::core::MarketId::new("eth-15m#no"), yes_fee_bps: 0, no_fee_bps: 0, is_neg_risk: false,
         }
     }
 

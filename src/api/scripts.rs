@@ -219,7 +219,9 @@ impl PaperTradeOut {
     /// File a ledger row by venue, class and underlying, as the Trade Log
     /// wants it; `loops` is `store::running_loops()`, read once per request.
     pub(crate) fn from_row(row: paper::PaperRow, loops: &[store::RunningLoop]) -> Self {
-        let underlying = paper_underlying(&row.squadron_id, &row.market);
+        // [E130] A basket leg on another coin's market files under that coin.
+        let underlying = row.leg_asset.as_deref().and_then(crate::helpers::coins::by_slug).map(|c| c.slug)
+            .or_else(|| paper_underlying(&row.squadron_id, &row.market));
         let class = loops.iter().find(|l| l.squadron == row.squadron_id).map(|l| l.class.clone())
             .or_else(|| underlying.map(|_| "crypto".to_string()));
         PaperTradeOut { venue: crate::venues::ledger_venue(), market_class: class, underlying, row }
@@ -490,10 +492,12 @@ async fn import(State(st): State<ApiState>, Json(b): Json<ImportBody>) -> Respon
     // rows are written now but Kalshi and Polymarket US squadrons re-read
     // theirs every ~30 s, so until then they find no entry and fall back to
     // the global one (`DynamicConfig::custom_viper`), not to the default "on".
+    // [E130] Baskets go back to paper with Live: new code that adds a basket
+    // must not send it live the moment Live is switched on again.
     let switches = if exists {
-        serde_json::json!({ "custom_vipers": { &name: { "live": false } } })
+        serde_json::json!({ "custom_vipers": { &name: { "live": false, "baskets_live": false } } })
     } else {
-        serde_json::json!({ "custom_vipers": { &name: { "enabled": false, "live": false } } })
+        serde_json::json!({ "custom_vipers": { &name: { "enabled": false, "live": false, "baskets_live": false } } })
     };
     if let Err(e) = crate::api::server::apply_global_patch(&st, &switches.to_string(), true).await {
         return bad(StatusCode::INTERNAL_SERVER_ERROR, vec![format!("could not set the imported viper's switches: {e}")]);

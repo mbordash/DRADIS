@@ -1948,6 +1948,14 @@ impl Squadron {
                         };
 
                         match signal {
+                            // [E130] Live baskets on this venue need its own
+                            // ownership fixes first (reconcile skip, per-token
+                            // balance, owning-asset rows); until they land the
+                            // adapter does not send one here.
+                            StrategySignal::Basket(b) => {
+                                warn!("📜 [{sn}] live basket {} not sent: live baskets are not available on this venue yet", b.id);
+                                continue;
+                            }
                             // ════════════════════ EXIT ════════════════════
                             StrategySignal::Exit { params, reason, exit_pair } => {
                                 if let Some(lt) = last_exit_attempt_time.get(&sn) {

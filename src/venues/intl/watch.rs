@@ -83,6 +83,12 @@ pub(crate) fn ladder_from_event(event: &serde_json::Value, close: DateTime<Utc>)
             book_key: tokens[yes].clone(),
             yes_mid,
             volume: num(m.get("volume")).unwrap_or(0.0),
+            // Settlement asks Gamma by condition id: a rung without one could
+            // never be scored, so it is not listed.
+            condition_id: m.get("conditionId").and_then(|c| c.as_str()).filter(|c| !c.is_empty())?.to_string(),
+            market_name: m.get("question").and_then(|q| q.as_str()).map(str::to_string)
+                .unwrap_or_else(|| format!("above {strike}")),
+            is_neg_risk: flag(m, "negRisk", false),
         })
     }).collect()
 }
@@ -141,17 +147,22 @@ mod tests {
     fn rungs_come_from_the_strike_titles_and_token_pairs() {
         let close = DateTime::parse_from_rfc3339("2026-12-18T03:00:00Z").unwrap().with_timezone(&Utc);
         let event = serde_json::json!({ "endDate": "2026-12-18T03:00:00Z", "markets": [
-            { "groupItemTitle": "47,200", "clobTokenIds": "[\"111\", \"222\"]", "outcomes": "[\"Yes\", \"No\"]", "bestBid": 0.10, "bestAsk": 0.12, "closed": false },
-            { "groupItemTitle": "47,000", "clobTokenIds": "[\"333\", \"444\"]", "closed": false },
+            { "groupItemTitle": "47,200", "clobTokenIds": "[\"111\", \"222\"]", "outcomes": "[\"Yes\", \"No\"]", "bestBid": 0.10, "bestAsk": 0.12, "closed": false, "conditionId": "0xc1", "question": "Bitcoin above 47,200?", "negRisk": true },
+            { "groupItemTitle": "47,000", "clobTokenIds": "[\"333\", \"444\"]", "closed": false, "conditionId": "0xc2" },
+            { "groupItemTitle": "47,100", "clobTokenIds": "[\"335\", \"446\"]", "closed": false },
             { "groupItemTitle": "46,800", "clobTokenIds": "[\"555\", \"666\"]", "closed": true },
             { "groupItemTitle": "46,600", "clobTokenIds": "[\"999\", \"000\"]", "acceptingOrders": false },
             { "groupItemTitle": "Other", "clobTokenIds": "[\"777\", \"888\"]", "closed": false },
-            { "groupItemTitle": "46,400", "clobTokenIds": "[\"121\", \"343\"]", "outcomes": "[\"No\", \"Yes\"]" },
+            { "groupItemTitle": "46,400", "clobTokenIds": "[\"121\", \"343\"]", "outcomes": "[\"No\", \"Yes\"]", "conditionId": "0xc3" },
         ]});
         assert!(ladder_from_event(&event, close + chrono::Duration::hours(1)).is_empty(), "another hour's event is refused");
         let rungs = ladder_from_event(&event, close);
         assert_eq!(rungs.len(), 3);
         assert_eq!((rungs[2].book_key.as_str(), rungs[2].no_token.as_str()), ("343", "121"), "YES read from outcomes");
+        // [E130 baskets] A rung carries what settles it; one without a
+        // condition id (47,100) could never be scored and is left out.
+        assert_eq!((rungs[0].condition_id.as_str(), rungs[0].market_name.as_str(), rungs[0].is_neg_risk), ("0xc1", "Bitcoin above 47,200?", true));
+        assert_eq!((rungs[1].condition_id.as_str(), rungs[1].is_neg_risk), ("0xc2", false));
         assert_eq!(rungs[0].strike, Decimal::from(47200));
         assert_eq!(rungs[0].book_key, "111");
         assert_eq!(rungs[0].no_token.as_str(), "222");

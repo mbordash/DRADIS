@@ -68,6 +68,14 @@ pub struct PaperRow {
     pub exit_reason: Option<String>,
     pub close_hash: Option<String>,
     pub pnl: Option<Decimal>,
+    /// [E130] The basket this row is a leg of, and its place in it; `None`
+    /// on a single buy.
+    pub basket_id: Option<String>,
+    pub leg_index: Option<i64>,
+    /// [E130] The coin of the leg's own market, when it differs from the
+    /// squadron's (an ETH leg of a basket decided on btc-open).
+    pub leg_asset: Option<String>,
+    pub leg_book_age_ms: Option<i64>,
 }
 
 impl PaperRow {
@@ -103,6 +111,10 @@ fn row(r: &sqlx::sqlite::SqliteRow) -> PaperRow {
         exit_reason: r.get("exit_reason"),
         close_hash: r.get("close_hash"),
         pnl: r.get::<Option<f64>, _>("pnl").map(dec),
+        basket_id: r.try_get("basket_id").ok().flatten(),
+        leg_index: r.try_get("leg_index").ok().flatten(),
+        leg_asset: r.try_get("leg_asset").ok().flatten(),
+        leg_book_age_ms: r.try_get("leg_book_age_ms").ok().flatten(),
     }
 }
 
@@ -117,6 +129,30 @@ pub async fn insert(pool: &SqlitePool, asset: &str, r: &PaperRow) -> Option<i64>
     .bind(r.close_time.map(|t| t.to_rfc3339())).bind(f(r.entry_price)).bind(f(r.shares))
     .bind(f(r.entry_fee)).bind(r.take_profit.map(f)).bind(&r.entry_reason).bind(&r.script_hash)
     .execute(pool).await.ok().map(|x| x.last_insert_rowid())
+}
+
+/// [E130] Write every leg of a basket, or none: one transaction. Returns the
+/// row ids in leg order.
+pub async fn insert_basket(pool: &SqlitePool, asset: &str, legs: &[PaperRow]) -> Option<Vec<i64>> {
+    let mut tx = pool.begin().await.ok()?;
+    let mut ids = Vec::with_capacity(legs.len());
+    for r in legs {
+        let id = sqlx::query(
+            "INSERT INTO script_paper (script, asset, squadron_id, condition_id, token_id, market, side,
+                opened_at, close_time, entry_price, shares, entry_fee, take_profit, entry_reason, script_hash,
+                basket_id, leg_index, leg_asset, leg_book_age_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        .bind(&r.script).bind(asset.to_lowercase()).bind(&r.squadron_id).bind(&r.condition_id)
+        .bind(&r.token_id).bind(&r.market).bind(&r.side).bind(r.opened_at.to_rfc3339())
+        .bind(r.close_time.map(|t| t.to_rfc3339())).bind(f(r.entry_price)).bind(f(r.shares))
+        .bind(f(r.entry_fee)).bind(r.take_profit.map(f)).bind(&r.entry_reason).bind(&r.script_hash)
+        .bind(&r.basket_id).bind(r.leg_index).bind(&r.leg_asset).bind(r.leg_book_age_ms)
+        .execute(&mut *tx).await.ok()?.last_insert_rowid();
+        ids.push(id);
+    }
+    tx.commit().await.ok()?;
+    Some(ids)
 }
 
 pub async fn close(pool: &SqlitePool, id: i64, exit_price: Decimal, exit_fee: Decimal,
@@ -141,11 +177,23 @@ pub async fn open_rows(pool: &SqlitePool, squadron: &str, script: &str) -> Vec<P
         .fetch_all(pool).await.unwrap_or_default().iter().map(row).collect()
 }
 
+/// [E130] Add the legs a row limit cut off from any basket among `rows`
+/// (newest first by id, so only the oldest basket can be cut).
+async fn complete_baskets(pool: &SqlitePool, mut rows: Vec<PaperRow>) -> Vec<PaperRow> {
+    let Some(b) = rows.last().and_then(|r| r.basket_id.clone()) else { return rows };
+    let have: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    let rest = sqlx::query("SELECT * FROM script_paper WHERE basket_id = ? ORDER BY id DESC")
+        .bind(&b).fetch_all(pool).await.unwrap_or_default();
+    rows.extend(rest.iter().map(row).filter(|r| !have.contains(&r.id)));
+    rows
+}
+
 /// The most recent rows of one script, newest first, for the page.
 pub async fn recent(pool: &SqlitePool, script: &str, limit: i64) -> Vec<PaperRow> {
-    sqlx::query("SELECT * FROM script_paper WHERE script = ? ORDER BY id DESC LIMIT ?")
+    let rows = sqlx::query("SELECT * FROM script_paper WHERE script = ? ORDER BY id DESC LIMIT ?")
         .bind(script).bind(limit.clamp(1, 1000))
-        .fetch_all(pool).await.unwrap_or_default().iter().map(row).collect()
+        .fetch_all(pool).await.unwrap_or_default().iter().map(row).collect();
+    complete_baskets(pool, rows).await
 }
 
 /// The most recent rows of every script, deleted ones included, newest first,
@@ -162,12 +210,20 @@ pub async fn recent_all(pool: &SqlitePool, limit: i64) -> Vec<PaperRow> {
 /// one out of view within a day, and it looked as if a deploy had lost its
 /// paper trades. Nothing was lost; the ledger keeps every row.
 pub async fn recent_where(pool: &SqlitePool, script: Option<&str>, asset: Option<&str>, per_window: i64) -> Vec<PaperRow> {
+    // [E130] Plus every leg of a basket the window cut, so a basket is never
+    // served in part.
     sqlx::query(
-        "SELECT * FROM (
-            SELECT *, ROW_NUMBER() OVER (PARTITION BY script, asset ORDER BY id DESC) AS rn
-              FROM script_paper
-             WHERE (?1 IS NULL OR script = ?1) AND (?2 IS NULL OR asset = ?2)
-         ) WHERE rn <= ?3 ORDER BY id DESC"
+        "WITH picked AS (
+            SELECT id, basket_id FROM (
+                SELECT id, basket_id, ROW_NUMBER() OVER (PARTITION BY script, asset ORDER BY id DESC) AS rn
+                  FROM script_paper
+                 WHERE (?1 IS NULL OR script = ?1) AND (?2 IS NULL OR asset = ?2)
+             ) WHERE rn <= ?3
+         )
+         SELECT * FROM script_paper
+          WHERE id IN (SELECT id FROM picked)
+             OR basket_id IN (SELECT basket_id FROM picked WHERE basket_id IS NOT NULL)
+          ORDER BY id DESC"
     )
         .bind(script).bind(asset).bind(per_window.clamp(1, 1000))
         .fetch_all(pool).await.unwrap_or_default().iter().map(row).collect()
@@ -202,7 +258,18 @@ pub struct PaperWindowFilter<'a> {
     pub side: Option<&'a str>,
 }
 
-const PAPER_SORT_TS: &str = "COALESCE(closed_at, opened_at)";
+/// A row's instant. [E130] A basket's legs all file under the basket's open,
+/// so a basket whose legs close at different times stays on one page.
+const PAPER_SORT_TS: &str = "CASE WHEN basket_id IS NOT NULL THEN opened_at ELSE COALESCE(closed_at, opened_at) END";
+
+/// [E130] The ledger with each basket folded into one position: open while
+/// any leg is open, its P&L the sum of its legs once every leg is closed and
+/// scored (NULL while any leg is open or unscored), its fees the legs' fees.
+/// A single buy is its own position, exactly as before.
+const POSITIONS: &str = "SELECT MAX(closed_at IS NULL) AS is_open,
+        CASE WHEN SUM(closed_at IS NULL) = 0 AND SUM(pnl IS NULL) = 0 THEN SUM(pnl) END AS pnl,
+        SUM(entry_fee + COALESCE(exit_fee, 0.0)) AS fees
+   FROM script_paper WHERE {where} GROUP BY COALESCE(basket_id, 'row-' || id)";
 
 impl PaperWindowFilter<'_> {
     fn clause(&self) -> (String, Vec<crate::helpers::db::SqlBind>) {
@@ -218,7 +285,12 @@ impl PaperWindowFilter<'_> {
                 binds.extend(names.iter().map(|n| SqlBind::S(n.clone())));
             }
         }
-        if let Some(side) = self.side { sql.push("UPPER(side) = ?".into()); binds.push(SqlBind::S(side.to_ascii_uppercase())); }
+        // [E130] A basket has no one side: filtered by side, its legs would
+        // score a YES+NO basket on one leg. A side filter leaves baskets out.
+        if let Some(side) = self.side {
+            sql.push("UPPER(side) = ? AND basket_id IS NULL".into());
+            binds.push(SqlBind::S(side.to_ascii_uppercase()));
+        }
         (sql.join(" AND "), binds)
     }
 }
@@ -232,8 +304,17 @@ pub async fn window_page(pool: &SqlitePool, f: &PaperWindowFilter<'_>, before: O
     if let Some(b) = before { where_sql.push_str(&format!(" AND {PAPER_SORT_TS} < ?")); binds.push(SqlBind::S(b.into())); }
     binds.push(SqlBind::I(limit.max(1)));
     let sql = format!("SELECT *, {PAPER_SORT_TS} AS sort_ts FROM script_paper WHERE {where_sql} ORDER BY sort_ts DESC, id DESC LIMIT ?");
-    bind_all(sqlx::query(&sql), &binds).fetch_all(pool).await.unwrap_or_default()
-        .iter().map(|r| (r.get::<String, _>("sort_ts"), row(r))).collect()
+    let mut page: Vec<(String, PaperRow)> = bind_all(sqlx::query(&sql), &binds).fetch_all(pool).await.unwrap_or_default()
+        .iter().map(|r| (r.get::<String, _>("sort_ts"), row(r))).collect();
+    // [E130] The next page starts strictly before the last instant, so a
+    // basket cut by the limit would lose its other legs: finish it here.
+    if let Some(b) = page.last().and_then(|(_, r)| r.basket_id.clone()) {
+        let have: Vec<i64> = page.iter().map(|(_, r)| r.id).collect();
+        let rest = sqlx::query(&format!("SELECT *, {PAPER_SORT_TS} AS sort_ts FROM script_paper WHERE basket_id = ? ORDER BY id DESC"))
+            .bind(&b).fetch_all(pool).await.unwrap_or_default();
+        page.extend(rest.iter().map(|r| (r.get::<String, _>("sort_ts"), row(r))).filter(|(_, r)| !have.contains(&r.id)));
+    }
+    page
 }
 
 /// [E112] Totals over every paper row in the window.
@@ -258,11 +339,12 @@ impl PaperWindowTotals {
 pub async fn window_totals(pool: &SqlitePool, f: &PaperWindowFilter<'_>) -> PaperWindowTotals {
     use crate::helpers::db::bind_all;
     let (where_sql, binds) = f.clause();
+    let positions = POSITIONS.replace("{where}", &where_sql);
     let sql = format!(
-        "SELECT COALESCE(SUM(closed_at IS NOT NULL), 0),
+        "SELECT COALESCE(SUM(is_open = 0), 0),
                 COALESCE(SUM(pnl > 0), 0), COALESCE(SUM(pnl < 0), 0),
-                COALESCE(SUM(pnl), 0.0), COALESCE(SUM(closed_at IS NULL), 0)
-           FROM script_paper WHERE {where_sql}");
+                COALESCE(SUM(pnl), 0.0), COALESCE(SUM(is_open), 0)
+           FROM ({positions})");
     match bind_all(sqlx::query(&sql), &binds).fetch_one(pool).await {
         Ok(r) => PaperWindowTotals {
             closed: r.try_get::<i64, _>(0).unwrap_or(0),
@@ -295,11 +377,12 @@ pub struct Summary {
 }
 
 pub async fn summary(pool: &SqlitePool, script: &str) -> Summary {
-    let r = sqlx::query(
-        "SELECT SUM(closed_at IS NULL), SUM(closed_at IS NOT NULL), SUM(pnl IS NOT NULL),
-                SUM(pnl > 0), COALESCE(SUM(pnl), 0.0), COALESCE(SUM(CASE WHEN pnl IS NOT NULL THEN entry_fee + COALESCE(exit_fee, 0.0) END), 0.0)
-           FROM script_paper WHERE script = ?"
-    ).bind(script).fetch_one(pool).await;
+    let positions = POSITIONS.replace("{where}", "script = ?");
+    let r = sqlx::query(&format!(
+        "SELECT SUM(is_open), SUM(is_open = 0), SUM(pnl IS NOT NULL),
+                SUM(pnl > 0), COALESCE(SUM(pnl), 0.0), COALESCE(SUM(CASE WHEN pnl IS NOT NULL THEN fees END), 0.0)
+           FROM ({positions})"
+    )).bind(script).fetch_one(pool).await;
     match r {
         Ok(r) => Summary {
             open: r.get::<Option<i64>, _>(0).unwrap_or(0),
@@ -373,6 +456,10 @@ pub fn holds_open(squadron: &str, now: DateTime<Utc>) -> bool {
     lock().iter()
         .filter(|((sq, _), _)| sq == squadron)
         .flat_map(|(_, b)| b.rows.iter())
+        // [E130] A basket leg has no exit to manage before its close, and
+        // its market may close an hour after this squadron's: it settles on
+        // the squadron's later ticks (the id outlives a rotation) instead.
+        .filter(|r| r.basket_id.is_none())
         .any(|r| r.closed_at.is_none() && r.close_time.unwrap_or(r.opened_at + chrono::Duration::hours(24)) > now)
 }
 
@@ -463,7 +550,7 @@ mod tests {
             close_time: close_in_secs.map(|s| now + chrono::Duration::seconds(s)),
             entry_price: dec!(0.55), shares: dec!(5), entry_fee: dec!(0.08), take_profit: Some(dec!(0.65)),
             entry_reason: String::new(), script_hash: "h".into(), closed_at: None, exit_price: None,
-            exit_fee: None, exit_reason: None, close_hash: None, pnl: None,
+            exit_fee: None, exit_reason: None, close_hash: None, pnl: None, basket_id: None, leg_index: None, leg_asset: None, leg_book_age_ms: None,
         }
     }
 

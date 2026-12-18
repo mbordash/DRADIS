@@ -121,8 +121,17 @@ pub struct TradelogPage {
 pub fn merge_page(mut rows: Vec<LogRow>, limit: usize) -> (Vec<LogRow>, Option<String>) {
     rows.sort_by(|a, b| b.sort_ts.cmp(&a.sort_ts).then_with(|| a.kind.cmp(b.kind)));
     let more = rows.len() > limit;
-    rows.truncate(limit);
-    let next = if more { rows.last().map(|r| r.sort_ts.clone()) } else { None };
+    // [E130] A paper basket's legs share one instant and the next page starts
+    // strictly before it, so legs past the cut would be on no page: the page
+    // keeps the whole basket its last row belongs to.
+    let basket = |r: &LogRow| r.row.get("basket_id").and_then(|b| b.as_str()).map(str::to_string);
+    let mut tail: Vec<LogRow> = if more { rows.split_off(limit) } else { Vec::new() };
+    if let Some(b) = rows.last().and_then(basket) {
+        let (legs, rest): (Vec<LogRow>, Vec<LogRow>) = tail.into_iter().partition(|r| basket(r).as_deref() == Some(b.as_str()));
+        rows.extend(legs);
+        tail = rest;
+    }
+    let next = if !tail.is_empty() { rows.last().map(|r| r.sort_ts.clone()) } else { None };
     (rows, next)
 }
 
@@ -208,6 +217,20 @@ mod tests {
 
     fn row(kind: &'static str, ts: &str) -> LogRow {
         LogRow { kind, asset: "kalshi".into(), sort_ts: ts.into(), row: serde_json::json!({}) }
+    }
+
+    /// [E130] A basket's legs share one instant; a page cut between them
+    /// keeps the basket whole instead of losing the legs past the cut.
+    #[test]
+    fn a_page_never_cuts_a_basket() {
+        let leg = |i: i64| LogRow { kind: "paper", asset: "kalshi".into(), sort_ts: "2026-12-18T10:00:00+00:00".into(),
+                                    row: serde_json::json!({ "basket_id": "b-x", "leg_index": i }) };
+        let rows = vec![row("trade", "2026-12-18T11:00:00+00:00"), leg(0), leg(1), leg(2), row("trade", "2026-12-18T09:00:00+00:00")];
+        let (page, next) = merge_page(rows, 2);
+        assert_eq!(page.len(), 4, "the trade and all three legs");
+        assert_eq!(next.as_deref(), Some("2026-12-18T10:00:00+00:00"), "the older trade is on the next page");
+        let (page, next) = merge_page(vec![leg(0), leg(1)], 1);
+        assert_eq!((page.len(), next), (2, None), "nothing older: no cursor");
     }
 
     #[test]

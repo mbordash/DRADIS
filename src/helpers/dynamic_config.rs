@@ -683,6 +683,17 @@ pub struct CustomViperConfig {
     /// a squadron row follows the global row. Entries only: exits keep running.
     #[serde(default)]
     pub schedule: Vec<crate::vipers::scripted::schedule::ScheduleWindow>,
+    /// [E130] Sends a basket the script returns as real orders, leg by leg.
+    /// Off by default, and only while `live` is on too: a viper live on
+    /// single buys keeps its baskets on paper until this is switched on.
+    /// Instance-wide like `live`.
+    #[serde(default)]
+    pub baskets_live: bool,
+    /// [E130] What a live basket does with its filled legs when a later leg
+    /// fails: `flatten` (sell them at the bid within the slippage cap, the
+    /// default) or `hold` (keep them to settlement, flagged). Instance-wide.
+    #[serde(default)]
+    pub basket_repair: crate::vipers::scripted::basket_live::Repair,
 }
 
 fn default_true() -> bool { true }
@@ -736,7 +747,7 @@ fn merge_patch_into(obj: &mut serde_json::Map<String, serde_json::Value>, patch:
 
 impl Default for CustomViperConfig {
     fn default() -> Self {
-        Self { enabled: true, live: false, max_exposure_usdc: None, params: Default::default(), paper_here: false, max_exposure_here_usdc: None, schedule: Vec::new() }
+        Self { enabled: true, live: false, max_exposure_usdc: None, params: Default::default(), paper_here: false, max_exposure_here_usdc: None, schedule: Vec::new(), baskets_live: false, basket_repair: Default::default() }
     }
 }
 
@@ -2466,12 +2477,16 @@ pub fn reconcile_global_semantics(
     // parameter values follow the fan-out like any other squadron setting.
     let mut viper_drift = false;
     for (name, c) in cfg.custom_vipers.iter_mut() {
-        let (live, cap, schedule) = global.custom_vipers.get(name)
-            .map_or((false, None, Vec::new()), |g| (g.live, g.max_exposure_usdc, g.schedule.clone()));
-        if c.live != live || c.max_exposure_usdc != cap || c.schedule != schedule {
+        let (live, cap, schedule, baskets_live, repair) = global.custom_vipers.get(name)
+            .map_or((false, None, Vec::new(), false, Default::default()),
+                    |g| (g.live, g.max_exposure_usdc, g.schedule.clone(), g.baskets_live, g.basket_repair));
+        if c.live != live || c.max_exposure_usdc != cap || c.schedule != schedule
+            || c.baskets_live != baskets_live || c.basket_repair != repair {
             c.live = live;
             c.max_exposure_usdc = cap;
             c.schedule = schedule;
+            c.baskets_live = baskets_live;
+            c.basket_repair = repair;
             viper_drift = true;
         }
     }
@@ -2482,13 +2497,14 @@ pub fn reconcile_global_semantics(
             // instance has Off (the E96 inherited-off loop below would then
             // skip it, since the key exists).
             cfg.custom_vipers.insert(name.clone(), CustomViperConfig {
-                enabled: g.enabled, live: g.live, max_exposure_usdc: g.max_exposure_usdc, schedule: g.schedule.clone(), ..Default::default()
+                enabled: g.enabled, live: g.live, max_exposure_usdc: g.max_exposure_usdc, schedule: g.schedule.clone(),
+                baskets_live: g.baskets_live, basket_repair: g.basket_repair, ..Default::default()
             });
             viper_drift = true;
         }
     }
     if viper_drift {
-        corrected.push("custom_vipers (live, cap, schedule)");
+        corrected.push("custom_vipers (live, cap, schedule, baskets)");
     }
     // [E102a] While a squadron is held every script on it is paper here,
     // whatever path created its entry (a script that went live after the held
@@ -2498,7 +2514,8 @@ pub fn reconcile_global_semantics(
         for c in cfg.custom_vipers.values_mut() { c.paper_here = true; }
         for (name, g) in &global.custom_vipers {
             cfg.custom_vipers.entry(name.clone()).or_insert_with(|| CustomViperConfig {
-                enabled: g.enabled, live: g.live, max_exposure_usdc: g.max_exposure_usdc, schedule: g.schedule.clone(), paper_here: true, ..Default::default()
+                enabled: g.enabled, live: g.live, max_exposure_usdc: g.max_exposure_usdc, schedule: g.schedule.clone(), paper_here: true,
+                baskets_live: g.baskets_live, basket_repair: g.basket_repair, ..Default::default()
             });
         }
     }
@@ -2508,7 +2525,7 @@ pub fn reconcile_global_semantics(
     let mut inherited = false;
     for (name, g) in &global.custom_vipers {
         if !g.enabled && !cfg.custom_vipers.contains_key(name) {
-            cfg.custom_vipers.insert(name.clone(), CustomViperConfig { enabled: false, live: g.live, max_exposure_usdc: g.max_exposure_usdc, schedule: g.schedule.clone(), ..Default::default() });
+            cfg.custom_vipers.insert(name.clone(), CustomViperConfig { enabled: false, live: g.live, max_exposure_usdc: g.max_exposure_usdc, schedule: g.schedule.clone(), baskets_live: g.baskets_live, basket_repair: g.basket_repair, ..Default::default() });
             inherited = true;
         }
     }
@@ -3472,10 +3489,10 @@ impl DynamicConfig {
         // intended outcome, not the patch overreaching. Warn only when the
         // patch itself named a script's live switch or cap.
         let named_live_or_cap = patch.get("custom_vipers").and_then(|v| v.as_object()).is_some_and(|m| {
-            m.values().any(|e| e.get("live").is_some() || e.get("max_exposure_usdc").is_some() || e.get("schedule").is_some())
+            m.values().any(|e| ["live", "max_exposure_usdc", "schedule", "baskets_live", "basket_repair"].iter().any(|k| e.get(*k).is_some()))
         });
         if !named_live_or_cap {
-            overridden.retain(|k| *k != "custom_vipers (live, cap, schedule)");
+            overridden.retain(|k| *k != "custom_vipers (live, cap, schedule, baskets)");
         }
         if !overridden.is_empty() {
             warn!(
@@ -3589,7 +3606,7 @@ mod custom_viper_patch_tests {
         sq.custom_vipers.insert("alpha".into(), CustomViperConfig { enabled: false, live: true, max_exposure_usdc: Some(Decimal::from(50)), ..Default::default() });
         sq.custom_vipers.insert("ghost".into(), CustomViperConfig { live: true, ..Default::default() });
         let corrected = reconcile_global_semantics(&mut sq, &global);
-        assert!(corrected.contains(&"custom_vipers (live, cap, schedule)"), "{corrected:?}");
+        assert!(corrected.contains(&"custom_vipers (live, cap, schedule, baskets)"), "{corrected:?}");
         let a = &sq.custom_vipers["alpha"];
         assert!(!a.live && a.max_exposure_usdc == Some(Decimal::from(3)), "global says paper, cap 3");
         assert!(!a.enabled, "the squadron's own Off stays");
@@ -3610,7 +3627,7 @@ mod custom_viper_patch_tests {
         let mut sq = DynamicConfig::default();
         sq.custom_vipers.insert("alpha".into(), CustomViperConfig { enabled: false, ..Default::default() });
         let corrected = reconcile_global_semantics(&mut sq, &global);
-        assert!(corrected.contains(&"custom_vipers (live, cap, schedule)"), "{corrected:?}");
+        assert!(corrected.contains(&"custom_vipers (live, cap, schedule, baskets)"), "{corrected:?}");
         assert_eq!(sq.custom_vipers["alpha"].schedule, win, "the squadron row carries the global windows");
         assert!(!sq.custom_vipers["alpha"].enabled, "its own Off stays");
         global.custom_vipers.insert("beta".into(), CustomViperConfig { schedule: win.clone(), ..Default::default() });

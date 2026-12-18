@@ -218,6 +218,28 @@ pub(crate) fn params_read(source: &str) -> Vec<String> {
     out
 }
 
+/// [E130] The script API level a viper needs: 2 when its manifest watches
+/// markets or its code reads a context field that level 2 added
+/// (`ctx.peers`, `ctx.watch`, `ctx.watch_status`, `ctx.asset`,
+/// `ctx.squadron_id`, `ctx.basket`) or returns a `basket:`, else 1. An older engine does not refuse a manifest
+/// field it does not know, and reads a missing `ctx` field as `()`, so such a
+/// viper would load there and hold every tick without saying why; the level
+/// makes that engine refuse it at import instead.
+pub fn needed_api_level(manifest: &Manifest, source: &str) -> u32 {
+    static LEVEL2: OnceLock<regex::Regex> = OnceLock::new();
+    let level2 = LEVEL2.get_or_init(|| {
+        regex::Regex::new(r"\bctx\s*\.\s*(peers|watch|watch_status|asset|squadron_id|basket)\b|\bbasket\s*:").expect("static regex")
+    });
+    // A basket returned under a quoted key (`#{ "basket": [...] }`) or set
+    // on a map (`m.basket = legs`): the quoted key is blanked by
+    // `code_only`, so it is looked for in the raw text.
+    static QUOTED: OnceLock<regex::Regex> = OnceLock::new();
+    let quoted = QUOTED.get_or_init(|| {
+        regex::Regex::new(r#"["']basket["']\s*:|\.\s*basket\s*="#).expect("static regex")
+    });
+    if !manifest.watch.is_empty() || level2.is_match(&code_only(source)) || quoted.is_match(source) { 2 } else { 1 }
+}
+
 /// The source with everything that is not code blanked to spaces: `//` and
 /// nested `/* */` comments, `"..."` strings, `'c'` characters, `#"..."#` raw
 /// strings, and the text of `` `...` `` templates, whose `${...}` stays.
@@ -327,6 +349,11 @@ pub fn save_in(dir: &Path, manifest: Manifest, source: String) -> Result<Arc<Scr
         return Err(vec![format!("name '{}' must be 3-32 characters of a-z, 0-9 and _, starting with a letter", manifest.name)]);
     }
     let ast = check_for_save(&manifest, &source)?;
+    // [E130] A viper that needs level 2 says so in its own file, so an export
+    // or a copy carries the level with it.
+    let mut manifest = manifest;
+    let needed = needed_api_level(&manifest, &source);
+    if manifest.api_version.unwrap_or(1) < needed { manifest.api_version = Some(needed); }
     let name = manifest.name.clone();
     std::fs::create_dir_all(dir).map_err(|e| vec![format!("cannot create {}: {e}", dir.display())])?;
     let json = serde_json::to_vec_pretty(&manifest).map_err(|e| vec![e.to_string()])?;
@@ -677,6 +704,21 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(d.join("store_keep.rhai")).unwrap(), OK, "nothing written");
         assert!(delete_in(&d, "store_keep").unwrap());
         assert!(get("store_keep").is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// [E130] A save stamps the level the viper needs into its own file.
+    #[test]
+    fn a_save_that_reads_peers_is_stamped_level_two() {
+        let d = tmp("level");
+        let src = "fn entry(ctx) { if ctx.asset == \"BTC\" { #{ hold: \"x\" } } else { #{ hold: \"y\" } } }\nfn exit(ctx, pos) { () }\n";
+        let saved = save_in(&d, manifest("store_level"), src.into()).unwrap();
+        assert_eq!(saved.manifest.api_version, Some(2));
+        let on_disk: Manifest = serde_json::from_slice(&std::fs::read(d.join("store_level.json")).unwrap()).unwrap();
+        assert_eq!(on_disk.api_version, Some(2));
+        let plain = save_in(&d, manifest("store_level"), OK.into()).unwrap();
+        assert_eq!(plain.manifest.api_version, None, "a level-1 viper's file is unchanged");
+        assert!(delete_in(&d, "store_level").unwrap());
         let _ = std::fs::remove_dir_all(&d);
     }
 
