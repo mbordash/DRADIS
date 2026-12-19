@@ -4,7 +4,7 @@ Every strategy DRADIS ships, what it trades and how it is gated. To write your o
 
 ## Viper Wing (`src/vipers/`)
 
-Twelve specialized Viper strategy classes. Each Viper is an autonomous tactical unit with its own capital budget, position book, and entry/exit logic.
+Thirteen specialized Viper strategy classes. Each Viper is an autonomous tactical unit with its own capital budget, position book, and entry/exit logic.
 
 | Viper            | Venue        | Description                                                                                                                                                                               |
 |------------------|--------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|

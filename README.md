@@ -1,6 +1,6 @@
 # DRADIS
 
-> **Direct Reaction And Dynamic Intelligence System** — Low-latency Rust prediction-market trading bot for Kalshi & Polymarket. 12 autonomous Viper strategies, a Raptor recon layer (Price, Funding, Derivatives, Tide "Institutional Pulse", Horizon "TradFi Velocity", a Sports book-consensus scout, and scripted raptors you build against any REST provider), a Squadron deployment framework, a CAG async dispatch layer with concurrent multi-asset support, a real-time Next.js Control Tower, and an LLM Advisor (Ollama local/remote, OpenAI-compatible, or Anthropic) that delivers optimization recommendations via Telegram & OpenClaw — and can propose or autonomously apply live config changes under a tiered, guard-railed autonomy policy.
+> **Direct Reaction And Dynamic Intelligence System** — Low-latency Rust prediction-market trading bot for Kalshi & Polymarket. 13 autonomous Viper strategies, scripted vipers you write or install (including multi-market vipers that read every market and trade baskets of legs across them), a Raptor recon layer (Price, Funding, Derivatives, Tide "Institutional Pulse", Horizon "TradFi Velocity", a Sports book-consensus scout, and scripted raptors you build against any REST provider), a Squadron deployment framework, a CAG async dispatch layer with concurrent multi-asset support, a real-time Next.js Control Tower, and an LLM Advisor (Ollama local/remote, OpenAI-compatible, or Anthropic) that delivers optimization recommendations via Telegram & OpenClaw — and can propose or autonomously apply live config changes under a tiered, guard-railed autonomy policy.
 
 ![Rust](https://img.shields.io/badge/Rust-1.95+-orange?logo=rust&logoColor=white)
 ![Tokio](https://img.shields.io/badge/Tokio-async%20runtime-darkgreen?logo=rust&logoColor=white)
@@ -87,6 +87,7 @@ DRADIS compiles for **exactly one** venue, chosen at build time:
 | [Architecture](ARCHITECTURE.md) | Raptors, Vipers, Squadrons, CAG, design principles, safety systems |
 | [Vipers](docs/VIPERS.md) | Every built-in strategy, including Bookline, Anchor and Helm |
 | [Build a Viper](docs/SCRIPTED_VIPERS.md) | Writing your own strategies as scripts |
+| [Multi-market vipers and baskets](docs/SCRIPTED_VIPERS.md#baskets) | Reading other markets (`ctx.peers`, `watch`) and trading 2 to 4 legs as one basket, sequential with leg repair |
 | [Build a Raptor](docs/SCRIPTED_RAPTORS.md) | Writing your own signal sources as scripts |
 | [Control Tower](docs/CONTROL_TOWER.md) | The dashboard: live config, Setup, Squadron Builder, authentication |
 | [LLM Advisor](docs/LLM_ADVISOR.md) | Providers and the autonomy tiers for AI-authored config changes |
