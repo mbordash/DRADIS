@@ -24,6 +24,7 @@ import { DEMO_MODE } from '@/lib/demo';
 import { type PnlRange, PNL_RANGES, PNL_RANGE_STORE_KEY, isPnlRange } from '@/lib/pnlRange';
 import { useShowSimulated } from '@/lib/simulated';
 import RangeControl from './RangeControl';
+import HoverTip from './HoverTip';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -211,14 +212,14 @@ async function copyText(text: string): Promise<boolean> {
 
 function TipCell({ full, maxChars, className = '' }: { full: string; maxChars: number; className?: string }) {
   const [copied, setCopied] = useState(false);
-  if (full.length <= maxChars) return <span className={className}>{full}</span>;
   const [failed, setFailed] = useState(false);
+  if (full.length <= maxChars) return <span className={className}>{full}</span>;
   const flash = (set: (v: boolean) => void) => { set(true); setTimeout(() => set(false), 1200); };
   const copy = async () => {
     if (await copyText(full)) flash(setCopied); else flash(setFailed);
   };
   return (
-    <span className="relative group inline-block">
+    <HoverTip tip={<>{full}<span className="block mt-1 text-[10px] text-gray-500">click the cell to copy</span></>}>
       <button
         type="button"
         onClick={copy}
@@ -229,11 +230,7 @@ function TipCell({ full, maxChars, className = '' }: { full: string; maxChars: n
           : failed ? <span className="text-amber-400">copy unavailable</span>
           : truncate(full, maxChars)}
       </button>
-      <span className="pointer-events-none select-none absolute z-50 bottom-full left-0 mb-1.5 w-max max-w-xs rounded-md px-2.5 py-1.5 bg-[#1e1e35] border border-[#2e2e4e] text-gray-200 text-[11px] font-mono leading-snug shadow-lg shadow-black/60 opacity-0 group-hover:opacity-100 transition-opacity duration-100 whitespace-pre-wrap break-words">
-        {full}
-        <span className="block mt-1 text-[10px] text-gray-500">click the cell to copy</span>
-      </span>
-    </span>
+    </HoverTip>
   );
 }
 

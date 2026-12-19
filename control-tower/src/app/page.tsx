@@ -16,7 +16,7 @@
 // You should have received a copy of the GNU Affero General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import useSWR, { useSWRConfig } from 'swr';
 import dynamic from 'next/dynamic';
 import ChunkBoundary from '@/components/ChunkBoundary';
@@ -41,7 +41,8 @@ import ErrorBoundary   from '@/components/ErrorBoundary';
 import Footer          from '@/components/Footer';
 import { CommunityUpdatesBanner } from '@/components/CommunityUpdatesBanner';
 import { ViperHealthStrip } from '@/components/ViperHealthStrip';
-import { fetchCommunityUpdates, getAssets, getConfig, getPnlHistory, getPnlSpan, getTrades, getTradeStats, getOpenPositions, getHealth, patchConfig, VIPER_DEFS, getStatus, getLlmRecommendations, getLlmActions, getPortfolioValue, getVenueIncome, getSquadrons, refusalText } from '@/lib/api';
+import { paperToChartEvents, paperTruncated } from '@/lib/paperMarkers';
+import { fetchCommunityUpdates, getAssets, getConfig, getPnlHistory, getPnlSpan, getTrades, getTradeStats, getOpenPositions, getPaperTrades, getHealth, patchConfig, VIPER_DEFS, getStatus, getLlmRecommendations, getLlmActions, getPortfolioValue, getVenueIncome, getSquadrons, refusalText } from '@/lib/api';
 import {
   type PnlRange, PNL_HISTORY_POINTS, PNL_RANGE_STORE_KEY, isPnlRange, availableHours, hoursForRange,
   rangeEnabled, tradeLimitForHours, windowLabel,
@@ -836,9 +837,14 @@ export default function DashboardPage() {
   // so the chart can say that older exits in the window have no marker.
   const chartTradeLimit = tradeLimitForHours(pnlHours);
   const { data: allTrades } =
-    useSWR(availableAssets.length > 0 ? ['trades-all', chartTradeLimit, ...availableAssets] : null, async () => {
+    useSWR(availableAssets.length > 0 ? ['trades-all', chartTradeLimit, pnlHours, ...availableAssets] : null, async () => {
       const results = await Promise.all(availableAssets.map(a => getTrades(chartTradeLimit, a)));
-      return { rows: results.flat(), truncated: results.some(r => r.length >= chartTradeLimit) };
+      // A full page whose oldest row is older than the chart's start lost
+      // nothing the chart shows; only a full page inside the window did.
+      const start = Date.now() - pnlHours * 3_600_000;
+      const lost = (r: { ts: string }[]) =>
+        r.length >= chartTradeLimit && Math.min(...r.map(t => Date.parse(t.ts))) > start;
+      return { rows: results.flat(), truncated: results.some(lost) };
     }, { refreshInterval: 15_000, keepPreviousData: true });
 
   const { data: allOpenPositions } =
@@ -846,6 +852,24 @@ export default function DashboardPage() {
       const results = await Promise.all(availableAssets.map(a => getOpenPositions(a)));
       return results.flat();
     }, { refreshInterval: 15_000 });
+
+  // Script vipers' paper trades, as simulated markers beside the ledger's
+  // ghost rows: the Simulated choice is shared with the Trade Log, which shows
+  // them, so the chart must have them too. No asset: every database, the
+  // limit applying per script.
+  const { data: chartPaper } =
+    useSWR(['paper-chart', chartTradeLimit, pnlHours], async () => {
+      const rows = await getPaperTrades(chartTradeLimit);
+      return { ...paperToChartEvents(rows), truncated: paperTruncated(rows, chartTradeLimit, pnlHours) };
+    }, { refreshInterval: 30_000, keepPreviousData: true });
+  const chartTrades = useMemo(
+    () => [...(allTrades?.rows ?? []), ...(chartPaper?.trades ?? [])],
+    [allTrades, chartPaper],
+  );
+  const chartPositions = useMemo(
+    () => [...(allOpenPositions ?? []), ...(chartPaper?.positions ?? [])],
+    [allOpenPositions, chartPaper],
+  );
 
   const { data: health } =
     useSWR('health', getHealth, { refreshInterval: 10_000 });
@@ -1305,9 +1329,9 @@ export default function DashboardPage() {
               startingBalance={startingBal}
               ghostMode={config?.ghost_mode}
               currentPortfolio={portfolio}
-              trades={allTrades?.rows ?? []}
-              tradesTruncated={allTrades?.truncated ?? false}
-              openPositions={allOpenPositions ?? []}
+              trades={chartTrades}
+              tradesTruncated={(allTrades?.truncated ?? false) || (chartPaper?.truncated ?? false)}
+              openPositions={chartPositions}
               range={pnlRange}
               onRangeChange={changePnlRange}
               rangeHours={pnlHours}

@@ -529,8 +529,8 @@ export default function PnlChart({
                 ? 'border-amber-500/40 text-amber-300 hover:text-amber-200'
                 : 'border-[#1e1e32] text-gray-500 hover:text-gray-300'}`}
               title={`${simInWindow} simulated ${simInWindow === 1 ? 'event' : 'events'} in this window. ${ghostMode
-                ? 'This instance is in ghost mode: every fill is simulated, and the lines are the simulated running total.'
-                : "Ghost rows from instance ghost mode or a viper's shadow lane: not money, and never in the lines."} ${showSim ? 'Shown as markers; press to hide.' : 'Hidden; press to show.'} The Trade Log's Simulated pill is the same choice.`}
+                ? "This instance is in ghost mode: every fill is simulated, and the lines are the ledger's simulated running total. Script vipers' paper trades are marked but never in the lines."
+                : "Ghost rows from instance ghost mode or a viper's shadow lane, and script vipers' paper trades: not money, and never in the lines."} ${showSim ? 'Shown as markers; press to hide.' : 'Hidden; press to show.'} The Trade Log's Simulated pill is the same choice.`}
             >
               {showSim ? `${simInWindow} simulated shown` : `${simInWindow} simulated hidden`}
             </button>
