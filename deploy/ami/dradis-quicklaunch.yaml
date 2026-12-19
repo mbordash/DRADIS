@@ -1,0 +1,310 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  DRADIS Autonomous Prediction Market Trading Engine - single-instance deployment.
+  Creates a dedicated VPC with one public subnet, a security group that only allows
+  HTTPS (and optionally SSH) from the address range you specify, an IAM role for
+  AWS Systems Manager access, an Elastic IP, and one EC2 instance running the DRADIS AMI.
+  A new install starts in ghost mode (simulated fills, no live orders).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Instance
+        Parameters:
+          - InstanceType
+          - ImageId
+      - Label:
+          default: Access
+        Parameters:
+          - DashboardAccessCidr
+          - SshAccessCidr
+          - KeyPairName
+      - Label:
+          default: Network
+        Parameters:
+          - VpcCidr
+          - PublicSubnetCidr
+    ParameterLabels:
+      InstanceType:
+        default: EC2 instance type
+      ImageId:
+        default: DRADIS AMI ID
+      DashboardAccessCidr:
+        default: Dashboard access CIDR (HTTPS)
+      SshAccessCidr:
+        default: SSH access CIDR (optional)
+      KeyPairName:
+        default: EC2 key pair (optional)
+      VpcCidr:
+        default: VPC CIDR
+      PublicSubnetCidr:
+        default: Public subnet CIDR
+
+Parameters:
+  ImageId:
+    Type: AWS::EC2::Image::Id
+    Description: >-
+      The DRADIS AMI. AWS Marketplace fills this in for the Region you launch in; leave as is.
+    Default: ami-00000000000000000
+
+  InstanceType:
+    Type: String
+    Description: >-
+      EC2 instance type. t3.medium is the minimum and t3.large a good starting point; use a c6i or m6i size if you run
+      many strategies or squadrons at once.
+    Default: t3.large
+    AllowedValues:
+      - t3.medium
+      - t3.large
+      - t3.xlarge
+      - c5.large
+      - c5.xlarge
+      - c6i.large
+      - c6i.xlarge
+      - m5.large
+      - m5.xlarge
+      - m6i.large
+      - m6i.xlarge
+
+  DashboardAccessCidr:
+    Type: String
+    Description: >-
+      The IP range allowed to reach the DRADIS dashboard on port 443, for example your own
+      public IP as x.x.x.x/32. The dashboard controls real money once venue credentials are
+      entered, so keep this as narrow as possible.
+    AllowedPattern: '^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])/([0-9]|[1-2][0-9]|3[0-2])$'
+    ConstraintDescription: Must be a valid IPv4 CIDR such as 203.0.113.10/32.
+
+  SshAccessCidr:
+    Type: String
+    Description: >-
+      Optional. The IP range allowed to SSH to the instance on port 22. Leave blank to keep
+      SSH closed and use AWS Systems Manager Session Manager instead. 0.0.0.0/0 is not allowed.
+    Default: ''
+    AllowedPattern: '^$|^(?!0\.0\.0\.0/0$)(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])/([0-9]|[1-2][0-9]|3[0-2])$'
+    ConstraintDescription: Leave blank, or enter a valid IPv4 CIDR other than 0.0.0.0/0.
+
+  KeyPairName:
+    Type: String
+    Description: >-
+      Optional. Name of an existing EC2 key pair, only needed if you open SSH. Leave blank otherwise.
+    Default: ''
+
+  VpcCidr:
+    Type: String
+    Description: CIDR block for the new VPC.
+    Default: 10.0.0.0/16
+    AllowedPattern: '^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])/(1[6-9]|2[0-8])$'
+    ConstraintDescription: Must be a valid IPv4 CIDR between /16 and /28.
+
+  PublicSubnetCidr:
+    Type: String
+    Description: CIDR block for the public subnet. Must sit inside the VPC CIDR.
+    Default: 10.0.1.0/24
+    AllowedPattern: '^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])/(1[6-9]|2[0-8])$'
+    ConstraintDescription: Must be a valid IPv4 CIDR between /16 and /28.
+
+Conditions:
+  HasSshCidr: !Not [!Equals [!Ref SshAccessCidr, '']]
+  HasKeyPair: !Not [!Equals [!Ref KeyPairName, '']]
+
+Resources:
+  # ---------------------------------------------------------------- Network
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-vpc'
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-igw'
+
+  VpcGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Ref PublicSubnetCidr
+      # First AZ of whichever Region the stack runs in - no fixed AZ dependency.
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-public'
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-public-rt'
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VpcGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  # ---------------------------------------------------------------- Security
+  InstanceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: DRADIS dashboard access (HTTPS from the CIDR you chose; optional SSH)
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - Description: DRADIS Control Tower dashboard (HTTPS)
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref DashboardAccessCidr
+      SecurityGroupEgress:
+        - Description: Outbound HTTPS to venues (Kalshi, Polymarket), market data feeds and AWS APIs
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+        - Description: Binance spot price stream (stream.binance.com:9443)
+          IpProtocol: tcp
+          FromPort: 9443
+          ToPort: 9443
+          CidrIp: 0.0.0.0/0
+        - Description: Outbound HTTP for OS package updates
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+        - Description: DNS
+          IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 0.0.0.0/0
+        - Description: NTP time sync (accurate clocks matter for signed orders)
+          IpProtocol: udp
+          FromPort: 123
+          ToPort: 123
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-sg'
+
+  SshIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasSshCidr
+    Properties:
+      GroupId: !Ref InstanceSecurityGroup
+      Description: SSH from the CIDR you chose
+      IpProtocol: tcp
+      FromPort: 22
+      ToPort: 22
+      CidrIp: !Ref SshAccessCidr
+
+  # Least-privilege role: only what Systems Manager needs so you can open a shell
+  # without SSH. DRADIS itself needs no AWS API permissions.
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: DRADIS instance role - AWS Systems Manager Session Manager access only
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: !Sub 'ec2.${AWS::URLSuffix}'
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref InstanceRole
+
+  # ---------------------------------------------------------------- Compute
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        # Require IMDSv2 tokens for instance metadata.
+        MetadataOptions:
+          HttpTokens: required
+          HttpEndpoint: enabled
+          HttpPutResponseHopLimit: 1
+        Monitoring:
+          Enabled: true
+
+  DradisInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: !Ref InstanceType
+      KeyName: !If [HasKeyPair, !Ref KeyPairName, !Ref 'AWS::NoValue']
+      IamInstanceProfile: !Ref InstanceProfile
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          SubnetId: !Ref PublicSubnet
+          GroupSet:
+            - !Ref InstanceSecurityGroup
+          AssociatePublicIpAddress: false
+      # No UserData: the DRADIS AMI configures itself at first boot (generates a
+      # self-signed TLS certificate and starts the engine in ghost mode).
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-dradis'
+
+  ElasticIp:
+    Type: AWS::EC2::EIP
+    DependsOn: VpcGatewayAttachment
+    Properties:
+      Domain: vpc
+      InstanceId: !Ref DradisInstance
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-eip'
+
+Outputs:
+  DashboardUrl:
+    Description: >-
+      Open this in a browser. Expect a certificate warning the first time (the instance
+      uses a self-signed certificate).
+    Value: !Sub 'https://${ElasticIp}'
+  FirstLoginUser:
+    Description: Username for the first sign-in.
+    Value: admin
+  FirstLoginToken:
+    Description: >-
+      One-time password for the first sign-in (the EC2 instance ID). The setup page makes
+      you choose a new admin password immediately.
+    Value: !Ref DradisInstance
+  InstanceId:
+    Description: EC2 instance ID. Use it with Session Manager if you need a shell.
+    Value: !Ref DradisInstance
+  PublicIp:
+    Description: Elastic IP address of the DRADIS instance.
+    Value: !Ref ElasticIp
