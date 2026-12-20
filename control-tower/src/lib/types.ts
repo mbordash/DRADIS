@@ -713,6 +713,10 @@ export interface StatusResponse {
   venue_trading_paused?: VenueTradingPause;
   /** The bookmaker feed (The Odds API). Absent on engines before 1.5.3. */
   odds_feed?: OddsFeedHealth;
+  /** [E136] Entries the engine itself is holding: the daily drawdown limit,
+   *  one row per guard scope. Empty or absent (engines before 2.2.1) is the
+   *  trading case. */
+  trading_halts?: DrawdownHalt[];
   /** [E130] The book tape: what it has recorded since the engine started and
    *  its disk use. Absent on older engines. */
   book_tape?: BookTapeStats;
@@ -733,6 +737,24 @@ export interface BookTapeStats {
   paused_reason: string | null;
   files: number;
   bytes: number;
+}
+
+/** [E136] A daily drawdown halt as GET /api/status reports it. */
+export interface DrawdownHalt {
+  /** The guard's scope: a coin on Polymarket International; on Kalshi and
+   *  Polymarket US scopes normally carry the same account figures. */
+  scope: string;
+  /** True on Kalshi and Polymarket US (the account's P&L); false on
+   *  Polymarket International, where each coin has its own day. */
+  account_wide?: boolean;
+  /** The day's loss so far (positive). Decimal: a string or a number. */
+  day_loss_usdc: number | string;
+  limit_usdc: number | string;
+  /** Next midnight US/Eastern (RFC 3339). */
+  clears_at: string;
+  clears_in_secs: number;
+  /** Seconds since a tick last read this scope's guard. */
+  checked_secs_ago?: number;
 }
 
 /** [E109] A venue pause as GET /api/status reports it. */

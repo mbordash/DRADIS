@@ -2377,6 +2377,63 @@ pub fn read_only_mode() -> bool {
         .unwrap_or(false)
 }
 
+/// Scripts a read-only demo runs live, comma-separated (`basket_smoke`).
+///
+/// A read-only demo ignores every stored setting (see [`read_only_mode`]), so
+/// a script's Live and Baskets Live switches, which exist only as stored
+/// settings, can never be on there: every script viper paper-trades in its own
+/// ledger, outside the Portfolio Overview lines. Naming a script here starts it
+/// with both switches on, so its fills, simulated, land in the ledger the lines
+/// are drawn from. Honored only on a read-only instance whose build compiles
+/// ghost mode on (`config::GHOST_MODE`, which every script order reads as
+/// "simulate"; the demo image refuses to build without it), so it can never
+/// put a real order on the wire. A deployment setting of the public demo, not
+/// an operator knob: there is nothing to set from the Control Tower on a box
+/// that refuses every change.
+pub const DEMO_LIVE_SCRIPTS_ENV: &str = "DRADIS_DEMO_LIVE_SCRIPTS";
+
+/// The config a read-only demo runs on: the compile-time defaults, plus the
+/// scripts [`DEMO_LIVE_SCRIPTS_ENV`] names switched live. Also what the
+/// read-only squadron config endpoint returns, so the cards say what runs.
+pub(crate) fn read_only_defaults(announce: bool) -> DynamicConfig {
+    let names = std::env::var(DEMO_LIVE_SCRIPTS_ENV).unwrap_or_default();
+    let (cfg, live) = read_only_defaults_from(&names, config::GHOST_MODE);
+    if announce && !names.trim().is_empty() {
+        if live.is_empty() {
+            warn!("⚠️  {DEMO_LIVE_SCRIPTS_ENV} ignored: this build does not compile ghost mode on, so a script set live here could place real orders");
+        } else {
+            info!("👻 READ-ONLY demo: script(s) {} run live with baskets live, simulated (ghost build)", live.join(", "));
+            let dir = crate::vipers::scripted::store::dir();
+            for n in &live {
+                if !dir.join(format!("{n}.rhai")).exists() {
+                    warn!("⚠️  {DEMO_LIVE_SCRIPTS_ENV} names '{n}', but no such script is installed in {}", dir.display());
+                }
+            }
+        }
+    }
+    cfg
+}
+
+/// [`read_only_defaults`] for a given list and build, without the environment.
+fn read_only_defaults_from(names: &str, ghost_build: bool) -> (DynamicConfig, Vec<String>) {
+    let mut cfg = DynamicConfig::default();
+    let live = apply_demo_live_scripts(&mut cfg, names, ghost_build);
+    (cfg, live)
+}
+
+/// Switch the named scripts' Live and Baskets Live on, only when the build is
+/// ghost. Returns the names switched (none when refused).
+fn apply_demo_live_scripts(cfg: &mut DynamicConfig, names: &str, ghost_build: bool) -> Vec<String> {
+    if !ghost_build { return Vec::new(); }
+    let names: Vec<String> = names.split(',').map(str::trim).filter(|n| !n.is_empty()).map(String::from).collect();
+    for n in &names {
+        let e = cfg.custom_vipers.entry(n.clone()).or_default();
+        e.live = true;
+        e.baskets_live = true;
+    }
+    names
+}
+
 /// Fields that describe the INSTANCE rather than a squadron's risk appetite,
 /// and must therefore read the same everywhere.
 ///
@@ -3012,7 +3069,7 @@ impl DynamicConfig {
     async fn load_inner(record_session_snapshot: bool) -> Arc<Self> {
         if read_only_mode() {
             info!("⚙️  READ-ONLY demo mode — bypassing persisted DynamicConfig, using compile-time defaults");
-            return Arc::new(DynamicConfig::default());
+            return Arc::new(read_only_defaults(record_session_snapshot));
         }
         if let Some(pool) = db::pool() {
             if let Some(json) = db::config_get(pool, DB_KEY).await {
@@ -3236,7 +3293,7 @@ impl DynamicConfig {
     async fn load_for_squadron_reporting(squadron_id: &str, report_divergence: bool) -> Arc<Self> {
         if read_only_mode() {
             info!("⚙️  READ-ONLY demo mode — squadron {} using compile-time defaults", squadron_id);
-            return Arc::new(DynamicConfig::default());
+            return Arc::new(read_only_defaults(false));
         }
         if let Some(pool) = db::pool() {
             if let Some(json) = db::squadron_config_get(pool, squadron_id).await {
@@ -4650,5 +4707,54 @@ mod fee_floor_tests {
         ] {
             assert!(refuse_fee_floor_violations(&ok).is_ok(), "{ok}");
         }
+    }
+}
+
+#[cfg(test)]
+mod demo_live_scripts_tests {
+    use super::*;
+
+    #[test]
+    fn a_ghost_build_starts_the_named_scripts_live_with_baskets() {
+        let mut cfg = DynamicConfig::default();
+        let names = apply_demo_live_scripts(&mut cfg, " basket_smoke , late_favorite_watch,", true);
+        assert_eq!(names, vec!["basket_smoke", "late_favorite_watch"]);
+        for n in ["basket_smoke", "late_favorite_watch"] {
+            let c = cfg.custom_vipers.get(n).expect("entry");
+            assert!(c.enabled && c.live && c.baskets_live && !c.paper_here, "{n}");
+        }
+    }
+
+    #[test]
+    fn a_build_without_ghost_compiled_on_switches_nothing() {
+        let mut cfg = DynamicConfig::default();
+        assert!(apply_demo_live_scripts(&mut cfg, "basket_smoke", false).is_empty());
+        assert!(cfg.custom_vipers.is_empty());
+    }
+
+    #[test]
+    fn an_empty_list_switches_nothing() {
+        let mut cfg = DynamicConfig::default();
+        assert!(apply_demo_live_scripts(&mut cfg, " , ", true).is_empty());
+        assert!(cfg.custom_vipers.is_empty());
+    }
+
+    #[test]
+    fn the_read_only_config_carries_the_named_script_live_on_a_ghost_build() {
+        let (cfg, live) = read_only_defaults_from("basket_smoke", true);
+        assert_eq!(live, vec!["basket_smoke"]);
+        let c = cfg.custom_viper("basket_smoke");
+        assert!(c.live && c.baskets_live);
+        // Everything else is the compile-time default the demo always ran on.
+        let mut expected = DynamicConfig::default();
+        expected.custom_vipers.insert("basket_smoke".into(), c.clone());
+        assert_eq!(serde_json::to_value(&cfg).unwrap(), serde_json::to_value(&expected).unwrap());
+    }
+
+    #[test]
+    fn the_read_only_config_is_the_plain_default_without_ghost_or_names() {
+        let plain = serde_json::to_value(DynamicConfig::default()).unwrap();
+        assert_eq!(serde_json::to_value(read_only_defaults_from("basket_smoke", false).0).unwrap(), plain);
+        assert_eq!(serde_json::to_value(read_only_defaults_from("", true).0).unwrap(), plain);
     }
 }

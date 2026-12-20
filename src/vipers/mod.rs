@@ -309,6 +309,95 @@ pub fn drawdown_limit_hit(ctx: &crate::orchestrator::strategy::StrategyContext) 
     is_drawdown_limit_hit(day_pnl(ctx), ctx.starting_collateral)
 }
 
+/// [E136] The daily drawdown halt as the operator sees it (`/api/status`
+/// `trading_halts`).
+///
+/// Until now a tripped guard showed only as a log line once a minute: on
+/// 2026-12-19 production lost $22.02 against a $20 limit at 18:30 ET and every
+/// viper held its entries until midnight, while the Control Tower looked like
+/// a quiet evening. The executor reads the guard once per squadron tick
+/// ([`note_drawdown_tick`]), before any viper runs, so the reading does not
+/// depend on which vipers are on or how far their own gates get. A tripped
+/// reading stands for its ET day until a later reading says otherwise (a
+/// raised limit, open positions recovering the loss); midnight ends it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct DrawdownHalt {
+    /// The guard's scope: the coin on Polymarket International, where each
+    /// coin keeps its own session; on Kalshi and Polymarket US the session is
+    /// the account's, so scopes normally carry the same figures and the
+    /// Control Tower folds identical readings into one.
+    pub scope: String,
+    /// Whether the scope's P&L is the account's (Kalshi, Polymarket US) or
+    /// one coin's (Polymarket International): on a per-coin venue the banner
+    /// names the coin, since the others may still be trading.
+    pub account_wide: bool,
+    /// The day's loss so far, as a positive figure. Decimals travel as the
+    /// API's other Decimals do (strings); the Control Tower reads them with
+    /// Number().
+    pub day_loss_usdc: Decimal,
+    pub limit_usdc: Decimal,
+    /// Next midnight US/Eastern, when the day and the guard reset.
+    pub clears_at: chrono::DateTime<chrono::Utc>,
+    pub clears_in_secs: u64,
+    /// Seconds since a tick last read this scope's guard.
+    pub checked_secs_ago: u64,
+}
+
+#[derive(Debug, Clone)]
+struct GuardReading { hit: bool, day_pnl: Decimal, limit: Decimal, at: chrono::DateTime<chrono::Utc> }
+
+static GUARD_READINGS: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<String, GuardReading>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// [E136] Read the drawdown guard for this squadron's scope, without the
+/// reject log line, and keep the reading for the status endpoint. Called by
+/// the executor once per tick, before the vipers evaluate.
+pub fn note_drawdown_tick(ctx: &crate::orchestrator::strategy::StrategyContext) {
+    let pnl = day_pnl(ctx);
+    let limit = daily_drawdown_limit(ctx.starting_collateral);
+    let reading = GuardReading { hit: pnl <= -limit, day_pnl: pnl, limit, at: chrono::Utc::now() };
+    GUARD_READINGS.lock().unwrap_or_else(|e| e.into_inner())
+        .insert(ctx.crypto_filter.to_lowercase(), reading);
+}
+
+/// The next midnight US/Eastern after `now`.
+fn next_et_midnight(now: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
+    use chrono::TimeZone;
+    let tomorrow = now.with_timezone(&chrono_tz::US::Eastern).date_naive() + chrono::Duration::days(1);
+    chrono_tz::US::Eastern
+        .from_local_datetime(&tomorrow.and_hms_opt(0, 0, 0).expect("midnight exists"))
+        .earliest()
+        .map(|t| t.with_timezone(&chrono::Utc))
+        .unwrap_or(now + chrono::Duration::days(1))
+}
+
+fn halts_in(
+    readings: &std::collections::BTreeMap<String, GuardReading>,
+    now: chrono::DateTime<chrono::Utc>,
+    account_wide: bool,
+) -> Vec<DrawdownHalt> {
+    let today = now.with_timezone(&chrono_tz::US::Eastern).date_naive();
+    let clears_at = next_et_midnight(now);
+    readings.iter()
+        .filter(|(_, r)| r.hit && r.at.with_timezone(&chrono_tz::US::Eastern).date_naive() == today)
+        .map(|(scope, r)| DrawdownHalt {
+            scope: scope.clone(),
+            account_wide,
+            day_loss_usdc: (-r.day_pnl).max(Decimal::ZERO),
+            limit_usdc: r.limit,
+            clears_at,
+            clears_in_secs: (clears_at - now).num_seconds().max(0) as u64,
+            checked_secs_ago: (now - r.at).num_seconds().max(0) as u64,
+        })
+        .collect()
+}
+
+/// [E136] Scopes whose entries the daily drawdown guard is holding now.
+pub fn drawdown_halts() -> Vec<DrawdownHalt> {
+    let readings = GUARD_READINGS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    halts_in(&readings, chrono::Utc::now(), crate::venues::SESSION_PNL_ACCOUNT_WIDE)
+}
+
 #[cfg(test)]
 mod day_drawdown_tests {
     use super::*;
@@ -349,6 +438,67 @@ mod day_drawdown_tests {
         assert!(!is_drawdown_limit_hit(day_pnl_in(&mut m, d(4), "btc", loss, d(5)), dec!(100)));
         // A further loss on the 5th counts from there.
         assert_eq!(day_pnl_in(&mut m, d(4), "btc", loss - dec!(1.36), d(5)), dec!(-1.36));
+    }
+
+    fn reading(hit: bool, pnl: Decimal, at: chrono::DateTime<chrono::Utc>) -> GuardReading {
+        GuardReading { hit, day_pnl: pnl, limit: dec!(20), at }
+    }
+
+    #[test]
+    fn a_fresh_tripped_reading_is_a_halt_until_et_midnight() {
+        use chrono::TimeZone;
+        // 2026-12-19 20:10 EST = 2026-12-20 01:10 UTC; midnight EST = 05:00 UTC.
+        let now = chrono::Utc.with_ymd_and_hms(2026, 12, 20, 1, 10, 0).unwrap();
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("btc".to_string(), reading(true, dec!(-22.02), now - chrono::Duration::seconds(30)));
+        m.insert("eth".to_string(), reading(false, dec!(-3), now));
+        let h = halts_in(&m, now, true);
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].scope, "btc");
+        assert_eq!(h[0].day_loss_usdc, dec!(22.02));
+        assert_eq!(h[0].limit_usdc, dec!(20));
+        assert_eq!(h[0].clears_at, chrono::Utc.with_ymd_and_hms(2026, 12, 20, 5, 0, 0).unwrap());
+        assert_eq!(h[0].clears_in_secs, 3 * 3600 + 50 * 60);
+        assert_eq!(h[0].checked_secs_ago, 30);
+        assert!(h[0].account_wide);
+    }
+
+    #[test]
+    fn a_halt_stands_for_its_day_until_a_later_reading_clears_it() {
+        use chrono::TimeZone;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 12, 20, 1, 10, 0).unwrap();
+        let mut m = std::collections::BTreeMap::new();
+        // A gap in ticks (a rotation, a waiting squadron) does not end it.
+        m.insert("btc".to_string(), reading(true, dec!(-22), now - chrono::Duration::minutes(20)));
+        assert_eq!(halts_in(&m, now, true).len(), 1);
+        // A later reading under the limit (raised limit, recovered loss) does.
+        m.insert("btc".to_string(), reading(false, dec!(-19), now));
+        assert!(halts_in(&m, now, true).is_empty());
+        // Read at 23:59 ET, asked again just after midnight: yesterday's word.
+        let after_midnight = chrono::Utc.with_ymd_and_hms(2026, 12, 20, 5, 0, 30).unwrap();
+        m.insert("btc".to_string(), reading(true, dec!(-22), after_midnight - chrono::Duration::seconds(60)));
+        assert!(halts_in(&m, after_midnight, true).is_empty());
+    }
+
+    #[test]
+    fn a_halt_serializes_the_fields_the_control_tower_reads() {
+        use chrono::TimeZone;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 12, 20, 1, 10, 0).unwrap();
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("btc".to_string(), reading(true, dec!(-22.02), now));
+        let v = serde_json::to_value(&halts_in(&m, now, false)[0]).unwrap();
+        for k in ["scope", "account_wide", "day_loss_usdc", "limit_usdc", "clears_at", "clears_in_secs", "checked_secs_ago"] {
+            assert!(v.get(k).is_some(), "missing {k}: {v}");
+        }
+        assert_eq!(v["day_loss_usdc"].to_string().trim_matches('"'), "22.02");
+    }
+
+    #[test]
+    fn the_reset_follows_daylight_saving() {
+        use chrono::TimeZone;
+        // 2026-07-01 22:00 EDT = 07-02 02:00 UTC; next midnight EDT = 07-02 04:00 UTC.
+        let summer = chrono::Utc.with_ymd_and_hms(2026, 7, 2, 2, 0, 0).unwrap();
+        assert_eq!(next_et_midnight(summer), chrono::Utc.with_ymd_and_hms(2026, 7, 2, 4, 0, 0).unwrap());
     }
 
     #[test]

@@ -425,6 +425,14 @@ pub fn shadow_stats(returns: &[(i64, f64)]) -> ShadowStats {
     }
 }
 
+/// [E136] The daily drawdown limit refuses a real-money entry; a shadow-lane
+/// entry (`lane_block` set) is simulated and goes on recording through a halt.
+/// `halted` is asked only for a real-money entry, so the guard's
+/// "Risk Reject" line is logged only when it refuses one.
+fn drawdown_blocks_entry(lane_block: &Option<String>, halted: impl FnOnce() -> bool) -> bool {
+    lane_block.is_none() && halted()
+}
+
 /// Why this instance is not yet spending real money on GBoost, or `None` when
 /// it has earned the right to.
 ///
@@ -2187,10 +2195,11 @@ impl Strategy for GboostPlanBStrategy {
             idle("disabled in config");
             return Ok(StrategySignal::NoSignal);
         }
-        if crate::vipers::drawdown_limit_hit(ctx) {
-            idle("daily drawdown limit hit");
-            return Ok(StrategySignal::NoSignal);
-        }
+        // [E136] The daily drawdown limit is enforced once the lane is known
+        // (below, at `drawdown_blocks_entry`): it holds real-money entries only.
+        // The shadow lane spends nothing, and stopping it with the halt left
+        // holes in the record a promotion is judged on (2026-12-19: production
+        // halted from 18:30 ET to midnight).
         if let Some(why) = shape_gate(&ctx.market) {
             idle(&why);
             return Ok(StrategySignal::NoSignal);
@@ -2472,6 +2481,12 @@ impl Strategy for GboostPlanBStrategy {
         let lane_block = venue_blocks_live(model.trained_venue.as_deref(), crate::venues::ledger_venue())
             .or_else(|| denomination_blocks_live(model.trained_denomination.as_deref(), crate::vipers::gboost_planb_train::expected_kline_denomination()))
             .or_else(|| shadow_blocks_live(model.gate_passed, &record, min_trades, min_win));
+        // The only drawdown barrier on this viper's real-money path: keep it
+        // above sizing, the promotion announcement and the Entry below.
+        if drawdown_blocks_entry(&lane_block, || crate::vipers::drawdown_limit_hit(ctx)) {
+            idle("daily drawdown limit hit");
+            return Ok(StrategySignal::NoSignal);
+        }
         let (stake, tier) = match &lane_block {
             Some(_) => (dc.gboost_planb_trade_size_usdc, "simulated"),
             None => live_stake(&record, dc.gboost_planb_trade_size_usdc, dc.gboost_planb_probation_trade_size_usdc),
@@ -2733,6 +2748,15 @@ impl Strategy for GboostPlanBStrategy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_drawdown_halt_holds_real_money_and_lets_the_shadow_lane_record() {
+        let shadow = Some("the model did not clear the holdout gate".to_string());
+        assert!(drawdown_blocks_entry(&None, || true), "a promoted model buys nothing during a halt");
+        assert!(!drawdown_blocks_entry(&None, || false));
+        // The shadow lane keeps recording, and never asks the guard (no reject line).
+        assert!(!drawdown_blocks_entry(&shadow, || panic!("the guard is asked only for real money")));
+    }
 
     /// An unrecognized posture is always the conservative one. The fallback is
     /// one-directional on purpose: a bad write, a hand-edited config row or a

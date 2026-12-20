@@ -49,7 +49,7 @@ import {
 } from '@/lib/pnlRange';
 import { DEMO_MODE } from '@/lib/demo';
 import { getSetupStatus } from '@/lib/setupApi';
-import type { DynamicConfig, SquadronSummary, PortfolioValue, VenueIncome, AvailableMarket, OddsFeedHealth, VenueTradingPause } from '@/lib/types';
+import type { DynamicConfig, SquadronSummary, PortfolioValue, VenueIncome, AvailableMarket, OddsFeedHealth, VenueTradingPause, DrawdownHalt } from '@/lib/types';
 
 // Recharts must be loaded client-side only
 // Loading states are explicit: without one these render nothing at all while
@@ -260,6 +260,57 @@ function StalledLoopBanner({ loops }: { loops?: Record<string, number> }) {
  * dark-feed warning, which this condition produced on 2026-11-26 for a closure
  * the venue had published.
  */
+/** [E136] The engine's own entry hold: the day's loss reached the daily
+ *  drawdown limit. On Kalshi and Polymarket US identical readings (every scope
+ *  reads the account) fold into one line; on Polymarket International each
+ *  coin has its own day, so the coin is always named. */
+function DrawdownHaltBanner({ halts, ghost }: { halts?: DrawdownHalt[]; ghost?: boolean }) {
+  if (!halts || halts.length === 0) return null;
+  const money = (v: number | string) => `$${Number(v).toFixed(2)}`;
+  const perCoin = halts.some(h => h.account_wide === false);
+  const groups = new Map<string, { loss: string; limit: string; scopes: string[] }>();
+  for (const h of halts) {
+    const key = `${money(h.day_loss_usdc)}|${money(h.limit_usdc)}`;
+    const g = groups.get(key) ?? { loss: money(h.day_loss_usdc), limit: money(h.limit_usdc), scopes: [] };
+    g.scopes.push(h.scope.toUpperCase());
+    groups.set(key, g);
+  }
+  const rows = [...groups.values()];
+  const named = perCoin || rows.length > 1;
+  const coins = halts.map(h => h.scope.toUpperCase()).join(', ');
+  const secs = Math.min(...halts.map(h => h.clears_in_secs));
+  const at = new Date(halts[0].clears_at);
+  const atText = Number.isNaN(at.getTime())
+    ? 'midnight ET'
+    : `${at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} (midnight ET)`;
+  return (
+    <div className="card px-4 py-3 border border-red-500/50 bg-red-500/15" role="alert">
+      <div className="flex items-start gap-3">
+        <span className="text-lg leading-none">🛑</span>
+        <div className="min-w-0">
+          <p className="text-sm font-mono font-semibold text-red-300">
+            Trading halted{perCoin ? ` on ${coins}` : ''}: daily drawdown limit reached{ghost ? ' (simulated losses)' : ''}
+          </p>
+          {rows.map(g => (
+            <p key={`${g.loss}|${g.limit}`} className="text-[12px] font-mono text-red-200/90 mt-1">
+              {named ? `${g.scopes.join(', ')}: ` : ''}lost {g.loss} today against a {g.limit} limit
+            </p>
+          ))}
+          <p className="text-[11px] text-gray-400 mt-1 leading-relaxed">
+            {perCoin ? `Vipers on ${coins} hold` : 'Every viper holds'} new entries until midnight ET, or sooner if open
+            positions recover the loss to under the limit or you raise the limit
+            {ghost ? ' (the built-in Closing Sniper does not stop in ghost mode)' : ''}. Open positions keep their
+            exits. Paper scripts, Anchor&apos;s control lane and the GBoost shadow lane keep recording. The limit is the Daily Drawdown Limit, in the Engine section of the Setup page.
+          </p>
+          <p className="text-[11px] font-mono text-red-200/90 mt-2">
+            day resets {atText}, in {Math.floor(secs / 3600)}h {Math.floor((secs % 3600) / 60)}m
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function VenueHaltBanner({ pause }: { pause?: VenueTradingPause }) {
   if (!pause) return null;
   const mins = Math.floor(pause.paused_for_secs / 60);
@@ -1094,6 +1145,7 @@ export default function DashboardPage() {
 
         <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6">
           {config?.ghost_mode && <GhostBanner ghost />}
+          <DrawdownHaltBanner halts={status?.trading_halts} ghost={config?.ghost_mode} />
           <VenueHaltBanner pause={status?.venue_trading_paused} />
           <DarkFeedBanner feeds={status?.dark_market_feeds} paused={!!status?.venue_trading_paused} />
           <StalledLoopBanner loops={status?.rotation_loops} />
@@ -1169,6 +1221,7 @@ export default function DashboardPage() {
       {activeView === 'tradelog' && (
         <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
           {config?.ghost_mode && <GhostBanner ghost />}
+          <DrawdownHaltBanner halts={status?.trading_halts} ghost={config?.ghost_mode} />
           <VenueHaltBanner pause={status?.venue_trading_paused} />
           <DarkFeedBanner feeds={status?.dark_market_feeds} paused={!!status?.venue_trading_paused} />
           <StalledLoopBanner loops={status?.rotation_loops} />
@@ -1203,6 +1256,7 @@ export default function DashboardPage() {
       {activeView === 'helm' && (
         <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
           {config?.ghost_mode && <GhostBanner ghost />}
+          <DrawdownHaltBanner halts={status?.trading_halts} ghost={config?.ghost_mode} />
           <VenueHaltBanner pause={status?.venue_trading_paused} />
           <DarkFeedBanner feeds={status?.dark_market_feeds} paused={!!status?.venue_trading_paused} />
           <StalledLoopBanner loops={status?.rotation_loops} />
@@ -1218,6 +1272,7 @@ export default function DashboardPage() {
       {activeView === 'telemetry' && (
         <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
           {config?.ghost_mode && <GhostBanner ghost />}
+          <DrawdownHaltBanner halts={status?.trading_halts} ghost={config?.ghost_mode} />
           <VenueHaltBanner pause={status?.venue_trading_paused} />
           <DarkFeedBanner feeds={status?.dark_market_feeds} paused={!!status?.venue_trading_paused} />
           <StalledLoopBanner loops={status?.rotation_loops} />
@@ -1235,6 +1290,7 @@ export default function DashboardPage() {
       {activeView === 'markets' && (
         <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
           {config?.ghost_mode && <GhostBanner ghost />}
+          <DrawdownHaltBanner halts={status?.trading_halts} ghost={config?.ghost_mode} />
           <VenueHaltBanner pause={status?.venue_trading_paused} />
           <DarkFeedBanner feeds={status?.dark_market_feeds} paused={!!status?.venue_trading_paused} />
           <StalledLoopBanner loops={status?.rotation_loops} />
@@ -1263,6 +1319,7 @@ export default function DashboardPage() {
       {activeView === 'ai' && (
         <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
           {config?.ghost_mode && <GhostBanner ghost />}
+          <DrawdownHaltBanner halts={status?.trading_halts} ghost={config?.ghost_mode} />
           <VenueHaltBanner pause={status?.venue_trading_paused} />
           <DarkFeedBanner feeds={status?.dark_market_feeds} paused={!!status?.venue_trading_paused} />
           <StalledLoopBanner loops={status?.rotation_loops} />
@@ -1301,6 +1358,7 @@ export default function DashboardPage() {
         {/* Ghost mode banner */}
         {config?.ghost_mode && <GhostBanner ghost />}
           <CommunityUpdatesBanner notices={communityUpdates?.notices} engine={communityUpdates?.engine} onOpen={() => navigate('vipers')} />
+          <DrawdownHaltBanner halts={status?.trading_halts} ghost={config?.ghost_mode} />
           <VenueHaltBanner pause={status?.venue_trading_paused} />
           <DarkFeedBanner feeds={status?.dark_market_feeds} paused={!!status?.venue_trading_paused} />
           <StalledLoopBanner loops={status?.rotation_loops} />

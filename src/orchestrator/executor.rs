@@ -70,6 +70,9 @@ pub async fn evaluate_strategies(
     strategies: &[Box<dyn Strategy>],
     ctx: &StrategyContext,
 ) -> Result<StrategyEvaluationResult> {
+    // [E136] Read the daily drawdown guard once per tick, before any viper,
+    // so the operator's halt banner does not depend on which vipers are on.
+    crate::vipers::note_drawdown_tick(ctx);
     let mut entry_signals = Vec::new();
     let mut exit_signals = Vec::new();
 
@@ -246,6 +249,9 @@ pub async fn execute_strategies_concurrent(
     timeout_ms: u64,
     last_summary: &mut String,
 ) -> Result<StrategyEvaluationResult> {
+    // [E136] Read the daily drawdown guard once per tick, before any viper,
+    // so the operator's halt banner does not depend on which vipers are on.
+    crate::vipers::note_drawdown_tick(ctx);
     let mut entry_signals = Vec::new();
     let mut exit_signals = Vec::new();
     let start_all = Instant::now();

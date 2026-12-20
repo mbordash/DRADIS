@@ -1314,6 +1314,10 @@ struct StatusResponse {
     /// error. A box whose key was cancelled sat for five days with an idle
     /// sports slot and no other sign (2026-10-18 to 10-23).
     odds_feed: crate::raptors::sports_ledger::OddsFeedHealth,
+    /// [E136] Entries the engine itself is holding, with the reason: today
+    /// the daily drawdown limit, one row per guard scope it last found
+    /// tripped. Empty is the trading case.
+    trading_halts: Vec<crate::vipers::DrawdownHalt>,
 }
 
 
@@ -1375,6 +1379,7 @@ async fn get_status(State(s): State<ApiState>) -> Response {
         book_tape: crate::helpers::book_tape::stats(),
         venue_trading_paused: crate::helpers::venue_status::snapshot(),
         odds_feed: crate::raptors::sports_ledger::odds_feed_health(),
+        trading_halts: crate::vipers::drawdown_halts(),
     }).into_response()
 }
 
@@ -3453,7 +3458,7 @@ async fn get_squadron_config(
     // we return compile-time defaults directly rather than 404.
     if crate::helpers::dynamic_config::read_only_mode() {
         debug!("READ-ONLY mode: returning compile-time defaults for squadron {}", id);
-        match serde_json::to_value(&DynamicConfig::default()) {
+        match serde_json::to_value(crate::helpers::dynamic_config::read_only_defaults(false)) {
             Ok(val) => return (StatusCode::OK, Json(val)).into_response(),
             Err(e) => {
                 error!("Error serializing default config for {}: {}", id, e);
