@@ -7042,6 +7042,16 @@ pub async fn confirmed_open_positions(pool: &SqlitePool) -> Vec<(String, String)
 /// it was written after this position opened, which is when a re-booking of
 /// this position could have happened and before which only another position
 /// on the same text could have settled. See `settlement_row_covers`.
+///
+/// [B169] A leg is not a position either when two vipers hold it. On
+/// 2026-12-21 Sniper and my_closing_sniper each bought 10 NO on the same Kalshi
+/// 15-minute ETH market; Sniper's settlement (trade #2736, keyed to the leg)
+/// matched the script's on text, side, size and leg, and the script's win was
+/// never booked. A row keyed to this leg therefore covers it only when the same
+/// viper wrote it, or when either side is a `ChainAdopted` row (adoption does
+/// not know the owner, so it may be the same lot under another name). An
+/// unkeyed row stays viper-blind: its legacy writers file under fallback
+/// labels such as `ArbitrageStrategy`, and the old behavior is the safe one.
 pub async fn market_has_settlement_trade(
     pool: &SqlitePool,
     market: &str,
@@ -7049,10 +7059,11 @@ pub async fn market_has_settlement_trade(
     shares: Decimal,
     token_id: &str,
     opened_at: &str,
+    strategy: &str,
 ) -> Option<i64> {
     let share_dust = Decimal::new(1, 3); // 0.001
-    let rows: Vec<(i64, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT id, shares, token_id, ts FROM trades
+    let rows: Vec<(i64, String, Option<String>, String, String)> = sqlx::query_as(
+        "SELECT id, shares, token_id, ts, strategy FROM trades
           WHERE market = ? AND side = ? AND reason LIKE 'Settlement%'
             AND COALESCE(ghost, 0) = 0
           ORDER BY id"
@@ -7067,11 +7078,13 @@ pub async fn market_has_settlement_trade(
     // text counts.
     let opened = opened_at_or_dawn(opened_at);
     rows.iter()
-        .find(|(_, s, row_token, row_ts)| {
+        .find(|(_, s, row_token, row_ts, row_strategy)| {
             let size_matches = s.parse::<Decimal>()
                 .map(|v| (v - shares).abs() <= share_dust)
                 .unwrap_or(false);
-            size_matches && settlement_row_covers(row_token.as_deref(), row_ts, token_id, opened)
+            size_matches
+                && settlement_row_covers(row_token.as_deref(), row_ts, token_id, opened)
+                && settlement_row_same_owner(row_token.as_deref(), row_strategy, strategy)
         })
         .map(|(id, ..)| *id)
 }
@@ -7107,6 +7120,15 @@ pub fn settlement_row_covers(
             .map(|t| t.with_timezone(&Utc) >= opened)
             .unwrap_or(true),
     }
+}
+
+/// [B169] Whether a settlement row that covers this leg was written for the
+/// same holder. A keyed row from another named viper is that viper's own
+/// position on the same leg; an unkeyed row, or a `ChainAdopted` row on either
+/// side, keeps the viper-blind rule. See `market_has_settlement_trade`.
+pub fn settlement_row_same_owner(row_token: Option<&str>, row_strategy: &str, strategy: &str) -> bool {
+    const ADOPTED: &str = "ChainAdopted";
+    row_token.is_none() || row_strategy == strategy || row_strategy == ADOPTED || strategy == ADOPTED
 }
 
 /// Returns true if any resolution-time settlement row ("pending redemption") already
@@ -7738,7 +7760,7 @@ pub async fn purge_stale_open_positions_with_holdings(
                         "🧾 Resolution booking: {} {} {} sh already covered by a settled arb pair — skipping",
                         market, side, qty
                     );
-                } else if let Some(prior) = market_has_settlement_trade(pool, &market, &side, qty, &token_id, &ts).await {
+                } else if let Some(prior) = market_has_settlement_trade(pool, &market, &side, qty, &token_id, &ts, &strategy).await {
                     // Info, not debug: a skipped booking is a ledger decision
                     // the operator should be able to find, and the one that hid
                     // [B66] was logged where nobody looked.
@@ -12261,9 +12283,9 @@ mod reconcile_tests {
             Decimal::new(24, 2), "Settlement (YES+NO → $1.00)", None,
         ).await;
         // Same market and size, different strategy and side — a genuinely separate
-        // position. The side differs deliberately: the PRE-EXISTING side-scoped
-        // dedup (`market_has_settlement_trade`) also collides on market+side+shares,
-        // which is a known limitation this patch does not change. Using the other
+        // position. The side differs deliberately: the side-scoped dedup
+        // (`market_has_settlement_trade`) is viper-blind for an UNKEYED row like
+        // this pair's (only a keyed row is viper-scoped, [B169]). Using the other
         // side isolates the behavior actually under test — that the side-blind PAIR
         // check no longer suppresses a non-arb row.
         insert_open(&pool, "FairValueStrategy", "tok-fv", "MarketBoth", "NO",
@@ -12580,6 +12602,48 @@ mod reconcile_tests {
         assert!(!settlement_row_covers(None, &before, "leg-a", opened), "unkeyed and older: a previous position");
         assert!(settlement_row_covers(None, &after, "leg-a", opened), "unkeyed and later: a booking of this one");
         assert!(settlement_row_covers(None, "not a time", "leg-a", opened), "unreadable: the old behavior");
+    }
+
+    /// [B169] Which holder a covering settlement row may stand for.
+    #[test]
+    fn a_keyed_settlement_row_covers_only_its_own_viper_or_an_adopted_lot() {
+        assert!(settlement_row_same_owner(Some("leg"), "SniperStrategy", "SniperStrategy"), "same viper");
+        assert!(!settlement_row_same_owner(Some("leg"), "SniperStrategy", "Script:my_closing_sniper"), "another viper's own position");
+        assert!(settlement_row_same_owner(Some("leg"), "ChainAdopted", "SniperStrategy"), "adopted lot booked first");
+        assert!(settlement_row_same_owner(Some("leg"), "SniperStrategy", "ChainAdopted"), "adopted lot booked second");
+        assert!(settlement_row_same_owner(None, "ArbitrageStrategy", "FairValueStrategy"), "unkeyed: the old viper-blind rule");
+    }
+
+    /// [B169] Two vipers holding the same leg in the same size each book their
+    /// settlement. Replays 2026-12-21 15:15 ET on production: Sniper and
+    /// my_closing_sniper each held 10 NO on the same ETH 15-minute market;
+    /// Sniper's row was booked and the script's was skipped as its duplicate.
+    #[tokio::test]
+    async fn two_vipers_on_the_same_leg_and_size_each_book_their_settlement() {
+        let pool = mem_pool().await;
+        let text = "ETH price up in next 15 mins? — Target Price: $1,477.45";
+        let leg = "KXETH15M-26DEC211515-15#no";
+        insert_open(&pool, "SniperStrategy", leg, text, "NO", "0.983", "10", Some("0.9995"), "confirmed").await;
+        insert_open(&pool, "Script:my_closing_sniper", leg, text, "NO", "0.983", "10", Some("0.9995"), "confirmed").await;
+        let mut marks = std::collections::HashMap::new();
+        marks.insert(leg.to_string(), (Decimal::ONE, Decimal::ZERO));
+        assert_eq!(purge_stale_open_positions(&pool, &HashSet::new(), &marks, &HashSet::new()).await, 2);
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT strategy, token_id FROM trades WHERE market = ? ORDER BY id"
+        ).bind(text).fetch_all(&pool).await.unwrap();
+        assert_eq!(rows.len(), 2, "one settlement per viper: {rows:?}");
+        let mut owners: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        owners.sort();
+        assert_eq!(owners, vec!["Script:my_closing_sniper", "SniperStrategy"]);
+        assert!(rows.iter().all(|r| r.1.as_deref() == Some(leg)), "both rows name the leg");
+
+        // Each viper's own row is still booked once: a second sweep over a
+        // re-adopted copy of the script's position books nothing new.
+        insert_open(&pool, "Script:my_closing_sniper", leg, text, "NO", "0.983", "10", Some("0.9995"), "confirmed").await;
+        purge_stale_open_positions(&pool, &HashSet::new(), &marks, &HashSet::new()).await;
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM trades WHERE market = ?")
+            .bind(text).fetch_one(&pool).await.unwrap();
+        assert_eq!(n, 2, "the script's settlement is not booked twice");
     }
 
     /// [B66] Two legs with identical price, size and result are two rows; the
