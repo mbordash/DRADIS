@@ -298,6 +298,7 @@ fn default_convergence_skip_band_high()     -> Decimal { config::CONVERGENCE_SKI
 fn default_convergence_max_fee_to_target_ratio() -> Decimal { config::CONVERGENCE_MAX_FEE_TO_TARGET_RATIO }
 fn default_convergence_tp_fee_margin_mult() -> Decimal { config::CONVERGENCE_TP_FEE_MARGIN_MULT         }
 fn default_convergence_resting_tp_enabled() -> bool    { config::CONVERGENCE_RESTING_TP_ENABLED         }
+fn default_convergence_shadow_enabled()      -> bool    { config::CONVERGENCE_SHADOW_ENABLED             }
 fn default_fairvalue_obi_adverse_block()    -> Decimal { config::FAIRVALUE_OBI_ADVERSE_BLOCK           }
 fn default_fairvalue_obi_clear_secs()       -> u64     { config::FAIRVALUE_OBI_CLEAR_SECS              }
 fn default_sports_odds_regions()            -> String  { config::SPORTS_ODDS_REGIONS.to_string()       }
@@ -1567,6 +1568,9 @@ pub struct DynamicConfig {
     /// taker FAK at the bid. Stops and the Decay exit still cross.
     #[serde(default = "default_convergence_resting_tp_enabled")]
     pub convergence_resting_tp_enabled:   bool,
+    /// [E137 S] Record the observe-only shadow ledger (never trades).
+    #[serde(default = "default_convergence_shadow_enabled")]
+    pub convergence_shadow_enabled:       bool,
 
     // ── Raptor polling ────────────────────────────────────────────────────────
     // Cadence for the two credentialed, budget-metered Raptors. These are live
@@ -2139,6 +2143,7 @@ impl Default for DynamicConfig {
             convergence_max_fee_to_target_ratio: config::CONVERGENCE_MAX_FEE_TO_TARGET_RATIO,
             convergence_tp_fee_margin_mult:   config::CONVERGENCE_TP_FEE_MARGIN_MULT,
             convergence_resting_tp_enabled:   config::CONVERGENCE_RESTING_TP_ENABLED,
+            convergence_shadow_enabled:       config::CONVERGENCE_SHADOW_ENABLED,
 
             fairvalue_obi_adverse_block:      config::FAIRVALUE_OBI_ADVERSE_BLOCK,
             fairvalue_obi_clear_secs:         config::FAIRVALUE_OBI_CLEAR_SECS,
@@ -4037,7 +4042,7 @@ mod tests {
             "fairvalue_settle_hold_secs", "fairvalue_settle_hold_min_prob",
             "fairvalue_bail_secs", "fairvalue_bail_prob", "fairvalue_min_exit_bid",
             "fairvalue_stop_counterfactual_record",
-            "convergence_max_fee_to_target_ratio", "convergence_tp_fee_margin_mult", "convergence_resting_tp_enabled",
+            "convergence_max_fee_to_target_ratio", "convergence_tp_fee_margin_mult", "convergence_resting_tp_enabled", "convergence_shadow_enabled",
             "gboost_planb_trade_size_usdc", "gboost_planb_margin", "gboost_planb_side_margin", "gboost_planb_take_profit_pct", "gboost_planb_stop_loss_pct", "gboost_planb_tp_ceiling",
             "gboost_planb_min_ask", "gboost_planb_max_ask", "gboost_planb_first_minute", "gboost_planb_last_minute",
             "gboost_resting_tp_enabled",

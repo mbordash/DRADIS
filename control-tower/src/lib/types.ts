@@ -249,6 +249,7 @@ export interface DynamicConfig {
   convergence_max_fee_to_target_ratio: string;
   convergence_tp_fee_margin_mult:   string;
   convergence_resting_tp_enabled:   boolean;
+  convergence_shadow_enabled:       boolean;
 
   // Raptor polling — live cadence + budget thresholds for the two credentialed,
   // budget-metered Raptors. Numbers, not Decimal strings.

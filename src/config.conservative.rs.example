@@ -2465,6 +2465,11 @@ pub const CONVERGENCE_TP_FEE_MARGIN_MULT: Decimal = dec!(1.50);
 /// hit rate falls from 87% to 77%. Polymarket International only. Conservative: on.
 pub const CONVERGENCE_RESTING_TP_ENABLED: bool = true;
 
+/// [E137 S] Record Convergence's observe-only shadow ledger (four lanes, BTC
+/// hourly, 10:00–15:30 ET). Never places an order; runs whether or not the
+/// viper is enabled. Hot-reloadable via `convergence_shadow_enabled`.
+pub const CONVERGENCE_SHADOW_ENABLED: bool = true;
+
 /// Catastrophic stop applied BEFORE fill-confirmation (negative = loss fraction).
 pub const CONVERGENCE_CATASTROPHIC_SL_PCT: Decimal = dec!(-0.12); // 2026-07-10: conservative caps the catastrophic tail tightest.
 

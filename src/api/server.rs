@@ -945,6 +945,26 @@ async fn get_fairvalue_stop_counterfactual(Query(q): Query<AssetQuery>) -> Respo
     Json(serde_json::json!({ "summary": summary, "rows": rows })).into_response()
 }
 
+/// GET /api/convergence/shadow?asset=btc&limit=DAYS
+///
+/// [E137 S] Convergence's observe-only shadow ledger: per lane and side (plus
+/// an `all` row per lane), open and settled rows, wins, net P&L per contract
+/// held to settlement after the taker fee, the opposite side's net at the same
+/// instants, and the day-clustered standard error. `limit` is the look-back in
+/// days (default 60, max 365).
+async fn get_convergence_shadow(Query(q): Query<AssetQuery>) -> Response {
+    let asset = q.asset.clone().unwrap_or_else(|| "btc".to_string()).to_lowercase();
+    let Some(pool) = db::pool_for_opt_retry(Some(&asset)).await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, format!("no database for asset '{asset}'")).into_response();
+    };
+    let days = q.limit.unwrap_or(60).clamp(1, 365);
+    let since = chrono::Utc::now().timestamp() - days * 86_400;
+    match db::convergence_shadow_summary(&pool, &asset, since).await {
+        Ok(cells) => Json(serde_json::json!({ "asset": asset, "days": days, "lanes": cells })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("convergence shadow read failed: {e}")).into_response(),
+    }
+}
+
 /// GET /api/gboost/planb/status?asset=btc
 ///
 /// The GBoost plan-B training pipeline's full state for one asset: backfill
@@ -5198,6 +5218,7 @@ pub async fn run_api_server(
         .route("/api/latency",               get(get_latency))
         .route("/api/load",                  get(get_load))
         .route("/api/vipers/status",         get(get_vipers_status))
+        .route("/api/convergence/shadow",    get(get_convergence_shadow))
         .route("/api/bookline/record",       get(get_bookline_record))
         .route("/api/gboost/planb/status",   get(get_gboost_planb_status))
         .route("/api/fairvalue/stop-counterfactual", get(get_fairvalue_stop_counterfactual))

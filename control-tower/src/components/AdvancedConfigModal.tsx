@@ -236,7 +236,8 @@ export default function AdvancedConfigModal({ viperName, config, onPatch, onClos
         <div className="px-5 py-2 overflow-y-auto">
           {!enabled && (
             <div className="my-2 text-[11px] text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded px-2 py-1">
-              This viper is disabled — changes are saved but take effect only when enabled.
+              This viper is disabled — changes are saved but take effect only when enabled
+              {fields.some(f => f.enable_key === null) ? ', except settings that say they run either way (such as a shadow ledger).' : '.'}
             </div>
           )}
           {isLoading && <p className="py-6 text-center text-xs text-gray-500">Loading schema…</p>}

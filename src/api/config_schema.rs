@@ -933,6 +933,12 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
              goes fee-free: at $0.65 on a 7% target the break-even hit rate falls from 87% to 77%, which is a \
              cheaper trade, not a tradeable one. Polymarket International only: Kalshi and Polymarket US ignore \
              the signal and keep the taker take-profit.").venues(VENUE_INTL));
+        v.push(F::new(g, None, "convergence_shadow_enabled", "Shadow Ledger", "bool", true,
+            "Record Convergence's observe-only research ledger (E137): on BTC hourly markets, 10:00–15:30 ET, the \
+             first qualifying minute per hour in four lanes (the full gate stack; the stack without the ETF pulse, \
+             direction from CVD; a fade of persistent BTC drift; a fixed-side control), at the real ask, with the \
+             opposite side's ask at the same instant, scored at settlement net of the taker fee. Never places an \
+             order and runs whether or not Convergence is enabled. Read the record at GET /api/convergence/shadow."));
     }
 
     // ── FairValue ─────────────────────────────────────────────────────────────

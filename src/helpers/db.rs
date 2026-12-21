@@ -1611,6 +1611,198 @@ pub async fn anchor_shadow_abandon(pool: &SqlitePool, id: i64, reason: &str) -> 
     }
 }
 
+// ── [E137 S] Convergence shadow ledger ──────────────────────────────────────
+
+/// One would-be Convergence entry, as recorded.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConvergenceShadowRow {
+    pub asset: String,
+    pub lane: String,
+    pub squadron_id: String,
+    pub condition_id: String,
+    pub token_id: String,
+    pub comp_token_id: String,
+    pub market: String,
+    pub side: String,
+    pub close_s: i64,
+    pub secs_left: i64,
+    pub entry_ask: f64,
+    pub comp_ask: f64,
+    pub entry_bid: f64,
+    pub contracts: f64,
+    pub entry_fee: f64,
+    pub comp_fee: f64,
+    pub spot: f64,
+    pub strike: f64,
+    pub signals: String,
+}
+
+/// An open ledger row, as the settlement sweep needs it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ConvergenceShadowOpen {
+    pub id: i64,
+    pub lane: String,
+    pub condition_id: String,
+    pub token_id: String,
+    pub market: String,
+    pub side: String,
+    pub close_s: i64,
+    pub entry_ask: f64,
+    pub comp_ask: f64,
+    pub contracts: f64,
+    pub entry_fee: f64,
+    pub comp_fee: f64,
+}
+
+/// Record a would-be entry. `Ok(true)` when written, `Ok(false)` when this
+/// lane already has a row for this close (the unique index), `Err` on a failed
+/// write, after which the caller may try again on a later tick.
+pub async fn convergence_shadow_open(pool: &SqlitePool, r: &ConvergenceShadowRow) -> Result<bool> {
+    let res = sqlx::query(
+        "INSERT OR IGNORE INTO convergence_shadow
+            (asset, lane, squadron_id, condition_id, token_id, comp_token_id, market, side, close_s, opened_at,
+             secs_left, entry_ask, comp_ask, entry_bid, contracts, entry_fee, comp_fee, spot, strike, signals)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(&r.asset).bind(&r.lane).bind(&r.squadron_id).bind(&r.condition_id).bind(&r.token_id)
+        .bind(&r.comp_token_id).bind(&r.market).bind(&r.side).bind(r.close_s).bind(Utc::now().to_rfc3339())
+        .bind(r.secs_left).bind(r.entry_ask).bind(r.comp_ask).bind(r.entry_bid).bind(r.contracts)
+        .bind(r.entry_fee).bind(r.comp_fee).bind(r.spot).bind(r.strike).bind(&r.signals)
+        .execute(pool).await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// The (lane, close_s) pairs already recorded at or after `since_close_s`, so
+/// a restarted engine does not try to write them again. `None` on a failed read.
+pub async fn convergence_shadow_recorded(pool: &SqlitePool, asset: &str, since_close_s: i64) -> Option<Vec<(String, i64)>> {
+    sqlx::query_as::<_, (String, i64)>(
+        "SELECT lane, close_s FROM convergence_shadow WHERE asset = ? AND close_s >= ?")
+        .bind(asset).bind(since_close_s)
+        .fetch_all(pool).await
+        .map_err(|e| warn!("⚠️ DB convergence shadow read failed: {}", e)).ok()
+}
+
+/// Rows still unscored whose market has closed. `None` on a failed read.
+pub async fn convergence_shadow_due(pool: &SqlitePool, asset: &str, now_s: i64) -> Option<Vec<ConvergenceShadowOpen>> {
+    sqlx::query_as::<_, ConvergenceShadowOpen>(
+        "SELECT id, lane, condition_id, token_id, market, side, close_s, entry_ask, comp_ask, contracts, entry_fee, comp_fee
+           FROM convergence_shadow
+          WHERE asset = ? AND closed_at IS NULL AND close_s <= ?
+          ORDER BY close_s LIMIT 64")
+        .bind(asset).bind(now_s)
+        .fetch_all(pool).await
+        .map_err(|e| warn!("⚠️ DB convergence shadow due read failed: {}", e)).ok()
+}
+
+/// Rows still open whose market has not closed, for bid tracking. `None` on a
+/// failed read.
+pub async fn convergence_shadow_live(pool: &SqlitePool, asset: &str, now_s: i64) -> Option<Vec<ConvergenceShadowOpen>> {
+    sqlx::query_as::<_, ConvergenceShadowOpen>(
+        "SELECT id, lane, condition_id, token_id, market, side, close_s, entry_ask, comp_ask, contracts, entry_fee, comp_fee
+           FROM convergence_shadow
+          WHERE asset = ? AND closed_at IS NULL AND close_s > ?")
+        .bind(asset).bind(now_s)
+        .fetch_all(pool).await
+        .map_err(|e| warn!("⚠️ DB convergence shadow live read failed: {}", e)).ok()
+}
+
+/// Score a row at the venue's resolution price. Peak/trough are the extremes of
+/// the entry side's bid seen while the row was open (`None` when the engine saw
+/// no bid for it, e.g. after a restart or a squadron hop).
+#[allow(clippy::too_many_arguments)]
+pub async fn convergence_shadow_settle(
+    pool: &SqlitePool, id: i64, settle_px: f64, pnl_hold: f64, comp_pnl_hold: f64,
+    peak: Option<(f64, String)>, trough: Option<(f64, String)>,
+) -> bool {
+    let (pk, pk_at) = peak.map_or((None, None), |(p, t)| (Some(p), Some(t)));
+    let (tr, tr_at) = trough.map_or((None, None), |(p, t)| (Some(p), Some(t)));
+    match sqlx::query(
+        "UPDATE convergence_shadow
+            SET closed_at = ?, settle_px = ?, pnl_hold = ?, comp_pnl_hold = ?, exit_reason = 'settled',
+                peak_bid = ?, peak_at = ?, trough_bid = ?, trough_at = ?
+          WHERE id = ? AND closed_at IS NULL")
+        .bind(Utc::now().to_rfc3339()).bind(settle_px).bind(pnl_hold).bind(comp_pnl_hold)
+        .bind(pk).bind(pk_at).bind(tr).bind(tr_at).bind(id)
+        .execute(pool).await
+    {
+        Ok(r) => r.rows_affected() > 0,
+        Err(e) => { error!("❌ DB convergence shadow settle failed: {}", e); false }
+    }
+}
+
+/// Close a row the venue never resolved, with no P&L (no outcome, not a loss).
+pub async fn convergence_shadow_abandon(pool: &SqlitePool, id: i64, reason: &str) -> bool {
+    match sqlx::query(
+        "UPDATE convergence_shadow SET closed_at = ?, exit_reason = ? WHERE id = ? AND closed_at IS NULL")
+        .bind(Utc::now().to_rfc3339()).bind(reason).bind(id)
+        .execute(pool).await
+    {
+        Ok(r) => r.rows_affected() > 0,
+        Err(e) => { error!("❌ DB convergence shadow abandon failed: {}", e); false }
+    }
+}
+
+/// One lane/side cell of the shadow ledger's record.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ConvergenceShadowCell {
+    pub lane: String,
+    pub side: String,
+    pub open: i64,
+    pub settled: i64,
+    pub wins: i64,
+    pub contracts: f64,
+    pub net_usd: f64,
+    pub net_per_contract: f64,
+    pub comp_net_usd: f64,
+    pub comp_net_per_contract: f64,
+    /// Day-clustered standard error of the per-contract net (rows grouped by
+    /// the UTC day of the close), 0 with fewer than two days.
+    pub se_per_contract: f64,
+    pub abandoned: i64,
+}
+
+/// The ledger's record on one asset, per lane and side, over closes at or
+/// after `since_close_s`.
+pub async fn convergence_shadow_summary(pool: &SqlitePool, asset: &str, since_close_s: i64) -> Result<Vec<ConvergenceShadowCell>> {
+    let rows: Vec<(String, String, i64, Option<String>, Option<f64>, f64, Option<f64>, Option<f64>, Option<String>)> = sqlx::query_as(
+        "SELECT lane, side, close_s, closed_at, settle_px, contracts, pnl_hold, comp_pnl_hold, exit_reason
+           FROM convergence_shadow WHERE asset = ? AND close_s >= ?")
+        .bind(asset).bind(since_close_s)
+        .fetch_all(pool).await?;
+    let mut cells: std::collections::BTreeMap<(String, String), (ConvergenceShadowCell, std::collections::BTreeMap<i64, (f64, f64)>)> = Default::default();
+    for (lane, side, close_s, closed_at, settle_px, contracts, pnl, comp, reason) in rows {
+        for key in [(lane.clone(), side.clone()), (lane.clone(), "all".to_string())] {
+            let (c, days) = cells.entry(key.clone()).or_insert_with(|| (ConvergenceShadowCell { lane: key.0.clone(), side: key.1.clone(), ..Default::default() }, Default::default()));
+            match (closed_at.as_ref(), pnl) {
+                (None, _) => c.open += 1,
+                (Some(_), Some(p)) => {
+                    c.settled += 1;
+                    if settle_px.unwrap_or(0.0) >= 0.999 { c.wins += 1; }
+                    c.contracts += contracts;
+                    c.net_usd += p;
+                    c.comp_net_usd += comp.unwrap_or(0.0);
+                    let d = days.entry(close_s.div_euclid(86_400)).or_default();
+                    d.0 += p; d.1 += contracts;
+                }
+                (Some(_), None) => { if reason.is_some() { c.abandoned += 1; } }
+            }
+        }
+    }
+    Ok(cells.into_values().map(|(mut c, days)| {
+        if c.contracts > 0.0 {
+            c.net_per_contract = c.net_usd / c.contracts;
+            c.comp_net_per_contract = c.comp_net_usd / c.contracts;
+        }
+        // Ratio estimator, clustered by day: SE of sum(pnl)/sum(contracts).
+        let g = days.len() as f64;
+        if g >= 2.0 && c.contracts > 0.0 {
+            let m = c.net_per_contract;
+            let ss: f64 = days.values().map(|(p, n)| { let e = p - m * n; e * e }).sum();
+            c.se_per_contract = (g / (g - 1.0) * ss).sqrt() / c.contracts;
+        }
+        c
+    }).collect())
+}
+
 /// One lane's record on one asset, from its settled rows.
 pub async fn anchor_shadow_summary(pool: &SqlitePool, asset: &str, lane: &str) -> AnchorLaneSummary {
     let row: Option<(i64, i64, i64, Option<f64>, Option<f64>)> = sqlx::query_as(
@@ -2305,6 +2497,51 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) {
     // SQLite has no ADD COLUMN IF NOT EXISTS, so the duplicate-column error on
     // an upgraded database is the expected no-op.
     let _ = sqlx::query("ALTER TABLE anchor_shadow ADD COLUMN ghost INTEGER").execute(pool).await;
+
+    // [E137 S] Convergence's observe-only shadow ledger
+    // (`vipers::convergence_shadow`). Never a position, never a trade row: one
+    // would-be entry per lane per hourly close, with the real ask, the opposite
+    // side's ask at the same instant and every gate input, scored at the
+    // venue's resolution net of the taker fee. The unique index makes the
+    // write idempotent across squadron hops and restarts.
+    let _ = sqlx::query(
+        "CREATE TABLE IF NOT EXISTS convergence_shadow (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            asset         TEXT    NOT NULL,
+            lane          TEXT    NOT NULL,
+            squadron_id   TEXT    NOT NULL,
+            condition_id  TEXT    NOT NULL,
+            token_id      TEXT    NOT NULL,
+            comp_token_id TEXT    NOT NULL,
+            market        TEXT    NOT NULL,
+            side          TEXT    NOT NULL,
+            close_s       INTEGER NOT NULL,
+            opened_at     TEXT    NOT NULL,
+            secs_left     INTEGER NOT NULL,
+            entry_ask     REAL    NOT NULL,
+            comp_ask      REAL    NOT NULL,
+            entry_bid     REAL    NOT NULL,
+            contracts     REAL    NOT NULL,
+            entry_fee     REAL    NOT NULL,
+            comp_fee      REAL    NOT NULL,
+            spot          REAL    NOT NULL,
+            strike        REAL    NOT NULL,
+            signals       TEXT    NOT NULL,
+            peak_bid      REAL,
+            trough_bid    REAL,
+            peak_at       TEXT,
+            trough_at     TEXT,
+            closed_at     TEXT,
+            settle_px     REAL,
+            pnl_hold      REAL,
+            comp_pnl_hold REAL,
+            exit_reason   TEXT
+        )"
+    ).execute(pool).await;
+    let _ = sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS convergence_shadow_lane_close
+            ON convergence_shadow (asset, lane, close_s)"
+    ).execute(pool).await;
     // `basis_spread`: interquartile range of the basis samples the anchor was
     // read from, in the oracle's units; `spot_range`: how far the oracle moved
     // over the same window. Both describe whether the anchor was a level or a

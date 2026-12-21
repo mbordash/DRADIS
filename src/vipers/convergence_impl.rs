@@ -133,7 +133,7 @@ impl ConvergenceStrategyImpl {
         }
     }
 
-    fn is_btc(ctx: &StrategyContext) -> bool {
+    pub(crate) fn is_btc(ctx: &StrategyContext) -> bool {
         // Intl squadrons carry the underlying in crypto_filter ("BTC"); US
         // crypto-wing squadrons carry a venue key ("US-CRYPTO"), so fall back
         // to the market name to recognize a BTC market there.
@@ -189,12 +189,173 @@ fn velocity_opposes_entry(velocity: Decimal, want_bull: bool, deadband: Decimal)
     if want_bull { velocity <= -deadband } else { velocity >= deadband }
 }
 
+/// Where a gate stack takes its direction from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Direction {
+    /// The live viper: the Tide pulse sign, then coherence, then CVD confirms.
+    Pulse,
+    /// [E137 S] `no_pulse` lane: CVD past the confirm margin picks the side;
+    /// pulse and coherence are not consulted.
+    Cvd,
+}
+
+/// Convergence's signal gates, from the direction through the adverse-book
+/// veto, with no side effects: `Ok(want_bull)` when every gate passes, else the
+/// refusal the operator sees. The live viper and the E137 shadow ledger share
+/// it, so a ledger lane is the live stack and not a copy of it. Scope, warmup,
+/// persistence, price, cooldown and exposure gates stay with the caller.
+pub(crate) fn signal_gates(ctx: &StrategyContext, dir: Direction) -> std::result::Result<bool, &'static str> {
+    let dc = &ctx.dynamic_config;
+    let snap = &ctx.snapshot;
+    let (pulse, coh, cvd, oi) = (snap.institutional_pulse, snap.tide_coherence, snap.cvd_ratio, snap.oi_delta_pct);
+    let bull_cvd = cvd >= dec!(1) + dc.convergence_cvd_confirm_margin;
+    let bear_cvd = cvd > dec!(0) && cvd <= dec!(1) - dc.convergence_cvd_confirm_margin;
+
+    // `want_bear` is tracked apart from `!want_bull` for the exhaustion check:
+    // with a non-positive pulse threshold both can hold at once, and the live
+    // stack has always applied both exhaustion branches then.
+    let (want_bull, want_bear) = match dir {
+        Direction::Pulse => {
+            // Direction from the institutional pulse sign (also gates US hours,
+            // since the pulse is zero outside the cash session).
+            let want_bull = pulse >= dc.convergence_pulse_threshold;
+            let want_bear = pulse <= -dc.convergence_pulse_threshold;
+            if !want_bull && !want_bear { return Err("no institutional pulse (or outside US hours)"); }
+            // The three ETFs must cohere.
+            if coh < dc.convergence_coherence_min { return Err("ETF tide not coherent"); }
+            (want_bull, want_bear)
+        }
+        Direction::Cvd => {
+            if !bull_cvd && !bear_cvd { return Err("taker flow (CVD) gives no direction"); }
+            (bull_cvd, !bull_cvd)
+        }
+    };
+
+    // Open interest must not be unwinding (de-leveraging / squeeze).
+    if oi < config::CONVERGENCE_OI_MIN_BUILD { return Err("open interest unwinding"); }
+
+    // ── 60m drift exhaustion ceiling (2026-06-30) ─────────────────────────────
+    // Block when BTC has already moved hard in the entry direction over the
+    // last hour: the move is priced in and prone to revert. Audit: losers
+    // entered at avg |drift_60m| ≈ $116 vs winners ≈ $34.
+    let exhaustion_thr = config::oracle_threshold(config::CONVERGENCE_EXHAUSTION_DRIFT_60M_PCT, snap.oracle_price);
+    let drift_60m = snap.oracle_drift_60m;
+    if (want_bull && drift_60m >= exhaustion_thr) || (want_bear && drift_60m <= -exhaustion_thr) {
+        return Err("60m drift exhausted (move priced in)");
+    }
+
+    // ── Drift coherence: 10m and 60m must not disagree (2026-08-11) ───────────
+    // The exhaustion ceiling only catches drift ALREADY RUN IN the entry
+    // direction. It cannot see the opposite failure: a short-term bounce against
+    // a strong hourly downtrend, which reads as fresh momentum but is a
+    // counter-trend entry (trade id 347: drift_10m +78.3 against drift_60m
+    // −361.8, bought YES at $0.66, stopped −13.6% sixty seconds later). Only
+    // fires when BOTH legs clear the deadband: one flat leg is "no opinion".
+    let coherence_deadband = config::oracle_threshold(dc.convergence_drift_coherence_deadband_pct, snap.oracle_price);
+    if drift_incoherent(snap.oracle_drift_10m, drift_60m, coherence_deadband) {
+        return Err("10m/60m drift disagree (counter-trend)");
+    }
+
+    // ── Velocity opposition veto (2026-08-11) ─────────────────────────────────
+    // Never pay up for a side the price is actively moving away from (trade id
+    // 347 bought YES at 5 s velocity −4.01). A deadband, NOT a confirmation
+    // requirement: velocity is 0 when the feed is flat, and the batch winner
+    // (id 344) entered at exactly 0.00.
+    let velocity_deadband = config::oracle_threshold(dc.convergence_velocity_opposition_pct, snap.oracle_price);
+    if velocity_opposes_entry(snap.velocity, want_bull, velocity_deadband) {
+        return Err("oracle velocity opposes entry");
+    }
+
+    // Derivatives taker flow must CONFIRM the side. `cvd == 0` means no FAPI
+    // data, so no confirmation: stand down.
+    if !(if want_bull { bull_cvd } else { bear_cvd }) {
+        return Err("taker flow (CVD) does not confirm");
+    }
+
+    // ── Adverse order-book imbalance gate (2026-06-30) ────────────────────────
+    // Never enter INTO a book stacked the other way. obi_yes = (yes_bid −
+    // yes_ask)/total. Audit (15 trades): every NO entry with obi_yes > +0.5
+    // lost (4/4); no winner on either side had adverse OBI ≥ 0.5. Inputs follow
+    // `obi_use_whole_book`; the empty-book fallback stays 0 (neutral): no data
+    // is not evidence of an adverse book.
+    if obi_adverse(ctx, want_bull) { return Err("book stacked against entry (OBI)"); }
+    Ok(want_bull)
+}
+
+/// YES-side order-book imbalance, (bid − ask)/(bid + ask) depth, 0 on an empty book.
+pub(crate) fn obi_yes(ctx: &StrategyContext) -> Decimal {
+    let (b, a) = ctx.snapshot.yes_depths(ctx.dynamic_config.obi_use_whole_book);
+    if b + a > dec!(0) { (b - a) / (b + a) } else { dec!(0) }
+}
+
+fn obi_adverse(ctx: &StrategyContext, want_bull: bool) -> bool {
+    let o = obi_yes(ctx);
+    let block = ctx.dynamic_config.convergence_obi_adverse_block;
+    if want_bull { o < -block } else { o > block }
+}
+
+/// Convergence's price gates on the side it would buy, with no side effects:
+/// the entry band, the coin-flip skip band, the spread cap and the
+/// fee-dominated veto (placed last on purpose: the refusal the operator sees is
+/// "a live signal, in band, declined for its fee").
+pub(crate) fn price_gates(dc: &crate::helpers::dynamic_config::DynamicConfig, ask: Decimal, bid: Decimal) -> std::result::Result<(), String> {
+    if ask < dc.convergence_min_entry_price || ask > dc.convergence_max_entry_price {
+        return Err("ask outside entry price band".to_string());
+    }
+    // Coin-flip skip band: avoid the ~$0.50 zone (max binary uncertainty, most
+    // gap-prone near resolution; the audit's worst price band).
+    if dc.convergence_skip_band_low < dc.convergence_skip_band_high
+        && ask >= dc.convergence_skip_band_low
+        && ask <= dc.convergence_skip_band_high
+    {
+        return Err("coin-flip price band".to_string());
+    }
+    let spread = if ask > dec!(0) { (ask - bid) / ask } else { Decimal::ONE };
+    if spread > dc.convergence_max_token_spread_pct {
+        return Err("spread too wide".to_string());
+    }
+    // Both legs pay the taker fee; measured against the configured target, not
+    // the fee-floored one the exit uses. Zero on a venue with no taker fee.
+    if let Some(reason) = crate::vipers::fee_dominated_entry(
+        ask, dc.convergence_target_profit_pct, dc.convergence_max_fee_to_target_ratio,
+    ) {
+        return Err(reason);
+    }
+    Ok(())
+}
+
+/// A persistence streak: (condition_id, want_bull, first_seen, last_seen).
+pub(crate) type Streak = Option<(String, bool, Instant, Instant)>;
+
+/// Advance a persistence streak with a sighting at `now` and say whether the
+/// signal has held for CONVERGENCE_ENTRY_PERSISTENCE_SECS. A direction flip, a
+/// market change or a gap over CONVERGENCE_SIGNAL_CONTINUITY_GAP_SECS restarts it.
+pub(crate) fn streak_holds(streak: &mut Streak, condition_id: &str, want_bull: bool, now: Instant) -> bool {
+    match streak.as_mut() {
+        Some((cid, dir, first_seen, last_seen))
+            if cid == condition_id
+                && *dir == want_bull
+                && now.saturating_duration_since(*last_seen).as_secs() <= config::CONVERGENCE_SIGNAL_CONTINUITY_GAP_SECS =>
+        {
+            *last_seen = now;
+            now.saturating_duration_since(*first_seen).as_secs() >= config::CONVERGENCE_ENTRY_PERSISTENCE_SECS
+        }
+        _ => {
+            *streak = Some((condition_id.to_string(), want_bull, now, now));
+            false
+        }
+    }
+}
+
 #[async_trait]
 impl Strategy for ConvergenceStrategyImpl {
     async fn evaluate_entry(&self, ctx: &StrategyContext) -> Result<StrategySignal> {
         let dc = &ctx.dynamic_config;
         // "Why no trades?" registry feed (GET /api/vipers/status).
         let idle = |r: &str| crate::helpers::viper_status::report_reason(&ctx.crypto_filter, &self.name(), r);
+        // [E137 S] The observe-only shadow ledger records before any gate,
+        // whether or not the viper is enabled or the drawdown halt is on.
+        crate::vipers::convergence_shadow::observe(ctx);
         if !dc.enable_convergence {
             idle("disabled in config");
             return Ok(StrategySignal::NoSignal);
@@ -224,129 +385,13 @@ impl Strategy for ConvergenceStrategyImpl {
 
         let snap   = &ctx.snapshot;
         let market = &ctx.market;
+        let (pulse, coh, cvd, oi) = (snap.institutional_pulse, snap.tide_coherence, snap.cvd_ratio, snap.oi_delta_pct);
 
-        // ── Macro conviction ─────────────────────────────────────────────────
-        let pulse = snap.institutional_pulse;
-        let coh   = snap.tide_coherence;
-        let cvd   = snap.cvd_ratio;
-        let oi    = snap.oi_delta_pct;
-
-        // Direction from the institutional pulse sign (also gates US-hours, since
-        // pulse is zero outside the cash session → neither branch fires).
-        let want_bull = pulse >= dc.convergence_pulse_threshold;
-        let want_bear = pulse <= -dc.convergence_pulse_threshold;
-        if !want_bull && !want_bear {
-            idle("no institutional pulse (or outside US hours)");
-            return Ok(StrategySignal::NoSignal);
-        }
-
-        // The three ETFs must cohere.
-        if coh < dc.convergence_coherence_min {
-            idle("ETF tide not coherent");
-            return Ok(StrategySignal::NoSignal);
-        }
-
-        // Open interest must not be unwinding (de-leveraging / squeeze).
-        if oi < config::CONVERGENCE_OI_MIN_BUILD {
-            idle("open interest unwinding");
-            return Ok(StrategySignal::NoSignal);
-        }
-
-        // ── 60m drift exhaustion ceiling (2026-06-30) ─────────────────────────
-        // Block when BTC has already moved hard in the entry direction over the
-        // last hour — the move is priced in and prone to revert. Audit: losers
-        // entered at avg |drift_60m| ≈ $116 vs winners ≈ $34.
-        let exhaustion_thr = config::oracle_threshold(
-            config::CONVERGENCE_EXHAUSTION_DRIFT_60M_PCT, snap.oracle_price);
-        let drift_60m = snap.oracle_drift_60m;
-        if (want_bull && drift_60m >= exhaustion_thr)
-            || (want_bear && drift_60m <= -exhaustion_thr)
-        {
-            debug!(" Convergence blocked: 60m drift exhausted ({:.0} vs ±{:.0}) — move already priced in",
-                drift_60m, exhaustion_thr);
-            idle("60m drift exhausted (move priced in)");
-            return Ok(StrategySignal::NoSignal);
-        }
-
-        // ── Drift coherence: 10m and 60m must not disagree (2026-08-11) ───────
-        // The exhaustion ceiling above only catches drift ALREADY RUN IN the entry
-        // direction. It cannot see the opposite failure: a short-term bounce
-        // against a strong hourly downtrend, which reads as fresh momentum to the
-        // pulse but is a counter-trend entry. Trade id 347 was exactly that —
-        // drift_10m +78.3 (bullish) against drift_60m −361.8 (strongly bearish),
-        // bought YES at $0.66, stopped −13.6% sixty seconds later. The winner in
-        // the same batch (id 344) had both legs bearish and agreeing.
-        //
-        // Only fires when BOTH legs clear the deadband: one flat leg is "no
-        // opinion", not a conflict.
-        let drift_10m = snap.oracle_drift_10m;
-        let coherence_deadband = config::oracle_threshold(
-            dc.convergence_drift_coherence_deadband_pct, snap.oracle_price);
-        if drift_incoherent(drift_10m, drift_60m, coherence_deadband) {
-            debug!(" Convergence blocked: drift incoherent (10m={:.0} vs 60m={:.0}, deadband=±{:.0}) — counter-trend bounce",
-                drift_10m, drift_60m, coherence_deadband);
-            idle("10m/60m drift disagree (counter-trend)");
-            return Ok(StrategySignal::NoSignal);
-        }
-
-        // ── Velocity opposition veto (2026-08-11) ─────────────────────────────
-        // Never pay up for a side the price is actively moving away from. Trade
-        // id 347 bought YES while the 5s oracle velocity was −4.01.
-        //
-        // A deadband, NOT a confirmation requirement: `velocity` is 0 when the
-        // feed is flat or history is short, and the batch winner (id 344) entered
-        // at velocity exactly 0.00 — demanding positive confirmation would have
-        // blocked the only good trade of the day.
-        let velocity = snap.velocity;
-        let velocity_deadband = config::oracle_threshold(
-            dc.convergence_velocity_opposition_pct, snap.oracle_price);
-        if velocity_opposes_entry(velocity, want_bull, velocity_deadband) {
-            debug!(" Convergence blocked: velocity {:.2} opposes {} entry (deadband=±{:.2})",
-                velocity, if want_bull { "bull" } else { "bear" }, velocity_deadband);
-            idle("oracle velocity opposes entry");
-            return Ok(StrategySignal::NoSignal);
-        }
-
-        // Derivatives taker flow must CONFIRM the side. `cvd == 0` means no FAPI
-        // data → no confirmation → stand down (conviction requires live confirmation).
-        let cvd_confirms = if want_bull {
-            cvd >= dec!(1) + dc.convergence_cvd_confirm_margin
-        } else {
-            cvd > dec!(0) && cvd <= dec!(1) - dc.convergence_cvd_confirm_margin
+        // ── Signal gates (shared with the E137 shadow ledger) ────────────────
+        let want_bull = match signal_gates(ctx, Direction::Pulse) {
+            Ok(b) => b,
+            Err(reason) => { idle(reason); return Ok(StrategySignal::NoSignal); }
         };
-        if !cvd_confirms {
-            idle("taker flow (CVD) does not confirm");
-            return Ok(StrategySignal::NoSignal);
-        }
-
-        // ── Adverse order-book imbalance gate (2026-06-30) ────────────────────
-        // Direction comes from the slow institutional pulse, but we must not enter
-        // INTO a book stacked the other way. obi_yes = (yes_bid − yes_ask)/total.
-        // Audit (15 trades): every NO entry with obi_yes > +0.5 lost (4/4, incl. a
-        // −20.9% catastrophic); no winner on either side had adverse OBI ≥ 0.5.
-        //   NO  (want_bear): adverse if YES has buy pressure  → obi_yes > +block
-        //   YES (want_bull): adverse if YES has sell pressure → obi_yes < −block
-        // Inputs follow `obi_use_whole_book`. The empty-book fallback stays 0
-        // (neutral) rather than the shared accessor's -1: this gate is about an
-        // adverse book in a known direction, and no data is not evidence of one.
-        let (yes_bid_d, yes_ask_d) = snap.yes_depths(dc.obi_use_whole_book);
-        let yes_depth = yes_bid_d + yes_ask_d;
-        let obi_yes = if yes_depth > dec!(0) {
-            (yes_bid_d - yes_ask_d) / yes_depth
-        } else {
-            dec!(0)
-        };
-        let obi_adverse = if want_bull {
-            obi_yes < -dc.convergence_obi_adverse_block
-        } else {
-            obi_yes > dc.convergence_obi_adverse_block
-        };
-        if obi_adverse {
-            debug!(" Convergence blocked: adverse OBI (obi_yes={:.2}, want_bull={}) — book stacked against entry",
-                obi_yes, want_bull);
-            idle("book stacked against entry (OBI)");
-            return Ok(StrategySignal::NoSignal);
-        }
 
         // ── Entry-signal persistence debounce (anti-burst, 2026-07-15) ───────
         // All signal gates passed. Require the signal to hold continuously for
@@ -355,24 +400,7 @@ impl Strategy for ConvergenceStrategyImpl {
         // stopped <70s after entry), while genuine institutional flow persists.
         // A direction flip or a sighting gap > CONTINUITY_GAP resets the clock.
         if let Ok(mut streak) = self.signal_streak.lock() {
-            let now = Instant::now();
-            let held_long_enough = match streak.as_mut() {
-                Some((cid, dir, first_seen, last_seen))
-                    if *cid == market.condition_id
-                        && *dir == want_bull
-                        && last_seen.elapsed().as_secs()
-                            <= config::CONVERGENCE_SIGNAL_CONTINUITY_GAP_SECS =>
-                {
-                    *last_seen = now;
-                    first_seen.elapsed().as_secs() >= config::CONVERGENCE_ENTRY_PERSISTENCE_SECS
-                }
-                _ => {
-                    // First sighting, direction flip, market rotation, or stale streak.
-                    *streak = Some((market.condition_id.clone(), want_bull, now, now));
-                    false
-                }
-            };
-            if !held_long_enough {
+            if !streak_holds(&mut streak, &market.condition_id, want_bull, Instant::now()) {
                 debug!(" Convergence debounce: signal must persist {}s before entry",
                     config::CONVERGENCE_ENTRY_PERSISTENCE_SECS);
                 idle("signal persistence debounce");
@@ -387,48 +415,9 @@ impl Strategy for ConvergenceStrategyImpl {
             (market.no_token.clone(), snap.no_ask, snap.no_bid, market.no_fee_bps as u16)
         };
 
-        // ── Price / spread gates ──────────────────────────────────────────────
-        if ask < dc.convergence_min_entry_price || ask > dc.convergence_max_entry_price {
-            idle("ask outside entry price band");
-            return Ok(StrategySignal::NoSignal);
-        }
-        // Coin-flip skip band: avoid the ~$0.50 zone (max binary uncertainty, most
-        // gap-prone near resolution — the audit's worst price band).
-        if dc.convergence_skip_band_low < dc.convergence_skip_band_high
-            && ask >= dc.convergence_skip_band_low
-            && ask <= dc.convergence_skip_band_high
-        {
-            debug!(" Convergence blocked: ask {:.3} in coin-flip skip band [{:.2}, {:.2}]",
-                ask, dc.convergence_skip_band_low, dc.convergence_skip_band_high);
-            idle("coin-flip price band");
-            return Ok(StrategySignal::NoSignal);
-        }
-        let spread = if ask > dec!(0) { (ask - bid) / ask } else { Decimal::ONE };
-        if spread > dc.convergence_max_token_spread_pct {
-            debug!(" Convergence blocked: spread {:.1}% > max (ask={:.3} bid={:.3})",
-                spread * dec!(100), ask, bid);
-            idle("spread too wide");
-            return Ok(StrategySignal::NoSignal);
-        }
-
-        // ── Fee-dominated entry veto ──────────────────────────────────────────
-        // The band above bounds the price; it says nothing about what the trade
-        // costs. Both legs pay the taker fee and the round trip is
-        // 2 × rate × (1 − p) of notional — 9.1% at $0.35, 4.9% at $0.65 —
-        // against a plan whose whole edge is the percentage target. Measured
-        // against the configured target, not the fee-floored one the exit uses:
-        // the floor moves the finish line out on a fee-dominated plan, it does
-        // not make the plan a good bet. See the module doc for the break-even
-        // arithmetic and why the 10% stop makes it worse than Momentum's.
-        //
-        // Placed after the signal, band, and spread gates on purpose: the
-        // refusal the operator sees is "a live signal, in band, declined for
-        // its fee", which is the structural one. Zero on a venue with no taker
-        // fee, where this never binds.
-        if let Some(reason) = crate::vipers::fee_dominated_entry(
-            ask, dc.convergence_target_profit_pct, dc.convergence_max_fee_to_target_ratio,
-        ) {
-            debug!(" Convergence blocked: {}", reason);
+        // ── Price / spread / fee gates (shared with the shadow ledger) ────────
+        if let Err(reason) = price_gates(dc, ask, bid) {
+            debug!(" Convergence blocked: {} (ask={:.3} bid={:.3})", reason, ask, bid);
             idle(&reason);
             return Ok(StrategySignal::NoSignal);
         }
@@ -542,6 +531,8 @@ impl Strategy for ConvergenceStrategyImpl {
     }
 
     async fn evaluate_exit(&self, ctx: &StrategyContext) -> Result<StrategySignal> {
+        // [E137 S] Score closed shadow-ledger rows (throttled, spawned).
+        crate::vipers::convergence_shadow::sweep(ctx);
         let dc = &ctx.dynamic_config;
 
         // ── Soft-exit cooldown (take-profit / signal-decay only) ──────────────

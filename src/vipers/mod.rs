@@ -29,6 +29,7 @@ pub mod gboost_planb_train;
 pub mod gboost_planb_record;
 pub mod trendreversal_impl;
 pub mod convergence_impl;
+pub mod convergence_shadow;
 pub mod fairvalue_impl;
 pub mod anchor_impl;
 pub mod sniper_impl;
