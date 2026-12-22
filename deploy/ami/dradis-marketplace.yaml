@@ -9,9 +9,12 @@ AWSTemplateFormatVersion: "2010-09-09"
 # with no warning. This template does all four for them and prints the result
 # in the Outputs tab.
 #
-# Region: the AMI is registered in us-east-1 only (Marketplace sources AMIs
-# from us-east-1). Supporting another region means copying the AMI there and
-# adding it to RegionMap.
+# AMI: the image is the AmiId parameter, as Marketplace requires for a
+# CloudFormation delivery option. On publish, Marketplace replaces that
+# parameter with an SSM parameter naming the version's own AMI in each
+# region, so this file never carries an AMI id and needs no edit per release
+# (B164: the old mapping table pointed at a deleted AMI for three releases).
+# To launch this file directly (outside Marketplace), pass an AMI id.
 # =============================================================================
 
 Description: >-
@@ -42,6 +45,7 @@ Metadata:
         Parameters:
           - InstanceType
           - VolumeSize
+          - AmiId
     ParameterLabels:
       VenueSelection:
         default: Which venue will this instance trade?
@@ -59,6 +63,8 @@ Metadata:
         default: Instance type
       VolumeSize:
         default: Disk size (GiB)
+      AmiId:
+        default: DRADIS image (set by AWS Marketplace)
 
 Parameters:
 
@@ -113,14 +119,21 @@ Parameters:
     Description: >-
       Optional. Leave blank for no SSH access at all — DRADIS is operated
       entirely from the Control Tower and does not require a shell. Provide an
-      EC2 key pair name only if you want console access for troubleshooting.
+      EC2 key pair name only if you want console access for troubleshooting;
+      port 22 opens only when an SSH CIDR is given as well.
 
+  # No default range: Marketplace refuses a template that opens SSH to a
+  # default CIDR, and an empty value keeps port 22 closed. SSH opens only when
+  # both a key pair and a range are given.
   SshCidr:
     Type: String
-    Default: 0.0.0.0/0
-    AllowedPattern: ^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$
+    Default: ""
+    AllowedPattern: ^$|^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$
+    ConstraintDescription: Leave blank, or give a CIDR such as 203.0.113.7/32.
     Description: >-
-      CIDR allowed to reach SSH. Ignored unless an SSH key pair is given.
+      CIDR allowed to reach SSH, such as your own address (203.0.113.7/32).
+      Leave blank to keep SSH closed. SSH opens only when both a key pair
+      and a CIDR are given.
 
   InstanceType:
     Type: String
@@ -139,6 +152,12 @@ Parameters:
       the engine, Control Tower and proxy comfortably. Larger types help only
       if you run several underlyings at once.
 
+  AmiId:
+    Type: AWS::EC2::Image::Id
+    Description: >-
+      The DRADIS machine image. AWS Marketplace fills this in with the image
+      of the version you subscribed to; leave it as it is.
+
   VolumeSize:
     Type: Number
     Default: 60
@@ -148,14 +167,12 @@ Parameters:
       Root volume size in GiB. 60 matches the image default and leaves room
       for trade history and the retrained model.
 
-Mappings:
-  RegionMap:
-    us-east-1:
-      AMI: ami-0ff590851e8868c00  # dradis-v2.2.1-20261222-1646
-
 Conditions:
   PreselectVenue: !Not [!Equals [!Ref VenueSelection, choose-in-the-control-tower]]
-  EnableSsh: !Not [!Equals [!Ref SshKeyName, ""]]
+  HasKeyPair: !Not [!Equals [!Ref SshKeyName, ""]]
+  EnableSsh: !And
+    - !Not [!Equals [!Ref SshKeyName, ""]]
+    - !Not [!Equals [!Ref SshCidr, ""]]
 
 Resources:
 
@@ -193,9 +210,9 @@ Resources:
   Instance:
     Type: AWS::EC2::Instance
     Properties:
-      ImageId: !FindInMap [RegionMap, !Ref "AWS::Region", AMI]
+      ImageId: !Ref AmiId
       InstanceType: !Ref InstanceType
-      KeyName: !If [EnableSsh, !Ref SshKeyName, !Ref "AWS::NoValue"]
+      KeyName: !If [HasKeyPair, !Ref SshKeyName, !Ref "AWS::NoValue"]
       # A NetworkInterface rather than SecurityGroupIds + SubnetId, so that
       # AssociatePublicIpAddress can be forced true. A public subnet whose
       # MapPublicIpOnLaunch is false would otherwise produce an instance with

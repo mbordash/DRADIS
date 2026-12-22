@@ -29,6 +29,17 @@
 #   --role ARN         ingestion role (default: AWSMarketplaceAmiIngestion here)
 #   --notes-file F     release notes verbatim instead of docs/RELEASES.md
 #   --usage-file F     usage text verbatim instead of docs/USAGE.md
+#   --cfn              also add the CloudFormation delivery option to the same
+#                      version. Marketplace takes every option of a version at
+#                      creation: a version published without it cannot gain
+#                      one later. Needs --diagram-url; the template and diagram
+#                      must already be in S3 (Marketplace copies them into its
+#                      own buckets from there).
+#   --template F       the template as uploaded, checked here against
+#                      Marketplace's rules (default deploy/ami/dradis-quicklaunch.yaml)
+#   --template-url U   its S3 URL (default
+#                      https://dradis-cloud-formation.s3.amazonaws.com/<file name>)
+#   --diagram-url U    the architecture diagram's S3 URL (1560x878 or 1560x3120)
 #   --dry-run          build and print the change set, submit nothing
 #   --validate         ask AWS to validate the change set without creating the
 #                      version (Intent=VALIDATE); nothing is published
@@ -53,6 +64,10 @@ PRODUCT_ID=""
 ROLE_ARN=""
 NOTES_FILE=""
 USAGE_FILE=""
+CFN=false
+TEMPLATE="$HERE/dradis-quicklaunch.yaml"
+TEMPLATE_URL=""
+DIAGRAM_URL=""
 INTENT="APPLY"
 WAIT=true
 DRY_RUN=false
@@ -66,6 +81,10 @@ while [ $# -gt 0 ]; do
         --role)       ROLE_ARN="$2"; shift 2 ;;
         --notes-file) NOTES_FILE="$2"; shift 2 ;;
         --usage-file) USAGE_FILE="$2"; shift 2 ;;
+        --cfn)          CFN=true; shift ;;
+        --template)     TEMPLATE="$2"; shift 2 ;;
+        --template-url) TEMPLATE_URL="$2"; shift 2 ;;
+        --diagram-url)  DIAGRAM_URL="$2"; shift 2 ;;
         --dry-run)    DRY_RUN=true; shift ;;
         --validate)   INTENT="VALIDATE"; shift ;;
         --no-wait)    WAIT=false; shift ;;
@@ -76,6 +95,106 @@ done
 [ -n "$AMI_ID" ]  || { echo "need --ami"; exit 1; }
 [ -n "$VERSION" ] || { echo "need --version"; exit 1; }
 VERSION="${VERSION#v}"
+AMI_PARAM=""
+if [ "$CFN" != true ] && [ -n "$TEMPLATE_URL$DIAGRAM_URL" ]; then
+    echo "--template-url and --diagram-url need --cfn"; exit 1
+fi
+if [ "$CFN" = true ]; then
+    [ -f "$TEMPLATE" ] || { echo "template not found: $TEMPLATE"; exit 1; }
+    [ -n "$DIAGRAM_URL" ] || { echo "--cfn needs --diagram-url (the architecture diagram in S3)"; exit 1; }
+    [ -n "$TEMPLATE_URL" ] || TEMPLATE_URL="https://dradis-cloud-formation.s3.amazonaws.com/$(basename "$TEMPLATE")"
+    case "$TEMPLATE_URL$DIAGRAM_URL" in *" "*) echo "S3 URLs must not contain spaces"; exit 1 ;; esac
+    # Marketplace's template rules, checked here so a refusal costs seconds,
+    # not an hour-long change set: the AMI is a parameter referenced from
+    # ImageId (no mapping table, no real AMI id), and no default range on SSH.
+    # Prints the AMI parameter's name, which TemplateSources must name.
+    # Written to a file, not captured with $(...): bash 3.2 misparses a quoted
+    # heredoc inside a command substitution.
+    PARAM_OUT="$(mktemp)"
+    python3 -I - "$TEMPLATE" > "$PARAM_OUT" <<'PY' || { rm -f "$PARAM_OUT"; exit 1; }
+import re, sys
+raw = open(sys.argv[1], encoding="utf-8").read()
+# Comments out (a quote-aware strip is not needed: these templates quote no #).
+t = "\n".join(re.sub(r"(^|\s)#.*$", "", line).rstrip() for line in raw.splitlines()) + "\n"
+problems = []
+
+def param_block(name):
+    m = re.search(rf"^  {re.escape(name)}:\n((?:(?:    .*)?\n)*)", t, re.M)
+    return m.group(1) if m else None
+
+def default_of(name):
+    blk = param_block(name)
+    d = blk and re.search(r"^    Default:\s*(.*)$", blk, re.M)
+    return d.group(1).strip().strip("'\"") if d else ""
+
+# Every ImageId names one parameter of an AMI type; no literal image anywhere.
+res = re.search(r"^Resources:\s*\n(.*?)(?=^\S|\Z)", t, re.M | re.S)
+resources = res.group(1) if res else ""
+refs = set()
+for m in re.finditer(r"^\s+ImageId:\s*(.*)$", resources, re.M):
+    v = m.group(1).strip()
+    r = re.fullmatch(r"""!Ref\s+["']?(\w+)["']?""", v) or re.fullmatch(r"\{\s*Ref:\s*(\w+)\s*\}", v)
+    if not r and v == "":
+        nxt = resources[m.end():].lstrip("\n").split("\n", 1)[0].strip()
+        r = re.fullmatch(r"Ref:\s*(\w+)", nxt)
+    if not r:
+        problems.append(f"ImageId '{v or '(block)'}' is not a Ref to a parameter")
+    else:
+        refs.add(r.group(1))
+if not refs:
+    problems.append("no ImageId found")
+if len(refs) > 1:
+    problems.append(f"ImageId names several parameters {sorted(refs)}; Marketplace replaces one")
+for name in refs:
+    blk = param_block(name)
+    if not blk or not re.search(r"^    Type:\s*(AWS::EC2::Image::Id|String|AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>)\s*$", blk, re.M):
+        problems.append(f"parameter {name} is not of an AMI type Marketplace accepts")
+if "FindInMap" in t:
+    problems.append("FindInMap is used (Marketplace refuses AMI mapping tables)")
+if [a for a in re.findall(r"\bami-[0-9a-f]{8,17}\b", t) if set(a[4:]) != {"0"}]:
+    problems.append("a real AMI id is written in the template")
+
+# Port 22 (and RDP) open to the world by default: a literal 0.0.0.0/0 on the
+# rule, or a parameter whose default is a range.
+lines = resources.split("\n")
+def indent(line):
+    return len(line) - len(line.lstrip(" -")) if line.lstrip().startswith("- ") else len(line) - len(line.lstrip(" "))
+for i, line in enumerate(lines):
+    port = re.match(r"\s*(?:-\s+)?FromPort:\s*['\"]?(22|3389)['\"]?\s*$", line)
+    if not port:
+        continue
+    # The rule this FromPort belongs to: its sibling keys, from the line that
+    # opens the item (a "- " entry or the Properties key) to the next one.
+    ind = indent(line)
+    lo = i
+    while lo > 0 and not line.lstrip().startswith("- ") and indent(lines[lo - 1]) >= ind and not lines[lo - 1].lstrip().startswith("- "):
+        lo -= 1
+    if lo > 0 and lines[lo - 1].lstrip().startswith("- ") and indent(lines[lo - 1]) == ind:
+        lo -= 1
+    hi = i + 1
+    while hi < len(lines) and lines[hi].strip() and indent(lines[hi]) >= ind and not (lines[hi].lstrip().startswith("- ") and hi > i):
+        hi += 1
+    rule = "\n".join(lines[lo:hi])
+    c = re.search(r"CidrIp:\s*(.*)", rule)
+    if not c:
+        continue
+    v = c.group(1).strip()
+    r = re.fullmatch(r"""!Ref\s+["']?(\w+)["']?""", v)
+    if r:
+        dflt = default_of(r.group(1))
+        if dflt:
+            problems.append(f"port {port.group(1)} defaults to {dflt} through parameter {r.group(1)}")
+    elif "0.0.0.0/0" in v:
+        problems.append(f"port {port.group(1)} is open to 0.0.0.0/0")
+for p in problems:
+    sys.stderr.write(f"❌ CloudFormation template {sys.argv[1]}: {p}\n")
+if problems:
+    sys.exit(1)
+print(next(iter(refs)))
+PY
+    AMI_PARAM="$(cat "$PARAM_OUT")"
+    rm -f "$PARAM_OUT"
+fi
 
 AWS() {
     if [ -n "$PROFILE" ]; then
@@ -157,9 +276,10 @@ fi
 
 # ── 4. The change set ────────────────────────────────────────────────────────
 python3 -I - "$WORK/product.json" "$WORK/notes.txt" "$WORK/usage.txt" \
-    "$PRODUCT_ID" "$AMI_ID" "$VERSION" "$ROLE_ARN" > "$WORK/changeset.json" <<'EOF'
+    "$PRODUCT_ID" "$AMI_ID" "$VERSION" "$ROLE_ARN" "$TEMPLATE_URL" "$DIAGRAM_URL" "$AMI_PARAM" > "$WORK/changeset.json" <<'EOF'
 import json, sys
-product_json, notes_path, usage_path, product_id, ami_id, version, role_arn = sys.argv[1:8]
+(product_json, notes_path, usage_path, product_id, ami_id, version, role_arn,
+ template_url, diagram_url, ami_param) = sys.argv[1:11]
 product = json.load(open(product_json))
 details = product.get("DetailsDocument") or json.loads(product["Details"])
 versions = sorted(details.get("Versions", []), key=lambda v: v.get("CreationDate", ""))
@@ -175,12 +295,21 @@ if any(ami_id == s.get("Image") for v in versions for s in v.get("Sources", []))
 newest = versions[-1]
 source = newest["Sources"][0]
 os_ = source["OperatingSystem"]
-option = newest["DeliveryOptions"][0]
+# By type: from 2.2.1 on a version also carries a CloudFormation option, and
+# its order in the list is not promised.
+amis = [o for o in newest["DeliveryOptions"] if o.get("Type") == "AmazonMachineImage"]
+if not amis:
+    sys.stderr.write(f"version {newest['VersionTitle']} has no AmazonMachineImage option to copy\n")
+    sys.exit(1)
+option = amis[0]
 rec = option.get("Recommendations", {})
 groups = [
     {"IpProtocol": g["Protocol"], "FromPort": g["FromPort"], "ToPort": g["ToPort"], "IpRanges": g["CidrIps"]}
     for g in rec.get("SecurityGroups", [])
 ]
+if not groups:
+    sys.stderr.write(f"version {newest['VersionTitle']}'s AMI option has no security-group rules to copy\n")
+    sys.exit(1)
 notes = open(notes_path, encoding="utf-8").read().strip("\n")
 # The Marketplace refuses release notes with characters outside its set: the
 # first v1.6.0 change set failed INVALID_RELEASE_NOTES on "→ … ×". Every
@@ -215,12 +344,52 @@ ami_details = {
 }
 if option.get("AccessEndpointUrl"):
     ami_details["AccessEndpointUrl"] = option["AccessEndpointUrl"]
+options = [{"Details": {"AmiDeliveryOptionDetails": ami_details}}]
+if ami_param:
+    # Every option of a version must carry the identical AmiSource, field for
+    # field: the docs list no ScanningPort for the template option, but AWS
+    # counts a source without it as a second one (TOO_MANY_AMI_SOURCES on the
+    # first 2.2.1 validation, 2026-12-22). ParameterName is the template
+    # parameter Marketplace swaps for its per-region SSM parameter.
+    CFN_LONG = (
+        "One CloudFormation stack in your account: a new VPC with one public subnet and an internet "
+        "gateway, a security group that allows HTTPS only from the address range you choose (SSH stays "
+        "closed unless you give an SSH range), an IAM role for Systems Manager Session "
+        "Manager, an Elastic IP, and one EC2 instance running the DRADIS image. The stack's "
+        "Outputs give the dashboard URL and the first sign-in. A new install starts in ghost mode: "
+        "simulated fills, no live orders, until you choose a venue, add its keys and switch trading on."
+    )
+    CFN_USAGE = (
+        "1. Launch the stack. Set Dashboard access CIDR to your own address (for example "
+        "203.0.113.7/32); leave the SSH fields blank unless you need a shell.\n"
+        "2. When the stack completes, open DashboardUrl from its Outputs tab. Your browser "
+        "warns once about the self-signed certificate the instance generates at first boot; choose "
+        "Advanced, then Proceed.\n"
+        "3. Sign in as admin (FirstLoginUser) with FirstLoginToken, the instance ID, and change the password.\n"
+        "4. Follow Setup in the Control Tower: choose your venue, add its API keys, and review the vipers. "
+        "Trading stays simulated until you turn ghost mode off.\n"
+        "Support and documentation: https://dradis.live"
+    )
+    cfn_source = dict(ami_details["AmiSource"])
+    options.append({
+        "DeliveryOptionTitle": "DRADIS single-instance deployment (CloudFormation)",
+        "Details": {"DeploymentTemplateDeliveryOptionDetails": {
+            "ShortDescription": "Creates a VPC, a locked-down security group and one EC2 instance "
+                                "running DRADIS, and prints the Control Tower URL in the stack's Outputs.",
+            "LongDescription": CFN_LONG,
+            "UsageInstructions": CFN_USAGE,
+            "RecommendedInstanceType": ami_details["RecommendedInstanceType"],
+            "ArchitectureDiagram": diagram_url,
+            "Template": template_url,
+            "TemplateSources": [{"ParameterName": ami_param, "AmiSource": cfn_source}],
+        }},
+    })
 change_set = [{
     "ChangeType": "AddDeliveryOptions",
     "Entity": {"Type": "AmiProduct@1.0", "Identifier": product_id},
     "DetailsDocument": {
         "Version": {"VersionTitle": version, "ReleaseNotes": notes},
-        "DeliveryOptions": [{"Details": {"AmiDeliveryOptionDetails": ami_details}}],
+        "DeliveryOptions": options,
     },
 }]
 json.dump(change_set, sys.stdout, indent=1)
@@ -229,6 +398,7 @@ sys.stderr.write(
     f"port {os_.get('ScanningPort', 22)}, {rec.get('InstanceType', 't3.medium')}, "
     f"{len(groups)} security-group rule(s)\n"
     f"release notes {len(notes)} chars, usage {len(usage)} chars\n"
+    + (f"CloudFormation option: {template_url} (AMI parameter {ami_param}), diagram {diagram_url}\n" if ami_param else "")
 )
 EOF
 
@@ -269,7 +439,7 @@ while :; do
             if [ "$INTENT" = "VALIDATE" ]; then
                 echo "✅ change set validated; nothing was published (drop --validate to publish)"
             else
-                echo "✅ version $VERSION is on the listing"
+                echo "✅ version $VERSION is on the listing${AMI_PARAM:+ (AMI and CloudFormation)}"
                 echo "   AMI alias: /aws/service/marketplace/$PRODUCT_ID/$VERSION"
             fi
             exit 0 ;;
