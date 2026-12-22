@@ -151,7 +151,7 @@ Parameters:
 Mappings:
   RegionMap:
     us-east-1:
-      AMI: ami-00cf2b5d6a1ad5afe  # dradis-v2.2.0-20261218-2158
+      AMI: ami-0ff590851e8868c00  # dradis-v2.2.1-20261222-1646
 
 Conditions:
   PreselectVenue: !Not [!Equals [!Ref VenueSelection, choose-in-the-control-tower]]
