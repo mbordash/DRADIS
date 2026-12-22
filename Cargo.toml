@@ -63,7 +63,8 @@ sha2 = "0.10"
 argon2 = { version = "0.5", features = ["std"] }
 base64 = "0.22"
 # [E96] Registry signatures: engines verify, the offline tool signs.
-ed25519-dalek = "3"
+# [E139] Also signs Kalshi requests with an Ed25519 API key (PKCS#8 PEM).
+ed25519-dalek = { version = "3", features = ["pkcs8", "pem"] }
 async-trait = "0.1"
 perpetual = "=3.0.0-rc.2"  # [E58] exact: a caret range would pull 3.0.0 final on `cargo update`
 sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio"] }

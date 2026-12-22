@@ -15,6 +15,8 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 pub mod price;
+/// [E139] PEM repair shared by the setup path and the Kalshi signer.
+pub mod pem;
 pub mod json;
 pub mod time;
 #[cfg(feature = "intl_clob")]

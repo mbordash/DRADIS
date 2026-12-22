@@ -160,9 +160,10 @@ impl KalshiVenue {
         let base = base_url();
         let api_root = api_root_of(&base);
         tracing::info!(
-            "🏛️ Kalshi venue: base={} key_id={} demo={}",
+            "🏛️ Kalshi venue: base={} key_id={} key={} demo={}",
             base,
             auth.key_id(),
+            auth.key_kind(),
             demo_mode()
         );
         Ok(Self {

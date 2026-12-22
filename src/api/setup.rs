@@ -112,7 +112,7 @@ const MANAGED_KEYS: &[(&str, &str, &str, &str, &str)] = &[
     ("POLYMARKET_US_KEY_ID",     "Polymarket US API key ID",      "us",     "venue", "text"),
     ("POLYMARKET_US_SECRET_KEY", "Polymarket US secret key",      "us",     "venue", "text"),
     ("KALSHI_API_KEY_ID",        "Kalshi API key ID",             "kalshi", "venue", "text"),
-    ("KALSHI_PRIVATE_KEY",       "Kalshi RSA private key (PEM)",  "kalshi", "venue", "text"),
+    ("KALSHI_PRIVATE_KEY",       "Kalshi private key (PEM)",      "kalshi", "venue", "text"),
     // Not a secret, but it decides which Kalshi you are talking to, and getting
     // it wrong presents as an authentication failure rather than as a wrong
     // environment: a production key sent to the demo API returns
@@ -663,43 +663,7 @@ const PEM_KEYS: &[&str] = &["KALSHI_PRIVATE_KEY"];
 
 fn is_pem_key(key: &str) -> bool { PEM_KEYS.contains(&key) }
 
-/// Rebuild a canonical PEM from a paste whose line structure did not survive.
-///
-/// Returns the input unchanged when it does not look like a PEM, so this is safe
-/// to apply to any value. Recovers the common damage: newlines collapsed to
-/// spaces, newlines removed entirely, or CRLF endings — all of which produce a
-/// key that looks present in the UI and fails at signing time.
-fn normalize_pem(value: &str) -> String {
-    let v = value.trim();
-    let (Some(b_start), Some(e_start)) = (v.find("-----BEGIN"), v.rfind("-----END")) else {
-        return value.to_string();
-    };
-    if e_start < b_start { return value.to_string(); }
-    let Some(hdr_end) = v[b_start..].find("-----\n").map(|i| b_start + i + 5)
-        .or_else(|| v[b_start + 10..].find("-----").map(|i| b_start + 10 + i + 5)) else {
-        return value.to_string();
-    };
-    let Some(ftr_end) = v[e_start + 8..].find("-----").map(|i| e_start + 8 + i + 5) else {
-        return value.to_string();
-    };
-    let header = v[b_start..hdr_end].trim();
-    let footer = v[e_start..ftr_end].trim();
-    // Everything between the markers, with all whitespace removed, is the body.
-    let body: String = v[hdr_end..e_start].chars().filter(|c| !c.is_whitespace()).collect();
-    if body.is_empty() { return value.to_string(); }
-
-    let mut out = String::with_capacity(body.len() + body.len() / 64 + header.len() + footer.len() + 4);
-    out.push_str(header);
-    out.push('\n');
-    // PEM bodies wrap at 64 characters (RFC 7468).
-    let bytes = body.as_bytes();
-    for chunk in bytes.chunks(64) {
-        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
-        out.push('\n');
-    }
-    out.push_str(footer);
-    out
-}
+use crate::helpers::pem::normalize_pem;
 
 /// DB key for the one-time alpha/jurisdiction acknowledgment record.
 const ALPHA_ACK_KEY: &str = "alpha_jurisdiction_ack";
@@ -1304,7 +1268,7 @@ async fn test_us_keys(body: &TestRequest) -> Result<serde_json::Value, String> {
     Ok(json!({"auth": "constructed"}))
 }
 
-/// Validate Kalshi venue keys by building the RSA-PSS signer from the candidate
+/// Validate Kalshi venue keys by building the signer (RSA-PSS or Ed25519) from the candidate
 /// values and signing a probe request.
 ///
 /// This is deliberately local-only. Kalshi has no unauthenticated identity
@@ -1317,7 +1281,7 @@ async fn test_kalshi_keys(body: &TestRequest) -> Result<serde_json::Value, Strin
     let key_id = test_cred(body, "KALSHI_API_KEY_ID")
         .ok_or("KALSHI_API_KEY_ID not provided or stored")?;
     // Mirror `KalshiAuth::from_env`: a PEM pasted into a single-line form field
-    // arrives with escaped newlines, which the RSA parser rejects outright.
+    // arrives with escaped newlines, which the PEM parsers reject outright.
     let pem = test_cred(body, "KALSHI_PRIVATE_KEY")
         .map(|p| p.replace("\\n", "\n"))
         .ok_or("KALSHI_PRIVATE_KEY not provided or stored")?;

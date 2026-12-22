@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU Affero General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! Kalshi API authentication — RSA-PSS request signing.
+//! Kalshi API authentication — RSA-PSS or Ed25519 request signing.
 //!
 //! Every REST request and the WebSocket handshake carry three headers:
 //!
@@ -23,11 +23,17 @@
 //! | `KALSHI-ACCESS-KEY`        | API key id (UUID from account settings)      |
 //! | `KALSHI-ACCESS-TIMESTAMP`  | request timestamp in **milliseconds**        |
 //! | `KALSHI-ACCESS-SIGNATURE`  | base64( RSA-PSS-SHA256( ts + METHOD + path ))|
+//! |                            | or base64( Ed25519( ts + METHOD + path ))    |
 //!
 //! The signed message is the concatenation of the millisecond timestamp, the
 //! uppercase HTTP method, and the request **path without query string** (e.g.
 //! `1700000000000GET/trade-api/v2/portfolio/balance`). PSS salt length equals
 //! the digest length (32 bytes for SHA-256).
+//!
+//! [E139] Kalshi also accepts Ed25519 API keys (verified 2026-12-22 with a
+//! signed GET /portfolio/positions): the same message, signed with the key, the
+//! raw 64-byte signature base64-encoded. The key type is read from the PEM, so
+//! either kind of key works with no setting.
 //!
 //! Spec: https://docs.kalshi.com/getting_started/api_keys
 
@@ -47,7 +53,13 @@ use base64::Engine;
 /// key itself is kept private to this type.
 pub struct KalshiAuth {
     key_id: String,
-    signing_key: SigningKey<Sha256>,
+    signing_key: RequestKey,
+}
+
+/// The private key requests are signed with, by its type.
+enum RequestKey {
+    Rsa(Box<SigningKey<Sha256>>),
+    Ed25519(Box<ed25519_dalek::SigningKey>),
 }
 
 impl std::fmt::Debug for KalshiAuth {
@@ -59,20 +71,38 @@ impl std::fmt::Debug for KalshiAuth {
 }
 
 impl KalshiAuth {
-    /// Build from the key id and a PEM-encoded RSA private key.
-    ///
-    /// Accepts both PKCS#8 (`-----BEGIN PRIVATE KEY-----`, what Kalshi's key
-    /// generator downloads) and PKCS#1 (`-----BEGIN RSA PRIVATE KEY-----`).
+    /// Build from the key id and a PEM-encoded private key: RSA in PKCS#8
+    /// (`-----BEGIN PRIVATE KEY-----`, what Kalshi's key generator downloads) or
+    /// PKCS#1 (`-----BEGIN RSA PRIVATE KEY-----`), or Ed25519 in PKCS#8 [E139].
+    /// A PEM pasted onto one line is re-wrapped first.
     pub fn new(key_id: String, private_key_pem: &str) -> Result<Self> {
-        let key = PrivateKey::from_pkcs8_pem(private_key_pem)
-            .or_else(|_| PrivateKey::from_pkcs1_pem(private_key_pem))
-            .context("Kalshi private key: not valid PKCS#8 or PKCS#1 PEM")?;
-        Ok(Self {
-            key_id,
+        let pem = crate::helpers::pem::normalize_pem(private_key_pem);
+        if pem.contains("ENCRYPTED") {
+            anyhow::bail!("Kalshi private key: encrypted (password-protected) PEM keys are not supported; export the key unencrypted");
+        }
+        let rsa = PrivateKey::from_pkcs8_pem(&pem).or_else(|_| PrivateKey::from_pkcs1_pem(&pem));
+        let signing_key = match rsa {
             // Salt length = digest length (32) — matches Kalshi's reference
             // implementations (`PSS.DIGEST_LENGTH` / `RSA_PSS_SALTLEN_DIGEST`).
-            signing_key: SigningKey::<Sha256>::new(key),
-        })
+            Ok(key) => RequestKey::Rsa(Box::new(SigningKey::<Sha256>::new(key))),
+            Err(rsa_err) => {
+                use ed25519_dalek::pkcs8::DecodePrivateKey as _;
+                match ed25519_dalek::SigningKey::from_pkcs8_pem(&pem) {
+                    Ok(key) => RequestKey::Ed25519(Box::new(key)),
+                    // Both parsers' diagnostics, neither carrying key material.
+                    Err(ed_err) => anyhow::bail!(
+                        "Kalshi private key: not an RSA (PKCS#8 or PKCS#1) or Ed25519 (PKCS#8) PEM (RSA: {rsa_err}; Ed25519: {ed_err})"
+                    ),
+                }
+            }
+        };
+        Ok(Self { key_id, signing_key })
+    }
+
+    /// The signing key's type, for logs ("RSA" or "Ed25519"); never the key.
+    /// Printed in the venue's startup line.
+    pub fn key_kind(&self) -> &'static str {
+        match self.signing_key { RequestKey::Rsa(_) => "RSA", RequestKey::Ed25519(_) => "Ed25519" }
     }
 
     /// Build from environment: `KALSHI_API_KEY_ID` + one of
@@ -133,12 +163,16 @@ impl KalshiAuth {
     ) -> [(String, String); 3] {
         let path_no_query = path.split('?').next().unwrap_or(path);
         let msg = format!("{ts_ms}{}{path_no_query}", method.to_uppercase());
-        // PSS salt from the OS RNG inside the crate (rsa 0.10 `getrandom` feature).
-        let sig = self.signing_key.sign(msg.as_bytes());
+        let sig: Vec<u8> = match &self.signing_key {
+            // PSS salt from the OS RNG inside the crate (rsa 0.10 `getrandom` feature).
+            RequestKey::Rsa(k) => k.sign(msg.as_bytes()).to_vec(),
+            // Deterministic: the same message always signs the same.
+            RequestKey::Ed25519(k) => ed25519_dalek::Signer::sign(k.as_ref(), msg.as_bytes()).to_bytes().to_vec(),
+        };
         [
             ("KALSHI-ACCESS-KEY".to_string(), self.key_id.clone()),
             ("KALSHI-ACCESS-TIMESTAMP".to_string(), ts_ms.to_string()),
-            ("KALSHI-ACCESS-SIGNATURE".to_string(), B64.encode(sig.to_bytes())),
+            ("KALSHI-ACCESS-SIGNATURE".to_string(), B64.encode(sig)),
         ]
     }
 
@@ -152,6 +186,7 @@ impl KalshiAuth {
 mod tests {
     use super::*;
     use rsa::pkcs8::EncodePrivateKey;
+    use rsa::pkcs1::EncodeRsaPrivateKey;
     use rsa::pss::VerifyingKey;
     use rsa::signature::Verifier;
 
@@ -194,6 +229,42 @@ mod tests {
         let sig = rsa::pss::Signature::try_from(sig_bytes.as_slice()).unwrap();
         let verifier = VerifyingKey::<Sha256>::new(key.to_public_key());
         verifier.verify(msg.as_bytes(), &sig).expect("query string must be stripped");
+    }
+
+    /// [E139] An Ed25519 key in PKCS#8 PEM signs the same message; the raw
+    /// 64-byte signature verifies with its public half, and signing is
+    /// deterministic.
+    #[test]
+    fn signs_and_verifies_ed25519() {
+        use ed25519_dalek::pkcs8::EncodePrivateKey as _;
+        use ed25519_dalek::Verifier as _;
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let pem = sk.to_pkcs8_pem(ed25519_dalek::pkcs8::spki::der::pem::LineEnding::LF).unwrap();
+        let auth = KalshiAuth::new("ed-key".into(), &pem).unwrap();
+        assert_eq!(auth.key_kind(), "Ed25519");
+        let ts = 1_700_000_000_000i64;
+        let h = auth.signed_headers_at("get", "/trade-api/v2/portfolio/positions?limit=1", ts);
+        let sig_bytes = B64.decode(&h[2].1).unwrap();
+        assert_eq!(sig_bytes.len(), 64);
+        let sig = ed25519_dalek::Signature::from_slice(&sig_bytes).unwrap();
+        sk.verifying_key().verify(format!("{ts}GET/trade-api/v2/portfolio/positions").as_bytes(), &sig)
+            .expect("Ed25519 signature must verify over ts + METHOD + path without query");
+        assert_eq!(h, auth.signed_headers_at("GET", "/trade-api/v2/portfolio/positions", ts), "deterministic");
+    }
+
+    /// [E139] A PEM pasted onto one line parses, RSA and Ed25519 alike.
+    #[test]
+    fn a_one_line_pem_is_rewrapped() {
+        use ed25519_dalek::pkcs8::EncodePrivateKey as _;
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let pem = sk.to_pkcs8_pem(ed25519_dalek::pkcs8::spki::der::pem::LineEnding::LF).unwrap();
+        let one_line: String = pem.lines().collect::<Vec<_>>().join("");
+        assert_eq!(KalshiAuth::new("k".into(), &one_line).unwrap().key_kind(), "Ed25519");
+        let (_, rsa_key) = test_auth();
+        let rsa_pem = rsa_key.to_pkcs1_pem(rsa::pkcs8::LineEnding::LF).unwrap();
+        let rsa_one: String = rsa_pem.lines().collect::<Vec<_>>().join(" ");
+        assert_eq!(KalshiAuth::new("k".into(), &rsa_one).unwrap().key_kind(), "RSA");
+        assert!(KalshiAuth::new("k".into(), "-----BEGIN PRIVATE KEY-----bm90IGEga2V5-----END PRIVATE KEY-----").is_err());
     }
 
     #[test]

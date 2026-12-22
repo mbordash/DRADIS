@@ -136,7 +136,7 @@ const HELP: Record<string, HelpDoc> = {
   KALSHI_API_KEY_ID: {
     title: 'Creating Kalshi API credentials',
     intro:
-      'Kalshi signs every request with an RSA key you generate. You get a Key ID and a private key file, and DRADIS needs both.',
+      'Kalshi signs every request with an API key you generate (RSA or Ed25519). You get a Key ID and a private key file, and DRADIS needs both.',
     steps: [
       'Sign in to Kalshi and open Account → API Keys.',
       'Create a new API key. Your browser downloads a .pem file — that is the private key.',
@@ -247,7 +247,7 @@ function groupsForVenue(venue: VenueId) {
     );
   } else if (venue === 'kalshi') {
     groups.push(
-      { title: 'Kalshi API Credentials', blurb: 'API key ID plus the RSA private key you downloaded when creating it. Paste the full PEM including the BEGIN/END lines.', keys: ['KALSHI_API_KEY_ID', 'KALSHI_PRIVATE_KEY'], test: 'kalshi_keys' },
+      { title: 'Kalshi API Credentials', blurb: 'API key ID plus the private key (RSA or Ed25519) you downloaded when creating it. Paste the full PEM including the BEGIN/END lines.', keys: ['KALSHI_API_KEY_ID', 'KALSHI_PRIVATE_KEY'], test: 'kalshi_keys' },
     );
   } else {
     groups.push(
@@ -1038,7 +1038,7 @@ function CredentialGroup({
                   className={`${inputCls} h-32 resize-y font-mono text-[11px] leading-snug`}
                   placeholder={c.set
                     ? '•••••••• (leave blank to keep current)'
-                    : '-----BEGIN RSA PRIVATE KEY-----\n…\n-----END RSA PRIVATE KEY-----'}
+                    : '-----BEGIN PRIVATE KEY-----\n…\n-----END PRIVATE KEY-----'}
                   value={drafts[c.key] ?? ''}
                   onChange={e => onDraft(c.key, e.target.value)}
                   autoComplete="off"
