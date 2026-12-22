@@ -100,11 +100,33 @@ pub fn parse_trades(v: &Value) -> Vec<RawPrint> {
         .collect()
 }
 
+/// [B170] A token's one-minute price history from the Data API. The CLOB's
+/// `prices-history` was retired (HTTP 410, "CLOB price history has been
+/// retired", seen 2026-12-22); this is its migration. `bucket_seconds=60` is
+/// the old `fidelity=1`, and one page holds up to 10,000 points.
+pub fn price_history_url(token: &str, start: i64, end: i64) -> String {
+    format!("{DATA_API_V2}/prices-history?token_id={token}&start={start}&end={end}&bucket_seconds=60")
+}
+
+/// Points of a price-history response as `(t, p)`, sorted by time. Reads the
+/// Data API's `{"data": [{"timestamp", "price"}]}` ([B170]) and the retired
+/// CLOB's `{"history": [{"t", "p"}]}`, which records written before the
+/// migration still carry.
 pub fn parse_price_history(v: &Value) -> Vec<(i64, f64)> {
-    let mut pts: Vec<(i64, f64)> = v["history"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|p| Some((num(&p["t"])? as i64, num(&p["p"])?))).collect())
-        .unwrap_or_default();
+    let mut pts: Vec<(i64, f64)> = match v["data"].as_array() {
+        // A `resolution_seconds: 0` mark is not a minute sample: on a live market
+        // it is the quote at response time, on a closed one the last seconds
+        // before the close. Kept, it would hand live and training different
+        // points at the same minute ([B46]).
+        Some(a) => a.iter()
+            .filter(|p| num(&p["resolution_seconds"]).is_none_or(|r| r > 0.0))
+            .filter_map(|p| Some((num(&p["timestamp"])? as i64, num(&p["price"])?)))
+            .collect(),
+        None => v["history"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|p| Some((num(&p["t"])? as i64, num(&p["p"])?))).collect())
+            .unwrap_or_default(),
+    };
     pts.sort_by_key(|x| x.0);
     pts
 }
@@ -135,6 +157,20 @@ mod tests {
         let v = json!({"history": [{"t": 30, "p": "0.52"}, {"t": 10, "p": 0.5}, {"t": 20, "p": 0.51}]});
         assert_eq!(parse_price_history(&v), vec![(10, 0.5), (20, 0.51), (30, 0.52)]);
         assert!(parse_price_history(&json!({})).is_empty());
+    }
+
+    /// [B170] The Data API's shape, as it answered for btc-updown-1h-1797879600
+    /// on 2026-12-22, including a final sub-minute mark, which is not a sample.
+    #[test]
+    fn data_api_price_history_parses_into_the_same_series() {
+        let v = json!({"data": [
+            {"timestamp": 1797879660, "price": 0.445, "resolution_seconds": 60},
+            {"timestamp": 1797879600, "price": 0.39, "resolution_seconds": 60},
+            {"timestamp": 1797883181, "price": 0.005, "resolution_seconds": 0}
+        ], "pagination": {"limit": 10000, "offset": 0, "has_more": false, "next_cursor": null}});
+        assert_eq!(parse_price_history(&v), vec![(1797879600, 0.39), (1797879660, 0.445)], "the 0-second mark is dropped");
+        assert_eq!(price_history_url("tok", 10, 20),
+                   "https://data-api.polymarket.com/v2/prices-history?token_id=tok&start=10&end=20&bucket_seconds=60");
     }
 
     /// A row with no price is not a print at zero; it is no print.

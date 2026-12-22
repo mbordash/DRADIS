@@ -188,6 +188,11 @@ where
             if strike.is_none() {
                 strike = fetch_historical_strike_price(&shared_http, &crypto_filter, &initial_hourly_candidate.name).await;
             }
+            if strike.is_none() {
+                strike = crate::helpers::time::fetch_strike_price_from_close_time(
+                    &shared_http, &crypto_filter, initial_hourly_candidate.close_time, &initial_hourly_candidate.name,
+                ).await;
+            }
         }
         initial_hourly_candidate.strike_price = strike;
         if strike.is_some() { info!("✅ Hourly market strike price resolved: ${}", strike.unwrap()); }
@@ -201,6 +206,10 @@ where
             strike = fetch_historical_strike_price(&shared_http, &crypto_filter, &mk.description).await;
             if strike.is_none() {
                 strike = fetch_historical_strike_price(&shared_http, &crypto_filter, &mk.name).await;
+            }
+            // [B171] A daily market's text names no time since 2026-11-17.
+            if strike.is_none() {
+                strike = crate::helpers::time::fetch_strike_price_from_close_time(&shared_http, &crypto_filter, mk.close_time, &mk.name).await;
             }
         }
         mk.strike_price = strike;
@@ -272,6 +281,7 @@ where
         last_expiry_exit_time:  HashMap::new(),
         last_exit_attempt_time: HashMap::new(),
         consecutive_stop_losses: HashMap::new(),
+        hourly_recorder: None,
     };
 
     // ── Market-rotation loop ──────────────────────────────────────────────────
@@ -583,6 +593,11 @@ where
         let patrol_cancel = this_squadron_cancel.child_token();
         squadron.patrol(patrol_cancel, &mut patrol_ctx).await;
         // Whether that return was a stand-down is judged at the top of the loop.
+    }
+    // [B172] Every exit from the loop writes the hour being recorded, partial
+    // as it is, rather than dropping it; a rotation keeps it in the context.
+    if let Some(r) = patrol_ctx.hourly_recorder.take() {
+        crate::squadron::write_recorded_hour(r);
     }
 }
 

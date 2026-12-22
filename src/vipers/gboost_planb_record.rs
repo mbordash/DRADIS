@@ -16,8 +16,9 @@
 
 //! The hourly market recorder: GBoost plan B's training store, written live.
 //!
-//! On Polymarket International the plan-B pipeline backfills its store from the
-//! venue's public history (`gboost_planb_train::catch_up`); on Kalshi it
+//! On Polymarket International the plan-B pipeline backfills the hours the
+//! squadron did not fly from the venue's public history (`gboost_planb_train::catch_up`,
+//! [B172]); on Kalshi it
 //! backfills the hours the squadron did not fly from the venue's public
 //! candlesticks (`venues::kalshi::history`); Polymarket US publishes nothing.
 //! Whatever the venue, the hours the loop flies are recorded here, from the book
@@ -62,7 +63,7 @@ pub fn print_from_tape(p: &TapePrint) -> Print {
 }
 
 /// One hourly market being recorded.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HourlyRecorder {
     w: i64,
     ticker: String,
@@ -70,7 +71,14 @@ pub struct HourlyRecorder {
     strike: Option<f64>,
     hist: [Vec<HistPoint>; 2],
     last_minute: Option<i64>,
+    /// [B172] Samples at the last checkpoint write.
+    checkpointed: usize,
 }
+
+/// [B172] Minutes between checkpoint writes of an hour still being recorded: a
+/// SIGTERM (a deploy, `docker stop`) exits without unwinding the patrol, so
+/// what was not checkpointed is lost.
+pub const CHECKPOINT_EVERY_SAMPLES: usize = 10;
 
 impl HourlyRecorder {
     /// A recorder for the market closing at `close_s` (unix seconds); its window
@@ -83,10 +91,26 @@ impl HourlyRecorder {
             strike,
             hist: [Vec::with_capacity(61), Vec::with_capacity(61)],
             last_minute: None,
+            checkpointed: 0,
         }
     }
 
+    /// [B172] Is a checkpoint write due? True once per
+    /// [`CHECKPOINT_EVERY_SAMPLES`] new minutes, and it marks the checkpoint taken.
+    pub fn checkpoint_due(&mut self) -> bool {
+        let due = self.samples() >= self.checkpointed + CHECKPOINT_EVERY_SAMPLES;
+        if due { self.checkpointed = self.samples(); }
+        due
+    }
+
     pub fn window_start(&self) -> i64 { self.w }
+    /// [B172] The leg this recorder samples as YES.
+    pub fn yes_token(&self) -> &str { &self.tokens[0] }
+    /// [B172] Take the strike once it is known: a market picked up before its
+    /// window opened has none until the venue publishes it.
+    pub fn note_strike(&mut self, strike: Option<f64>) {
+        if self.strike.is_none() { self.strike = strike.filter(|k| k.is_finite() && *k > 0.0); }
+    }
     pub fn ticker(&self) -> &str { &self.ticker }
     /// Minutes sampled so far.
     pub fn samples(&self) -> usize { self.hist[0].len() }
@@ -157,7 +181,12 @@ impl HourlyRecorder {
 pub fn write_record(dir: &DataDir, w: i64, rec: &MarketRecord) -> std::io::Result<std::path::PathBuf> {
     std::fs::create_dir_all(dir.markets())?;
     let path = dir.market(w);
-    let tmp = path.with_extension("json.tmp");
+    // Unique per writer: two squadrons finishing the same hour on one tick must
+    // not share a temp file ([B172] review).
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "json.{}.{}.tmp", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    ));
     let json = serde_json::to_string(rec).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     std::fs::write(&tmp, json)?;
     std::fs::rename(&tmp, &path)?;

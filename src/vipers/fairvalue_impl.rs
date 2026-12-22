@@ -1834,7 +1834,7 @@ impl Strategy for FairValueStrategyImpl {
                 // a market that merely lacks a strike: the two look identical
                 // from the registry and only one of them resolves itself.
                 let pre_open = market.market_close_time.is_some_and(|ct| {
-                    crate::helpers::time::hourly_window_reference_time(ct, Utc::now()).is_none()
+                    crate::helpers::time::window_open_time(ct, market.window_secs, Utc::now()).is_none()
                 });
                 idle(if pre_open { "window not open yet — no strike exists until the open" } else { "market has no strike price" });
                 return Ok(StrategySignal::NoSignal)

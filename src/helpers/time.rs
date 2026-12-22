@@ -104,7 +104,134 @@ pub async fn fetch_window_open(
     filter: &str,
     at: DateTime<Utc>,
 ) -> Option<Decimal> {
-    let binance_symbol = crate::helpers::coins::by_slug(filter).map_or("BTCUSDT", |c| c.binance_pair);
+    if crate::venues::settles_on_chainlink() {
+        return chainlink_window_open(http, filter, at, Utc::now()).await;
+    }
+    binance_window_open(http, crate::helpers::coins::by_slug(filter).map_or("BTCUSDT", |c| c.binance_pair), at).await
+}
+
+/// [B171] How long after a window opens Polymarket may take to publish its
+/// Chainlink reference before the Binance dollar open stands in. Measured
+/// 2026-12-22: `priceToBeat` appeared 23 s after a 15-minute window opened.
+pub const CHAINLINK_STRIKE_GRACE_SECS: i64 = 120;
+
+/// [B171] The Chainlink reference price at `at`, the strike of every Polymarket
+/// International "Up or Down" market that opens then. Since 2026-11-17 those
+/// markets resolve on Chainlink's 60-second BTC/USD TWAP at the window's start
+/// and end, and Gamma publishes the start value as `eventMetadata.priceToBeat`.
+/// The value at an instant is shared by every window that opens at it (the
+/// hourly market's `finalPrice` at 15:00 is the 15:00 15-minute market's
+/// `priceToBeat`), and a 15-minute market opens every quarter hour, so its event
+/// answers for the hourly, four-hour and daily windows as well.
+///
+/// `None` while Gamma cannot be reached, and while it has not published the
+/// value within [`CHAINLINK_STRIKE_GRACE_SECS`]; the caller retries. After the
+/// grace, or for an `at` Gamma has no 15-minute market for, the Binance
+/// one-minute open of the coin's USDC pair, a dollar price like Chainlink's
+/// (see [`chainlink_strike_step`]).
+pub async fn chainlink_window_open(
+    http: &reqwest::Client,
+    filter: &str,
+    at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Option<Decimal> {
+    let coin = crate::helpers::coins::by_slug(filter);
+    let gamma = if at <= now && at.timestamp() % 900 == 0 && at.timestamp() >= HOURLY_UNIX_SLUG_FROM {
+        let slug = format!("{}-updown-15m-{}", coin.map_or("btc", |c| c.slug), at.timestamp());
+        let url = format!("https://gamma-api.polymarket.com/events?slug={slug}");
+        let answer = async {
+            let resp = http.get(&url).timeout(std::time::Duration::from_secs(5)).send().await.ok()?.error_for_status().ok()?;
+            resp.json::<serde_json::Value>().await.ok()
+        }.await;
+        match answer {
+            Some(v) => GammaStrike::Answered(price_to_beat(&v)),
+            None => GammaStrike::Unreachable,
+        }
+    } else {
+        GammaStrike::NotAsked
+    };
+    match chainlink_strike_step(at, now, gamma) {
+        StrikeStep::Use(p) => Some(p),
+        StrikeStep::Wait => None,
+        StrikeStep::Binance => {
+            let usdc = usdc_pair(coin.map_or("BTCUSDT", |c| c.binance_pair));
+            let open = binance_window_open(http, &usdc, at).await?;
+            if at.timestamp() % 900 == 0 && at.timestamp() >= HOURLY_UNIX_SLUG_FROM {
+                tracing::warn!(
+                    "⚠️ Polymarket answered with no Chainlink reference for {} at {} {}s after it; using the Binance {} open ${} instead",
+                    filter, at.format("%H:%M UTC"), (now - at).num_seconds(), usdc, open,
+                );
+            }
+            Some(open)
+        }
+    }
+}
+
+/// [B171] What a Gamma probe for a window's Chainlink reference came back with.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GammaStrike {
+    /// Not asked: the instant is in the future, off the quarter hour, or before
+    /// the 2026-11-17 cutover (those windows settled on Binance).
+    NotAsked,
+    /// No usable answer (transport error, HTTP error, unparsable body).
+    Unreachable,
+    /// Gamma answered; the reference when it is published.
+    Answered(Option<Decimal>),
+}
+
+/// [B171] What to do with a strike lookup.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StrikeStep {
+    Use(Decimal),
+    /// No strike yet; the caller retries (`strike_refresh_due` chases `None`).
+    Wait,
+    /// Stand in the Binance USDC one-minute open.
+    Binance,
+}
+
+/// [B171] The decision, pure: a published reference is used; a failed probe is
+/// never a reason to settle on a stand-in, since a stand-in sticks for the
+/// window (a daily's whole day), so it waits; Gamma answering without a
+/// reference falls back only past [`CHAINLINK_STRIKE_GRACE_SECS`]. An instant
+/// Gamma is not asked about takes the Binance open (pre-cutover markets did
+/// settle on Binance), and a future one waits.
+pub fn chainlink_strike_step(at: DateTime<Utc>, now: DateTime<Utc>, gamma: GammaStrike) -> StrikeStep {
+    if at > now {
+        return StrikeStep::Wait;
+    }
+    match gamma {
+        GammaStrike::Answered(Some(p)) => StrikeStep::Use(p),
+        GammaStrike::Unreachable => StrikeStep::Wait,
+        GammaStrike::Answered(None) if (now - at).num_seconds() < CHAINLINK_STRIKE_GRACE_SECS => StrikeStep::Wait,
+        GammaStrike::Answered(None) | GammaStrike::NotAsked => StrikeStep::Binance,
+    }
+}
+
+/// [B171] `eventMetadata.priceToBeat` of a Gamma events response, if published.
+pub fn price_to_beat(v: &serde_json::Value) -> Option<Decimal> {
+    let p = &v.as_array()?.first()?["eventMetadata"]["priceToBeat"];
+    let d = match p {
+        serde_json::Value::Number(n) => Decimal::from_str(&n.to_string()).ok()?,
+        serde_json::Value::String(s) => Decimal::from_str(s).ok()?,
+        _ => return None,
+    };
+    (d > Decimal::ZERO).then_some(d)
+}
+
+/// [B171] The coin's Binance USDC pair (`BTCUSDT` -> `BTCUSDC`).
+pub fn usdc_pair(usdt_pair: &str) -> String {
+    match usdt_pair.strip_suffix("USDT") {
+        Some(base) => format!("{base}USDC"),
+        None => usdt_pair.to_string(),
+    }
+}
+
+/// The Binance one-minute open of `binance_symbol` at `at`.
+async fn binance_window_open(
+    http: &reqwest::Client,
+    binance_symbol: &str,
+    at: DateTime<Utc>,
+) -> Option<Decimal> {
     for host in KLINE_HOSTS {
         let url = format!(
             "{host}/api/v3/klines?symbol={}&interval=1m&startTime={}&limit=1",
@@ -168,15 +295,43 @@ pub fn up_down_window_secs(question: &str) -> i64 {
     if clock.is_match(question) { 3600 } else { 86_400 }
 }
 
-/// Strike for a fixed one-hour window market from its close time: the open of
-/// the Binance 1m candle at the window start. `None` before the window opens.
+/// [B171] When the window of the market named `name`, closing at `close_time`,
+/// opened: the close minus the window its question names (15 minutes, an hour,
+/// four hours), or the same Eastern time the day before for a daily market.
+/// `None` until it has opened. Since 2026-11-17 Polymarket's market texts carry
+/// no date to parse, so the window length is the only handle on a daily strike;
+/// the one-hour rule this replaces put a daily market's strike at the open of
+/// its last hour.
+pub fn window_reference_time(name: &str, close_time: DateTime<Utc>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    window_open_time(close_time, window_secs_from_question(name), now)
+}
+
+/// When a window of `window_secs` (a market's `MarketConfig::window_secs`;
+/// unknown reads as an hour, the rule this replaced) closing at `close_time`
+/// opened, or `None` until it has: a daily window opens at the same Eastern time
+/// the day before. Momentum's warm-up and FairValue's pre-open line use it, so a
+/// 15-minute or four-hour market is not timed as an hour ([B171] review).
+pub fn window_open_time(close_time: DateTime<Utc>, window_secs: Option<i64>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let window = window_secs.filter(|w| *w > 0).unwrap_or(3600);
+    let start = if window == 86_400 {
+        daily_window_reference_time(close_time)?
+    } else {
+        close_time - chrono::Duration::seconds(window)
+    };
+    (start <= now).then_some(start)
+}
+
+/// Strike for a fixed-window market from its close time and question: the
+/// venue's reference price at the window start (`fetch_window_open`). `None`
+/// before the window opens.
 pub async fn fetch_strike_price_from_close_time(
     http: &reqwest::Client,
     filter: &str,
     close_time: Option<DateTime<Utc>>,
+    name: &str,
 ) -> Option<Decimal> {
     let close_time = close_time?;
-    let Some(reference_time) = hourly_window_reference_time(close_time, Utc::now()) else {
+    let Some(reference_time) = window_reference_time(name, close_time, Utc::now()) else {
         debug!(
             "Window closing {} has not opened yet — no strike exists for it",
             close_time.with_timezone(&Eastern).format("%H:%M ET"),
@@ -184,7 +339,7 @@ pub async fn fetch_strike_price_from_close_time(
         return None;
     };
     let price = fetch_window_open(http, filter, reference_time).await?;
-    debug!("✅ Fetched strike price from Binance at window open: ${}", price);
+    debug!("✅ Fetched strike price at window open: ${}", price);
     Some(price)
 }
 
@@ -297,8 +452,20 @@ pub fn generate_hourly_market_names(crypto_filter: &str, current_time_utc: DateT
 ///
 /// `None` for a coin Polymarket lists no hourly market on (Dogecoin); a filter
 /// the coin table does not know keeps the Bitcoin slug, as before E110.
+///
+/// [B170] From the window that opened 2026-11-17 19:00 ET (2026-11-18 00:00Z)
+/// Polymarket names hourly markets like its 15-minute and four-hour ones,
+/// `{coin}-updown-1h-{window start, unix}` (`btc-updown-1h-1797879600`), and
+/// the dated slug answers nothing. Earlier windows keep the dated slug, which
+/// the training pipeline still needs for its history.
 pub fn hourly_market_slug(crypto_filter: &str, window_start_utc: DateTime<Utc>) -> Option<String> {
     let crypto_slug = polymarket_hourly_stem(crypto_filter)?;
+    // Floored to the hour, as the dated slug was by naming only the hour: any
+    // instant inside a window names that window's market.
+    let start = window_start_utc.timestamp().div_euclid(3600) * 3600;
+    if start >= HOURLY_UNIX_SLUG_FROM {
+        return Some(format!("{}-updown-1h-{}", unix_slug_stem(crypto_filter), start));
+    }
     let et = window_start_utc.with_timezone(&Eastern);
     let h = et.hour();
     let ampm = if h < 12 { "am" } else { "pm" };
@@ -318,6 +485,24 @@ pub fn hourly_market_slug(crypto_filter: &str, window_start_utc: DateTime<Utc>) 
 /// where the table has one, `None` for a coin Polymarket lists no hourly or
 /// daily market on, and Bitcoin's for a filter the table does not know (the
 /// pre-E110 fallback, kept for `all` and custom filters).
+/// [B170] First hourly window (unix, 2026-11-18 00:00Z = 2026-11-17 19:00 ET)
+/// Polymarket names `{coin}-updown-1h-{start}`; verified against Gamma
+/// 2026-12-22 (18:00 ET on the 17th is the last dated slug).
+pub const HOURLY_UNIX_SLUG_FROM: i64 = 1_794_960_000;
+
+/// [B170] First daily market (by the ET date it resolves on, at noon ET)
+/// Polymarket names `{coin}-updown-1d-{start}`: the one resolving 2026-11-19.
+/// The one resolving 2026-11-18 was the last `{coin}-up-or-down-on-...` slug.
+pub fn daily_unix_slug_from() -> chrono::NaiveDate {
+    chrono::NaiveDate::from_ymd_opt(2026, 11, 19).expect("valid date")
+}
+
+/// [B170] The coin stem of the unix-keyed slugs: the coin's own short slug
+/// (`btc`, `eth`), Bitcoin's for a filter the coin table does not know.
+fn unix_slug_stem(crypto_filter: &str) -> &'static str {
+    crate::helpers::coins::by_slug(crypto_filter).map_or("btc", |c| c.slug)
+}
+
 fn polymarket_hourly_stem(crypto_filter: &str) -> Option<&'static str> {
     match crate::helpers::coins::by_slug(crypto_filter) {
         Some(c) => c.polymarket_hourly_slug,
@@ -428,6 +613,17 @@ pub fn generate_daily_event_slugs(crypto_filter: &str, current_time_utc: DateTim
     for day_offset in 0..=1i64 {
         let target = eastern_time + chrono::Duration::days(day_offset);
         // month name in lowercase, no leading-zero day
+        // [B170] From the market resolving 2026-11-19 Polymarket keys the
+        // daily slug by its window's opening time: noon ET the day before.
+        if target.date_naive() >= daily_unix_slug_from() {
+            let opens = target.date_naive().pred_opt()
+                .and_then(|d| d.and_hms_opt(12, 0, 0))
+                .and_then(|naive| Eastern.from_local_datetime(&naive).earliest());
+            if let Some(opens) = opens {
+                slugs.push(format!("{}-updown-1d-{}", unix_slug_stem(crypto_filter), opens.timestamp()));
+            }
+            continue;
+        }
         let month = target.format("%B").to_string().to_lowercase();
         let day = target.day();
         let year = target.year();
@@ -588,10 +784,11 @@ mod hourly_slug_tests {
         assert_eq!(hourly_market_slug("doge", at), None);
         assert!(generate_hourly_market_slugs("doge", at, 1).is_empty());
         assert!(generate_daily_event_slugs("doge", at).is_empty());
-        assert_eq!(hourly_market_slug("xrp", at).as_deref(), Some("xrp-up-or-down-november-26-2026-6pm-et"));
-        assert!(generate_daily_event_slugs("xrp", at).iter().all(|s| s.starts_with("xrp-up-or-down-on-")));
-        assert_eq!(hourly_market_slug("btc", at).as_deref(), Some("bitcoin-up-or-down-november-26-2026-6pm-et"));
-        assert!(hourly_market_slug("all", at).unwrap().starts_with("bitcoin-"), "the pre-E110 fallback");
+        // [B170] After the 2026-11-17 cutover: unix-keyed slugs, as Gamma lists them.
+        assert_eq!(hourly_market_slug("xrp", at).as_deref(), Some("xrp-updown-1h-1795734000"));
+        assert!(generate_daily_event_slugs("xrp", at).iter().all(|s| s.starts_with("xrp-updown-1d-")));
+        assert_eq!(hourly_market_slug("btc", at).as_deref(), Some("btc-updown-1h-1795734000"));
+        assert!(hourly_market_slug("all", at).unwrap().starts_with("btc-"), "the pre-E110 fallback");
     }
 }
 
@@ -600,6 +797,78 @@ mod window_slug_tests {
     use super::*;
 
     fn utc(s: &str) -> DateTime<Utc> { s.parse().unwrap() }
+
+    /// [B171] Gamma's published Chainlink reference, as it answered for
+    /// btc-updown-1h-1797879600; absent before publication.
+    #[test]
+    fn price_to_beat_reads_the_published_chainlink_reference() {
+        let v: serde_json::Value = serde_json::json!([{"eventMetadata": {"finalPrice": 44790.762486709544, "priceToBeat": 44800.538377450815}}]);
+        assert_eq!(price_to_beat(&v), Some(Decimal::from_str("44800.538377450815").unwrap()));
+        assert_eq!(price_to_beat(&serde_json::json!([{"eventMetadata": null}])), None);
+        assert_eq!(price_to_beat(&serde_json::json!([])), None);
+        assert_eq!(price_to_beat(&serde_json::json!([{"eventMetadata": {"priceToBeat": 0}}])), None);
+        assert_eq!(usdc_pair("BTCUSDT"), "BTCUSDC");
+        assert_eq!(usdc_pair("XRPUSDT"), "XRPUSDC");
+    }
+
+    /// [B171] The strike decision: a failed probe waits rather than settling on
+    /// a stand-in; a published reference wins; an unpublished one falls back
+    /// only past the grace; pre-cutover and future instants.
+    #[test]
+    fn chainlink_strike_step_waits_on_failures_and_falls_back_only_after_grace() {
+        let at = Utc.timestamp_opt(1_797_946_200, 0).unwrap();
+        let p = Decimal::from_str("45205.11").unwrap();
+        let s = |secs: i64, g: GammaStrike| chainlink_strike_step(at, at + chrono::Duration::seconds(secs), g);
+        assert_eq!(s(23, GammaStrike::Answered(Some(p))), StrikeStep::Use(p));
+        assert_eq!(s(10, GammaStrike::Answered(None)), StrikeStep::Wait);
+        assert_eq!(s(CHAINLINK_STRIKE_GRACE_SECS, GammaStrike::Answered(None)), StrikeStep::Binance);
+        assert_eq!(s(3_600, GammaStrike::Unreachable), StrikeStep::Wait, "an outage never locks in a stand-in");
+        assert_eq!(s(-5, GammaStrike::Answered(Some(p))), StrikeStep::Wait, "a future window has no strike");
+        assert_eq!(s(5, GammaStrike::NotAsked), StrikeStep::Binance);
+        let v = serde_json::json!([{"eventMetadata": {"priceToBeat": "44800.5"}}]);
+        assert_eq!(price_to_beat(&v), Some(Decimal::from_str("44800.5").unwrap()), "a string value parses too");
+    }
+
+    /// [B171] Window starts for each title shape, a name that is no "Up or
+    /// Down" market (the hour), and the daily across the spring clock change.
+    #[test]
+    fn window_reference_time_by_title() {
+        let u = |x: &str| DateTime::parse_from_rfc3339(x).unwrap().with_timezone(&Utc);
+        let fifteen = "Bitcoin Up or Down - December 22, 10:15PM-10:30PM ET";
+        assert_eq!(window_reference_time(fifteen, u("2026-12-23T03:30:00Z"), u("2026-12-23T03:20:00Z")), Some(u("2026-12-23T03:15:00Z")));
+        assert_eq!(window_reference_time("Will Bitcoin be above $90,000?", u("2026-12-23T03:00:00Z"), u("2026-12-23T02:30:00Z")), Some(u("2026-12-23T02:00:00Z")));
+        // The clocks change at 2 AM on 2027-03-14: the window closing at noon EDT
+        // that day opened at noon EST on the 13th, 23 hours earlier, not 24.
+        assert_eq!(window_reference_time("Bitcoin Up or Down on March 14?", u("2027-03-14T16:00:00Z"), u("2027-03-14T12:00:00Z")), Some(u("2027-03-13T17:00:00Z")));
+    }
+
+    /// [B170] Slugs Gamma answered on 2026-12-22. The hourly market switched
+    /// to a unix-keyed slug with the window that opened 2026-11-17 19:00 ET;
+    /// the window an hour earlier still has the dated slug.
+    #[test]
+    fn hourly_slugs_switch_to_unix_keys_at_the_polymarket_cutover() {
+        assert_eq!(hourly_market_slug("btc", utc("2026-12-21T19:00:00Z")).as_deref(), Some("btc-updown-1h-1797879600"));
+        assert_eq!(hourly_market_slug("eth", utc("2026-12-21T19:00:00Z")).as_deref(), Some("eth-updown-1h-1797879600"));
+        assert_eq!(hourly_market_slug("bitcoin", utc("2026-12-21T19:00:00Z")).as_deref(), Some("btc-updown-1h-1797879600"));
+        assert_eq!(hourly_market_slug("btc", utc("2026-11-18T00:00:00Z")).as_deref(), Some("btc-updown-1h-1794960000"));
+        assert_eq!(hourly_market_slug("btc", utc("2026-11-17T23:00:00Z")).as_deref(), Some("bitcoin-up-or-down-november-17-2026-6pm-et"));
+        assert_eq!(hourly_market_slug("doge", utc("2026-12-21T19:00:00Z")), None, "Dogecoin stays out of the hourly probes");
+    }
+
+    /// [B170] The daily market resolving 2026-12-22 (noon ET) opened at noon ET
+    /// on the 21st: `btc-updown-1d-1797872400`. The one resolving 2026-11-18 is
+    /// the last dated slug.
+    #[test]
+    fn daily_slugs_switch_to_unix_keys_at_the_polymarket_cutover() {
+        // 09:00 ET on 2026-12-22: today resolves on the 22nd, tomorrow on the 23rd.
+        assert_eq!(generate_daily_event_slugs("btc", utc("2026-12-22T14:00:00Z")),
+                   vec!["btc-updown-1d-1797872400".to_string(), "btc-updown-1d-1797958800".to_string()]);
+        assert_eq!(generate_daily_event_slugs("sol", utc("2026-12-22T14:00:00Z"))[0], "sol-updown-1d-1797872400");
+        // 09:00 ET on 2026-11-18: today is the last dated slug, tomorrow the first unix one
+        // (opens noon ET 2026-11-18 = 17:00Z = 1795021200).
+        assert_eq!(generate_daily_event_slugs("btc", utc("2026-11-18T14:00:00Z")),
+                   vec!["bitcoin-up-or-down-on-november-18-2026".to_string(), "btc-updown-1d-1795021200".to_string()]);
+    }
 
     /// The slug Gamma answered on 2026-10-14 for the live window: 09:06 ET sits
     /// in the 8AM to 12PM window, which opened at 12:00Z = 1791979200.

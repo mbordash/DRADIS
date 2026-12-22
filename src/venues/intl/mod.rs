@@ -605,8 +605,7 @@ impl Execution for IntlClobVenue {
         leg: &MarketId,
         since: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<Vec<crate::venues::core::PricePoint>>> {
-        let url = format!(
-            "https://clob.polymarket.com/prices-history?market={}&startTs={}&endTs={}&fidelity=1",
+        let url = crate::helpers::clob_public::price_history_url(
             leg.as_str(), since.timestamp(), chrono::Utc::now().timestamp(),
         );
         let v: serde_json::Value = self.shared_http().get(&url)

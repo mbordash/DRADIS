@@ -302,15 +302,25 @@ pub fn ledger_venue() -> &'static str { "kalshi" }
 /// every spot level and bar the engine compares against a strike must be in.
 ///
 /// Binance quotes in USDT, and USDT is not a dollar (it traded at $0.9987 on
-/// 2026-10-18, about $100 of BTC). Polymarket's "Up or Down" markets resolve
-/// on the Binance BTC/USDT candle by rule, so the quote asset IS their
-/// settlement currency. Kalshi's crypto series resolve on CF Benchmarks'
-/// real-time indices, quoted in dollars. Polymarket US's settlement index has
-/// not been confirmed from the venue's rules; it keeps the quote asset until
-/// it is, rather than guess. Consumers: the price raptor (the oracle level),
-/// GBoost's live bars and its kline store (`gboost_planb_train`).
+/// 2026-10-18, about $100 of BTC). Kalshi's crypto series resolve on CF
+/// Benchmarks' real-time indices, quoted in dollars. [B171] Polymarket
+/// International's "Up or Down" markets resolved on the Binance BTC/USDT candle
+/// until 2026-11-17; every market since (15-minute, hourly, four-hour, daily)
+/// resolves on Chainlink's 60-second BTC/USD TWAP, also dollars. Polymarket
+/// US's settlement index has not been confirmed from the venue's rules; it
+/// keeps the quote asset until it is, rather than guess. Consumers: the price
+/// raptor (the oracle level), GBoost's live bars and its kline store
+/// (`gboost_planb_train`).
 #[cfg(feature = "intl_clob")]
-pub fn settlement_denomination() -> crate::raptors::price::MarkDenomination { crate::raptors::price::MarkDenomination::QuoteAsset }
+pub fn settlement_denomination() -> crate::raptors::price::MarkDenomination { crate::raptors::price::MarkDenomination::Usd }
+/// [B171] Whether this venue's "Up or Down" strikes are Chainlink reference
+/// prices that Polymarket publishes (`eventMetadata.priceToBeat`), rather than
+/// a Binance one-minute open: Polymarket International since 2026-11-17.
+#[cfg(feature = "intl_clob")]
+pub fn settles_on_chainlink() -> bool { true }
+#[cfg(not(feature = "intl_clob"))]
+pub fn settles_on_chainlink() -> bool { false }
+
 #[cfg(feature = "us_retail")]
 pub fn settlement_denomination() -> crate::raptors::price::MarkDenomination { crate::raptors::price::MarkDenomination::QuoteAsset }
 #[cfg(feature = "kalshi")]
@@ -1010,5 +1020,23 @@ mod taker_fee_headroom_tests {
         let flat = trade / dec!(1.0175) / cheap;
         let cost_flat = flat * cheap + rate * cheap * (Decimal::ONE - cheap) * flat;
         assert!(cost_flat > trade, "a flat 1.75% overspends at $0.20: {cost_flat}");
+    }
+}
+
+#[cfg(test)]
+mod b171_settlement_basis_tests {
+    /// [B171] Each venue's settlement currency and strike source, pinned: dollars
+    /// on Kalshi (CF Benchmarks) and Polymarket International (Chainlink), the
+    /// quote asset on Polymarket US until its rules say otherwise.
+    #[test]
+    fn each_venue_settles_in_its_index_currency() {
+        use crate::raptors::price::MarkDenomination;
+        let (d, chainlink) = (super::settlement_denomination(), super::settles_on_chainlink());
+        #[cfg(feature = "intl_clob")]
+        assert_eq!((d, chainlink), (MarkDenomination::Usd, true));
+        #[cfg(feature = "kalshi")]
+        assert_eq!((d, chainlink), (MarkDenomination::Usd, false));
+        #[cfg(feature = "us_retail")]
+        assert_eq!((d, chainlink), (MarkDenomination::QuoteAsset, false));
     }
 }

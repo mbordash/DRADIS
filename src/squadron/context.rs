@@ -142,5 +142,10 @@ pub struct PatrolContext<P> {
     /// cooldown (180s → 360s → 720s → …, capped at 1h). Reset on any
     /// non-stop-loss close (TP, expiry, skew-collapse).
     pub consecutive_stop_losses: HashMap<String, u32>,
+    /// [B172] GBoost plan B's recorder for the BTC hourly market being flown:
+    /// its book mids and asks once a minute, written to the training store when
+    /// the hour is left. Here rather than in `patrol()` so a restart for a maker
+    /// rotation alone keeps the hour's samples.
+    pub hourly_recorder: Option<crate::vipers::gboost_planb_record::HourlyRecorder>,
 }
 

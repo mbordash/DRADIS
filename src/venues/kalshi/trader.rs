@@ -1823,7 +1823,8 @@ async fn trade_one_market(
         market_name: pair.question.clone(),
         market_close_time: pair.close_time,
         strike_price: pair.strike,
-        window_secs: pair.window_secs,
+        // [B171] As `pair_market_cfg`: the cadence when the venue published no open.
+        window_secs: pair.window_secs.or(pair.cadence.map(Cadence::window_secs)),
         is_neg_risk: false,
         // Kalshi's market id is the ticker. The CAG publishes it as the
         // squadron's `market_id`, which readers that join markets to squadrons

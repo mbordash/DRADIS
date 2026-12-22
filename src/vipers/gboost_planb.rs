@@ -232,9 +232,6 @@ const MAX_SNAPSHOT_AGE_SECS: i64 = 10;
 /// let the ask drift away from the price the model scored ([B48]), so the decision
 /// is taken as soon as the closed bar is available, as it was before [B46].
 const HISTORY_SETTLE_SECS: i64 = BAR_SETTLE_SECS;
-/// History fetched per decision: enough before the minute for the 5-minute mid
-/// and its staleness limit.
-const HISTORY_LOOKBACK_SECS: i64 = 900;
 
 /// Number of model inputs.
 pub const N_FEATURES: usize = 29;
@@ -1289,6 +1286,13 @@ pub fn load_model(path: &std::path::Path) -> std::result::Result<PlanBModel, Str
 }
 
 impl PlanBModel {
+    /// [B172] Whether the model's gate verdict was reached on the hours recorded
+    /// live from the book alone (`holdout_rows`); false for every model stamped
+    /// before that existed, and on venues where it does not apply.
+    pub fn holdout_recorded_only(&self) -> bool {
+        self.booster.get_metadata(&"holdout_recorded_only".to_string()).as_deref() == Some("true")
+    }
+
     /// Whether a decision needs the settled funding rate, or the model zeroes it.
     pub fn needs_funding(&self) -> bool { !self.zeroed.contains(&FUNDING_COLUMN) }
 
@@ -1390,22 +1394,13 @@ struct MinuteData {
     last_warn: Option<Instant>,
 }
 
-/// The CLOB price history of both tokens for one (market, decision minute).
-#[derive(Default)]
-struct HistorySlot {
-    /// `(condition id, decision minute)` the series were fetched for.
-    for_key: Option<(String, i64)>,
-    series: [Vec<(i64, f64)>; 2],
-    fetching: Option<(String, i64)>,
-}
-
 /// The market's own mids as this instance saw them, one sample per minute from the
-/// book it streams: the price history for a venue that publishes none.
+/// book it streams, on every venue ([B172]).
 ///
-/// Sampled by the same rule the recorder uses for the training rows (the first
-/// tick of each minute, both legs two-sided, never a zero), so on such a venue the
-/// live features and the training features read the same series by construction,
-/// which is what [B46] asks of the Polymarket history on the venue that has one.
+/// Sampled by the same rule the recorder uses for the training rows (the latest
+/// tick of each minute, both legs two-sided and uncrossed, never a zero), so the
+/// live features and the recorded hours' features read the same series by
+/// construction, which is what [B46] asks.
 #[derive(Default)]
 struct LiveMids {
     series: [Vec<(i64, f64)>; 2],
@@ -1416,8 +1411,7 @@ struct LiveMids {
 struct PlanBGlobals {
     model: StdMutex<ModelSlot>,
     data: StdMutex<MinuteData>,
-    history: StdMutex<HistorySlot>,
-    /// Per market (`market_key`), on venues without public history.
+    /// Per market (`market_key`).
     live_mids: StdMutex<HashMap<String, LiveMids>>,
     decided: StdMutex<HashSet<(String, i64)>>,
     attempted: StdMutex<HashSet<(String, usize)>>,
@@ -1741,62 +1735,6 @@ async fn fetch_derivs() -> std::result::Result<(DerivSeries, DerivSeries), Strin
     Ok((oi, tl))
 }
 
-async fn fetch_price_history(tokens: &[String; 2], t: i64) -> std::result::Result<[Vec<(i64, f64)>; 2], String> {
-    let url = |tok: &str| format!(
-        "https://clob.polymarket.com/prices-history?market={tok}&startTs={}&endTs={}&fidelity=1",
-        t - HISTORY_LOOKBACK_SECS, t + 60,
-    );
-    // Both tokens at once: a slow endpoint must not spend the decision window twice.
-    let (up_url, down_url) = (url(&tokens[0]), url(&tokens[1]));
-    let (up, down) = tokio::join!(get_json(&up_url), get_json(&down_url));
-    let parse = crate::vipers::gboost_planb_train::parse_price_history;
-    Ok([parse(&up?), parse(&down?)])
-}
-
-/// Both tokens' price history for decision minute `t` of market `cid`, fetched in
-/// the background (a tick has 500 ms) and cached for that minute. `None` until it
-/// arrives.
-fn ensure_price_history(g: &'static PlanBGlobals, cid: &str, tokens: [String; 2], t: i64) -> Option<[Vec<(i64, f64)>; 2]> {
-    let key = (cid.to_string(), t);
-    let mut h = lock(&g.history);
-    if h.for_key.as_ref() == Some(&key) {
-        return Some(h.series.clone());
-    }
-    if h.fetching.as_ref() != Some(&key) {
-        h.fetching = Some(key.clone());
-        tokio::spawn(async move {
-            // Two attempts: with both tokens fetched together and a 5 s HTTP timeout,
-            // the worst case is about 12 s, inside the window between
-            // HISTORY_SETTLE_SECS and DECISION_STALE_SECS.
-            for _ in 0..2 {
-                match fetch_price_history(&tokens, t).await {
-                    Ok(series) => {
-                        let mut h = lock(&g.history);
-                        // Only the fetch still being waited for may fill the slot, so a
-                        // late result for an earlier minute cannot replace a newer one.
-                        if h.fetching.as_ref() == Some(&key) {
-                            h.series = series;
-                            h.for_key = Some(key.clone());
-                            h.fetching = None;
-                        }
-                        return;
-                    }
-                    Err(e) => {
-                        let mut d = lock(&g.data);
-                        if warn_due(&mut d.last_warn) {
-                            warn!("GBoost plan-B: Polymarket price history unavailable ({e})");
-                        }
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(1500)).await;
-            }
-            let mut h = lock(&g.history);
-            if h.fetching.as_ref() == Some(&key) { h.fetching = None; }
-        });
-    }
-    None
-}
-
 /// Closed bars through `t` and the settled funding rate, fetching in the background
 /// until both are in hand. A model that zeroes funding does not wait for it.
 /// The bars, funding rate and derivatives columns a decision at `t` needs, or `None`
@@ -1943,7 +1881,9 @@ pub fn market_key(market: &MarketConfig) -> String {
 /// Record both legs' mids for the minute containing `now_s`, once per minute.
 /// `yes` and `no` are each leg's (bid, ask); a one-sided leg contributes nothing.
 fn sample_live_mids(g: &'static PlanBGlobals, key: &str, now_s: i64, yes: (Decimal, Decimal), no: (Decimal, Decimal)) {
-    let mid = |(bid, ask): (Decimal, Decimal)| (bid > Decimal::ZERO && ask > Decimal::ZERO).then(|| ((bid + ask) / dec!(2)).to_f64()).flatten();
+    // The recorder's filter (`HourlyRecorder::sample_quotes`): a crossed book or an
+    // ask at 1 is no sample on either side ([B172] review).
+    let mid = |(bid, ask): (Decimal, Decimal)| (bid > Decimal::ZERO && ask < Decimal::ONE && ask >= bid).then(|| ((bid + ask) / dec!(2)).to_f64()).flatten();
     let (Some(y), Some(n)) = (mid(yes), mid(no)) else { return };
     if !(y > 0.0 && y < 1.0 && n > 0.0 && n < 1.0) { return; }
     let minute = now_s.div_euclid(60) * 60;
@@ -1971,7 +1911,13 @@ fn sample_live_mids(g: &'static PlanBGlobals, key: &str, now_s: i64, yes: (Decim
     }
 }
 
-/// The sampled series for `key`, in the shape the CLOB history takes.
+/// [B172] Does the sampled series start at or before `t`? A series that does not
+/// was begun after it (a fresh start), so a lookback to `t` reads nothing.
+fn samples_reach_back(hist: &[Vec<(i64, f64)>; 2], t: i64) -> bool {
+    hist.iter().all(|s| s.first().is_some_and(|(ts, _)| *ts <= t))
+}
+
+/// The sampled series for `key`, in the shape `history_mid_at` reads.
 fn live_history(g: &'static PlanBGlobals, key: &str) -> [Vec<(i64, f64)>; 2] {
     lock(&g.live_mids).get(key).map(|m| m.series.clone()).unwrap_or_default()
 }
@@ -2214,15 +2160,17 @@ impl Strategy for GboostPlanBStrategy {
             return Ok(StrategySignal::NoSignal);
         }
         let g = globals(&asset);
-        // On a venue without public price history the market's own mids are what
-        // this instance sees: sampled on every tick the viper runs, whatever gate
-        // holds it afterwards, so the series is there when a decision minute comes.
-        if !crate::vipers::gboost_planb_train::has_public_history() {
-            sample_live_mids(
-                g, &market_key(&ctx.market), Utc::now().timestamp(),
-                (ctx.snapshot.yes_bid, ctx.snapshot.yes_ask), (ctx.snapshot.no_bid, ctx.snapshot.no_ask),
-            );
-        }
+        // The market's own book mids are what this instance scores on, on every
+        // venue: sampled on every tick the viper runs, whatever gate holds it
+        // afterwards, so the series is there when a decision minute comes. [B172]
+        // Polymarket International read the CLOB price history here until its
+        // retirement; the data API's replacement lags a live decision by three
+        // minutes, and the venue loop now records these same book samples as the
+        // training store's hours (`gboost_planb_record`).
+        sample_live_mids(
+            g, &market_key(&ctx.market), Utc::now().timestamp(),
+            (ctx.snapshot.yes_bid, ctx.snapshot.yes_ask), (ctx.snapshot.no_bid, ctx.snapshot.no_ask),
+        );
         // Checked on every tick, so a fresh start has the model loaded by its first decision minute.
         let model = ensure_model(g, &asset);
         let f = |d: Decimal| d.to_f64().unwrap_or(0.0);
@@ -2308,16 +2256,10 @@ impl Strategy for GboostPlanBStrategy {
         // Both fetches are kicked off in the same tick: serialized, a slow Binance
         // host could spend the whole decision window before the history is asked for.
         let minute_data = ensure_minute_data(g, t, model.needs_funding(), model.needs_derivs());
-        // The market's own price, from the same history and the same rule the training
-        // rows use ([B46]), never from the order book: the CLOB price history on the
-        // venue that publishes one, this instance's own minute samples on a venue
-        // that does not, which is also where that venue's training rows come from.
-        let history = if crate::vipers::gboost_planb_train::has_public_history() {
-            let tokens = [market.yes_token.as_str().to_string(), market.no_token.as_str().to_string()];
-            ensure_price_history(g, &cid, tokens, t)
-        } else {
-            Some(live_history(g, &cid))
-        };
+        // The market's own price by the rule the training rows use ([B46]): this
+        // instance's minute samples of the book, the series the venue loop's
+        // recorder writes as a training hour ([B172]).
+        let history = Some(live_history(g, &cid));
         let Some((bars, funding, derivs)) = minute_data else {
             idle(match (model.needs_funding(), model.needs_derivs()) {
                 (true, true) => "waiting for Binance bars, the settled funding rate, open interest and taker flow",
@@ -2328,9 +2270,16 @@ impl Strategy for GboostPlanBStrategy {
             return Ok(StrategySignal::NoSignal);
         };
         let Some(hist) = history else {
-            idle("waiting for the Polymarket price history");
+            idle("waiting for the market's minute samples");
             return Ok(StrategySignal::NoSignal);
         };
+        // [B172] A fresh start has no sample five minutes back, and a decision
+        // scored with the drift columns empty is not one the recorded hours trained
+        // on (those carry samples from before the window opens).
+        if !samples_reach_back(&hist, t - 300) {
+            idle("warming up: five minutes of the market's own samples are needed before a decision");
+            return Ok(StrategySignal::NoSignal);
+        }
         let at = |side: usize, x: i64| crate::vipers::gboost_planb_train::history_mid_at(&hist[side], x);
         let (mid_now, mid_m1, mid_m5) = ([at(0, t), at(1, t)], [at(0, t - 60), at(1, t - 60)], [at(0, t - 300), at(1, t - 300)]);
         // A book old enough to be another market's is not this decision's price: the

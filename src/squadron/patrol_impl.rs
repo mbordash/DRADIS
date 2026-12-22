@@ -35,6 +35,7 @@ use alloy::providers::Provider;
 use chrono::Utc;
 use crate::squadron::game_over::{sports_game_over_due, sports_game_over_verdict, GameOver, SportsBook, SportsGameSignals};
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive as _;
 use rust_decimal_macros::dec;
 use tokio::time::{interval, Instant, Duration};
 use tokio_util::sync::CancellationToken;
@@ -1781,6 +1782,22 @@ impl Squadron {
                                 .unwrap_or(0),
                             timestamp: hourly_snap_ts,
                     };
+                    // [B172] GBoost plan B's training hour: the BTC hourly market's
+                    // book, sampled once a minute by the rule the live viper reads,
+                    // written to the store when the hour is left or over. The
+                    // pipeline settles it from Gamma (`gboost_planb_train`).
+                    if let Some(done) = record_hourly_book(
+                        &mut ctx.hourly_recorder, &hourly_market_name, &hourly_yes_token, &hourly_no_token,
+                        hourly_market_close_time, live_hourly_strike(&ctx.market_rx, &hourly_condition_id, hourly_strike_price),
+                        &hourly_snapshot, Utc::now().timestamp(),
+                    ) {
+                        write_recorded_hour(done);
+                    }
+                    if let Some(r) = ctx.hourly_recorder.as_mut() {
+                        if r.checkpoint_due() {
+                            write_recorded_hour(r.clone());
+                        }
+                    }
                     // [E95] The ultra-short market's book on the same signals,
                     // when its feed has delivered one.
                     let (ultra_market_now, ultra_snapshot_now) = match &ultra {
@@ -5690,5 +5707,183 @@ mod live_strike_tests {
         // None rather than matching the sentinel's empty id.
         let (_tx2, rx2) = watch::channel(state("", Some(dec!(1))));
         assert_eq!(live_hourly_strike(&rx2, "", None), None);
+    }
+}
+
+/// [B172] How long before its window opens a market is sampled: the live viper
+/// samples a market as soon as it is flown, so its first decision minute reads a
+/// mid five minutes back, and the recorded hour must carry the same.
+const RECORD_LEAD_SECS: i64 = 360;
+
+/// [B172] Keep `slot` recording the BTC hourly market being flown. Returns the
+/// finished hour (left for another market, or past its close) for the caller
+/// to write. A market that is not a one-hour BTC "Up or Down" window records nothing.
+#[allow(clippy::too_many_arguments)]
+fn record_hourly_book(
+    slot: &mut Option<crate::vipers::gboost_planb_record::HourlyRecorder>,
+    market_name: &str,
+    yes: &crate::venues::core::MarketId,
+    no: &crate::venues::core::MarketId,
+    close: Option<chrono::DateTime<Utc>>,
+    strike: Option<Decimal>,
+    snap: &MarketSnapshot,
+    now_s: i64,
+) -> Option<crate::vipers::gboost_planb_record::HourlyRecorder> {
+    use crate::vipers::gboost_planb_record::HourlyRecorder;
+    let flown = close
+        .filter(|_| crate::squadron::underlying_from_market_name(market_name) == Some("btc"))
+        .filter(|_| crate::helpers::time::window_secs_from_question(market_name) == Some(3600))
+        .map(|c| c.timestamp());
+    let stale = slot.as_ref().is_some_and(|r| {
+        now_s >= r.window_start() + 3600 || flown.is_none_or(|c| c - 3600 != r.window_start() || r.yes_token() != yes.as_str())
+    });
+    let finished = if stale { slot.take() } else { None };
+    if let Some(c) = flown.filter(|c| now_s < *c && now_s >= c - 3600 - RECORD_LEAD_SECS) {
+        let r = slot.get_or_insert_with(|| HourlyRecorder::new(
+            &crate::vipers::gboost_planb_train::slug_for(c - 3600), yes.as_str(), no.as_str(), c, None,
+        ));
+        r.note_strike(strike.and_then(|k| k.to_f64()));
+        let quote = |bid: Decimal, ask: Decimal| Some((bid.to_f64()?, ask.to_f64()?));
+        r.sample_quotes(now_s, quote(snap.yes_bid, snap.yes_ask), quote(snap.no_bid, snap.no_ask));
+    }
+    finished
+}
+
+/// [B172] Should a finished recorded hour replace what the store holds? Never a
+/// settled record, and never a live record with at least as many minutes (a
+/// restart mid-hour, a flap back to the same market, or a second BTC squadron
+/// would otherwise put a shorter hour over a fuller one).
+fn recorded_hour_replaces(existing: Option<&crate::vipers::gboost_planb_train::MarketRecord>, samples: usize) -> bool {
+    // Under the row builder's floor an hour builds no rows, and written it would
+    // only stand in for the Gamma backfill the hour gets otherwise.
+    samples >= crate::vipers::gboost_planb_train::MIN_RECORDED_HIST_POINTS && existing.is_none_or(|old| {
+        old.up_won().is_none() && !(old.recorded_live && old.hist.get("0").map_or(0, Vec::len) >= samples)
+    })
+}
+
+/// [B172] Write a finished recorded hour when it improves on the store's
+/// record. Off the tick: a disk write has no place in a 50 ms loop.
+pub fn write_recorded_hour(r: crate::vipers::gboost_planb_record::HourlyRecorder) {
+    if r.samples() < crate::vipers::gboost_planb_train::MIN_RECORDED_HIST_POINTS {
+        return;
+    }
+    tokio::task::spawn_blocking(move || {
+        let (w, samples, slug) = (r.window_start(), r.samples(), r.ticker().to_string());
+        let dir = crate::vipers::gboost_planb_train::DataDir::new("btc");
+        let existing = crate::vipers::gboost_planb_train::read_json::<crate::vipers::gboost_planb_train::MarketRecord>(&dir.market(w)).ok();
+        if !recorded_hour_replaces(existing.as_ref(), samples) {
+            debug!("📼 Hourly market {slug}: the store already holds a settled or fuller record; {samples} minute(s) not written");
+            return;
+        }
+        let rec = r.finish(&[]);
+        match crate::vipers::gboost_planb_record::write_record(&dir, w, &rec) {
+            Ok(path) => info!("📼 Recorded hourly market {slug} for GBoost training: {samples} minute(s) of book mids, outcome pending settlement → {}", path.display()),
+            Err(e) => warn!("📼 Could not write the hourly market record for {slug}: {e}"),
+        }
+    });
+}
+
+#[cfg(test)]
+mod b172_recorder_tests {
+    use super::{record_hourly_book, recorded_hour_replaces, RECORD_LEAD_SECS};
+    use crate::state::MarketSnapshot;
+    use crate::venues::core::MarketId;
+    use crate::vipers::gboost_planb_train::MarketRecord;
+    use chrono::{TimeZone, Utc};
+    use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
+
+    fn book(yes_bid: Decimal, yes_ask: Decimal) -> MarketSnapshot {
+        MarketSnapshot {
+            yes_bid, yes_bid_depth: dec!(100), yes_ask, yes_ask_depth: dec!(100),
+            no_bid: dec!(1) - yes_ask, no_bid_depth: dec!(100), no_ask: dec!(1) - yes_bid, no_ask_depth: dec!(100),
+            yes_bid_depth_total: dec!(100), yes_ask_depth_total: dec!(100),
+            no_bid_depth_total: dec!(100), no_ask_depth_total: dec!(100),
+            oracle_price: dec!(0), velocity: dec!(0), velocity_1s: dec!(0),
+            acceleration: dec!(0), funding_rate: dec!(0),
+            oracle_drift_60m: dec!(0), oracle_drift_10m: dec!(0), hist_vol: dec!(0),
+            institutional_pulse: dec!(0), tide_coherence: dec!(0),
+            tradfi_velocity: dec!(0), macro_coherence: dec!(0),
+            vix_proxy: dec!(0), vix_velocity: dec!(0),
+            oi_delta_pct: dec!(0), cvd_ratio: dec!(0),
+            secs_to_expiry: 3600, timestamp: Utc::now(),
+        }
+    }
+
+    const HOURLY: &str = "Bitcoin Up or Down - December 21, 2:00PM-3:00PM ET";
+    // 2026-12-21 3:00 PM ET.
+    const CLOSE: i64 = 1_797_883_200;
+
+    #[test]
+    fn records_only_a_btc_hourly_market_inside_its_window_and_lead() {
+        let (y, n) = (MarketId::new("up"), MarketId::new("down"));
+        let close = Utc.timestamp_opt(CLOSE, 0).single();
+        let b = book(dec!(0.40), dec!(0.42));
+        let mut slot = None;
+        for name in ["Ethereum Up or Down - December 21, 2:00PM-3:00PM ET", "Bitcoin Up or Down on December 22?",
+                     "Bitcoin Up or Down - December 21, 2:00PM-2:15PM ET"] {
+            assert!(record_hourly_book(&mut slot, name, &y, &n, close, None, &b, CLOSE - 1800).is_none());
+            assert!(slot.is_none(), "{name} records nothing");
+        }
+        record_hourly_book(&mut slot, HOURLY, &y, &n, close, None, &b, CLOSE - 3600 - RECORD_LEAD_SECS - 1);
+        assert!(slot.is_none(), "too early");
+        record_hourly_book(&mut slot, HOURLY, &y, &n, close, None, &b, CLOSE - 3600 - RECORD_LEAD_SECS);
+        assert_eq!(slot.as_ref().map(|r| (r.window_start(), r.samples())), Some((CLOSE - 3600, 1)), "the lead minutes are sampled");
+        // One-sided and crossed books add nothing; a later minute does.
+        record_hourly_book(&mut slot, HOURLY, &y, &n, close, None, &book(dec!(0), dec!(0.42)), CLOSE - 3000);
+        record_hourly_book(&mut slot, HOURLY, &y, &n, close, None, &book(dec!(0.45), dec!(0.42)), CLOSE - 2940);
+        record_hourly_book(&mut slot, HOURLY, &y, &n, close, Some(dec!(44800.5)), &b, CLOSE - 2880);
+        assert_eq!(slot.as_ref().map(|r| r.samples()), Some(2));
+    }
+
+    #[test]
+    fn a_new_market_or_the_close_hands_back_the_finished_hour_once() {
+        let (y, n) = (MarketId::new("up"), MarketId::new("down"));
+        let b = book(dec!(0.40), dec!(0.42));
+        let mut slot = None;
+        record_hourly_book(&mut slot, HOURLY, &y, &n, Utc.timestamp_opt(CLOSE, 0).single(), None, &b, CLOSE - 600);
+        // The next hour's market: the old hour comes back, the new one starts.
+        let next = "Bitcoin Up or Down - December 21, 3:00PM-4:00PM ET";
+        let (y2, n2) = (MarketId::new("up2"), MarketId::new("down2"));
+        let done = record_hourly_book(&mut slot, next, &y2, &n2, Utc.timestamp_opt(CLOSE + 3600, 0).single(), None, &b, CLOSE - 300);
+        assert_eq!(done.map(|r| r.window_start()), Some(CLOSE - 3600));
+        assert_eq!(slot.as_ref().map(|r| r.yes_token().to_string()), Some("up2".to_string()));
+        // Past its close with no market after it: handed back once, nothing new.
+        let done = record_hourly_book(&mut slot, next, &y2, &n2, Utc.timestamp_opt(CLOSE + 3600, 0).single(), None, &b, CLOSE + 3600);
+        assert_eq!(done.map(|r| r.window_start()), Some(CLOSE));
+        assert!(slot.is_none());
+        assert!(record_hourly_book(&mut slot, next, &y2, &n2, Utc.timestamp_opt(CLOSE + 3600, 0).single(), None, &b, CLOSE + 3601).is_none());
+    }
+
+    /// [B172] A checkpoint falls due once per ten new minutes, so a SIGTERM
+    /// loses at most that much of the hour.
+    #[test]
+    fn a_checkpoint_is_due_every_ten_minutes_of_samples() {
+        let (y, n) = (MarketId::new("up"), MarketId::new("down"));
+        let b = book(dec!(0.40), dec!(0.42));
+        let mut slot = None;
+        let mut due = Vec::new();
+        for m in 0..25 {
+            record_hourly_book(&mut slot, HOURLY, &y, &n, Utc.timestamp_opt(CLOSE, 0).single(), None, &b, CLOSE - 3600 + m * 60);
+            due.push(slot.as_mut().is_some_and(|r| r.checkpoint_due()));
+        }
+        let at: Vec<usize> = due.iter().enumerate().filter(|(_, d)| **d).map(|(i, _)| i + 1).collect();
+        assert_eq!(at, vec![10, 20]);
+    }
+
+    #[test]
+    fn a_recorded_hour_never_replaces_a_settled_or_fuller_record() {
+        let live = |n: usize| {
+            let mut r = MarketRecord { recorded_live: true, ..Default::default() };
+            r.hist.insert("0".into(), vec![Default::default(); n]);
+            r
+        };
+        assert!(recorded_hour_replaces(None, 5));
+        assert!(!recorded_hour_replaces(None, 4), "under the row floor: the Gamma backfill keeps the hour");
+        assert!(recorded_hour_replaces(Some(&live(5)), 6));
+        assert!(!recorded_hour_replaces(Some(&live(6)), 6), "a restart's shorter or equal hour loses");
+        let settled = MarketRecord { outcome_prices: Some("[\"1\",\"0\"]".into()), ..live(1) };
+        assert!(!recorded_hour_replaces(Some(&settled), 50));
+        assert!(recorded_hour_replaces(Some(&MarketRecord::default()), 5), "an unsettled fetched record is replaced");
     }
 }

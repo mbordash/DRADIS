@@ -499,12 +499,15 @@ pub const WINDOW_WARMUP: &str = "window-open warmup";
 /// neither gate applies to it.
 pub fn window_entry_block(
     close_time: Option<chrono::DateTime<chrono::Utc>>,
+    window_secs: Option<i64>,
     strike: Option<Decimal>,
     now: chrono::DateTime<chrono::Utc>,
     warmup_secs: i64,
 ) -> Option<&'static str> {
     let close_time = close_time?;
-    let open = crate::helpers::time::hourly_window_reference_time(close_time, now);
+    // The market's own window length (an hour when unknown): a 15-minute market
+    // timed as an hour opened 45 minutes before it did, so it never warmed up.
+    let open = crate::helpers::time::window_open_time(close_time, window_secs, now);
     if strike.is_none() {
         return Some(if open.is_none() { WINDOW_PRE_OPEN } else { WINDOW_NO_STRIKE });
     }
@@ -814,13 +817,13 @@ impl Strategy for MomentumStrategyImpl {
 
         // ── Windowed-market entry gates: strike present, and window warmed up ──
         if let Some(why) = window_entry_block(
-            ctx.market.market_close_time, ctx.market.strike_price,
+            ctx.market.market_close_time, ctx.market.window_secs, ctx.market.strike_price,
             chrono::Utc::now(), dc.momentum_window_open_warmup_secs,
         ) {
             let detail = match why {
                 WINDOW_WARMUP => {
                     let since = ctx.market.market_close_time
-                        .and_then(|ct| crate::helpers::time::hourly_window_reference_time(ct, chrono::Utc::now()))
+                        .and_then(|ct| crate::helpers::time::window_open_time(ct, ctx.market.window_secs, chrono::Utc::now()))
                         .map(|o| (chrono::Utc::now() - o).num_seconds())
                         .unwrap_or(0);
                     format!("{why} | {since}s since the window opened (min {}s)",
@@ -2892,33 +2895,38 @@ mod tests {
         let strike = Some(rust_decimal_macros::dec!(83673.77));
 
         // The actual trade: 6 s into the window, strike not yet resolved.
-        assert_eq!(window_entry_block(Some(close), None, open + Duration::seconds(6), 90),
+        assert_eq!(window_entry_block(Some(close), None, None, open + Duration::seconds(6), 90),
                    Some(WINDOW_NO_STRIKE), "the trade that lost $1.42 must be refused");
 
         // Held before the window opens at all. The squadron rotates onto the
         // next hour's market about ten minutes before the previous one closes,
         // so this state lasts most of an hour.
-        assert_eq!(window_entry_block(Some(close), None, open - Duration::minutes(50), 90),
+        assert_eq!(window_entry_block(Some(close), None, None, open - Duration::minutes(50), 90),
                    Some(WINDOW_PRE_OPEN));
 
         // Strike resolved, but the window is still inside its warmup.
-        assert_eq!(window_entry_block(Some(close), strike, open + Duration::seconds(74), 90),
+        assert_eq!(window_entry_block(Some(close), None, strike, open + Duration::seconds(74), 90),
                    Some(WINDOW_WARMUP), "a resolved strike alone is not enough this early");
-        assert_eq!(window_entry_block(Some(close), strike, open + Duration::seconds(89), 90),
+        assert_eq!(window_entry_block(Some(close), None, strike, open + Duration::seconds(89), 90),
                    Some(WINDOW_WARMUP));
 
         // Warmed up and referenced: enterable.
-        assert_eq!(window_entry_block(Some(close), strike, open + Duration::seconds(90), 90), None);
-        assert_eq!(window_entry_block(Some(close), strike, open + Duration::minutes(30), 90), None);
+        assert_eq!(window_entry_block(Some(close), None, strike, open + Duration::seconds(90), 90), None);
+        assert_eq!(window_entry_block(Some(close), None, strike, open + Duration::minutes(30), 90), None);
 
         // A market with no window has no strike to wait for, so neither gate
         // applies and the no-strike branch stays legitimate there.
-        assert_eq!(window_entry_block(None, None, Utc::now(), 90), None);
+        assert_eq!(window_entry_block(None, None, None, Utc::now(), 90), None);
+        // [B171] A 15-minute market warms up from its own open, not 45 minutes earlier.
+        let q_open = close - Duration::minutes(15);
+        assert_eq!(window_entry_block(Some(close), Some(900), strike, q_open + Duration::seconds(30), 90), Some(WINDOW_WARMUP));
+        assert_eq!(window_entry_block(Some(close), Some(900), strike, q_open + Duration::seconds(90), 90), None);
+        assert_eq!(window_entry_block(Some(close), Some(900), None, q_open - Duration::seconds(5), 90), Some(WINDOW_PRE_OPEN));
 
         // A warmup of 0 restores the old behavior once a strike exists.
-        assert_eq!(window_entry_block(Some(close), strike, open + Duration::seconds(1), 0), None);
+        assert_eq!(window_entry_block(Some(close), None, strike, open + Duration::seconds(1), 0), None);
         // ...but never re-opens the no-strike hole.
-        assert_eq!(window_entry_block(Some(close), None, open + Duration::seconds(1), 0),
+        assert_eq!(window_entry_block(Some(close), None, None, open + Duration::seconds(1), 0),
                    Some(WINDOW_NO_STRIKE));
     }
 

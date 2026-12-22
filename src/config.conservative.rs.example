@@ -2319,9 +2319,12 @@ pub fn parse_window_duration_minutes(name: &str) -> Option<u32> {
     Some(duration)
 }
 
+/// [B170] Two hours or longer: since 2026-11-17 Polymarket titles its hourly
+/// markets as a clock range ("2:00PM-3:00PM ET"), which is an hourly venue,
+/// not a maker window.
 pub fn is_window_market(name: &str) -> bool {
     if let Some(mins) = parse_window_duration_minutes(name) {
-        mins > 30
+        mins >= 120
     } else {
         false
     }

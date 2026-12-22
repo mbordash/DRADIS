@@ -64,7 +64,7 @@ mod patrol_impl;
 /// intl-only, like the module it comes from: the Kalshi and Polymarket US
 /// traders own their own order lifecycles and do not route through `patrol()`.
 #[cfg(feature = "intl_clob")]
-pub use patrol_impl::{cancel_all_orders_unless_simulating, cancel_all_orders_with_retries};
+pub use patrol_impl::{cancel_all_orders_unless_simulating, cancel_all_orders_with_retries, write_recorded_hour};
 
 /// Local order book built from the venue's `book` snapshots and `price_change`
 /// updates — B36. Venue-neutral core; `spawn_ws_task` feeds it.

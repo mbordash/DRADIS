@@ -38,7 +38,7 @@ use crate::venues::core::MarketId;
 use crate::venues::intl::market_id_from_u256;
 // Import the moved functions from config_helpers via crate::helpers
 use crate::helpers::{
-    is_window_market, is_daily_market, is_ultra_short_window_market,
+    is_window_market, is_daily_market, is_ultra_short_window_market, parse_window_duration_minutes,
     is_high_priority_text, is_range_market, is_bad_market
 };
 
@@ -134,6 +134,10 @@ pub fn validate_time_window(market_name: &str) -> bool {
     let has_et = lower.contains(" et");
     let has_time = lower.contains(":") && (lower.contains("am") || lower.contains("pm"));
     if has_et && has_time {
+        // [B170] Since 2026-11-17 Polymarket titles hourly markets as a one-hour
+        // clock range ("11:00AM-12:00PM ET"); the noon and midnight veto below
+        // would drop three of them a day.
+        if parse_window_duration_minutes(market_name) == Some(60) { return true; }
         if lower.contains("12:00pm") || lower.contains("am-12:") || lower.contains("pm-12:") { return false; }
         return true;
     }
@@ -1559,5 +1563,32 @@ mod live_gamma_tests {
             assert_ne!(hourly.yes_token, market_id_from_u256(U256::ZERO), "[{asset}] get_market_pair must select an hourly market");
             assert!(hourly.name.to_lowercase().contains("up or down"), "[{asset}] selected: {}", hourly.name);
         }
+    }
+}
+
+#[cfg(test)]
+mod b170_title_tests {
+    use super::*;
+
+    fn clock(h: u32) -> String {
+        let (h12, ap) = (if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" });
+        format!("{h12}:00{ap}")
+    }
+
+    /// [B170] Every hour of the day under Polymarket's range title passes the
+    /// time-window check and is an hourly venue, not a maker window or a
+    /// 15-minute market: the noon and midnight veto once dropped 11AM, 12PM
+    /// and 11PM.
+    #[test]
+    fn every_hourly_range_title_is_a_valid_hourly_market() {
+        for h in 0..24u32 {
+            let title = format!("Bitcoin Up or Down - December 21, {}-{} ET", clock(h), clock((h + 1) % 24));
+            assert!(validate_time_window(&title), "{title}");
+            assert!(!is_window_market(&title), "{title}");
+            assert!(!is_ultra_short_window_market(&title), "{title}");
+            assert!(!is_daily_market(&title), "{title}");
+            assert_eq!(crate::helpers::time::up_down_window_secs(&title), 3600, "{title}");
+        }
+        assert!(is_window_market("Bitcoin Up or Down - October 13, 8:00AM-12:00PM ET"), "the four-hour window keeps its class");
     }
 }

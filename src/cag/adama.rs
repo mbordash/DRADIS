@@ -294,6 +294,7 @@ where
             last_expiry_exit_time: HashMap::new(),
             last_exit_attempt_time: HashMap::new(),
             consecutive_stop_losses: HashMap::new(),
+            hourly_recorder: None,
         };
 
         let cancel_clone = cancel.clone();
@@ -305,6 +306,10 @@ where
             let _market_tx_keepalive = market_tx_keepalive;
             info!(squadron_id = %squadron.id, "🛫 Admiral Adama squadron patrol started (REAL infrastructure)");
             squadron.patrol(cancel_clone, &mut patrol_ctx).await;
+            // [B172] The hour being recorded is written, partial as it is.
+            if let Some(r) = patrol_ctx.hourly_recorder.take() {
+                crate::squadron::write_recorded_hour(r);
+            }
             info!(squadron_id = %squadron.id, "🛬 Admiral Adama squadron patrol ended");
         });
 

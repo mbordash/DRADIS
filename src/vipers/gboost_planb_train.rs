@@ -32,8 +32,9 @@
 //!
 //! 1. **Catch up the data store** (`logs/gboost_planb/{asset}/`). For every hourly
 //!    window inside the training window that has resolved and has no record yet, it
-//!    fetches the Gamma market (by slug, year included), the data-api trade prints and
-//!    the CLOB one-minute price history of both tokens, and writes one JSON record in
+//!    fetches the Gamma market (by slug), the data-api trade prints and the Data API
+//!    one-minute price history of both tokens (hours the intl loop flew keep its own
+//!    recorded book mids instead, [B172]), and writes one JSON record in
 //!    the same shape the research fetcher wrote, so the reference scripts can read what
 //!    the engine fetched. Binance one-minute bars come from the official data mirror by
 //!    UTC day, and the settled funding history from fapi. Only Binance's official hosts
@@ -138,7 +139,7 @@ const ENTRY_QUOTE_LOOKBACK_SECS: i64 = 10;
 const MIN_HIST_POINTS: usize = 20;
 /// The floor for a live-recorded hour: its gaps are minutes with no two-sided
 /// book, not a dead market, and the row builder skips those minutes itself.
-const MIN_RECORDED_HIST_POINTS: usize = 5;
+pub const MIN_RECORDED_HIST_POINTS: usize = 5;
 /// Tape pages fetched per market (the harness cap).
 const TAPE_PAGE: usize = 1000;
 /// Pages of `TAPE_PAGE` read per market (v1's offset cap of 9000 was ten pages).
@@ -167,7 +168,6 @@ const KLINE_LEAD_DAYS: i64 = 1;
 
 const USER_AGENT: &str = "Mozilla/5.0 (compatible; dradis-engine/1.0)";
 const GAMMA: &str = "https://gamma-api.polymarket.com";
-const CLOB: &str = "https://clob.polymarket.com";
 /// Spot kline hosts, in order: Binance's official public data mirror answers
 /// everywhere; the main host does not answer from the US (HTTP 451).
 const KLINE_HOSTS: [&str; 2] = ["https://data-api.binance.vision", "https://api.binance.com"];
@@ -397,7 +397,7 @@ fn write_json_atomically<T: Serialize>(path: &Path, value: &T) -> std::io::Resul
     write_atomically(path, &bytes)
 }
 
-fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
+pub(crate) fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -726,8 +726,8 @@ fn last_at<T: Copy>(series: &[(i64, T)], t: i64) -> Option<(usize, T)> {
     if i == 0 { None } else { Some((i - 1, series[i - 1].1)) }
 }
 
-/// A side's Polymarket mid at `t` from its CLOB price history (`prices-history`,
-/// fidelity 1), sorted by time: the last point at or before `t`, or `None` when that
+/// A side's mid at `t` from a one-minute series (a record's history, or the live
+/// viper's own book samples), sorted by time: the last point at or before `t`, or `None` when that
 /// point is more than `MID_STALE_SECS` old.
 ///
 /// The ONE definition of the model's market price, used by the training rows and
@@ -1766,6 +1766,13 @@ pub struct CycleReport {
     pub cal_rows: usize,
     pub cal_markets: usize,
     pub test_rows: usize,
+    /// [B172] Whether the holdout was judged on the hours recorded live from the
+    /// book alone (`holdout_rows`); false in a report from before it existed.
+    #[serde(default)]
+    pub holdout_recorded_only: bool,
+    /// [B172] Holdout rows from hours recorded live.
+    #[serde(default)]
+    pub test_rows_recorded: usize,
     pub trees: usize,
     /// The memory bound the booster was given, in GB (`FIT_MEMORY_LIMIT_GB`); 0 in a
     /// report from before the bound existed.
@@ -1852,7 +1859,12 @@ pub struct CycleInputs {
 }
 
 /// Load every stored market in the window and its bars, and build the rows.
-pub fn load_rows(inputs: &CycleInputs) -> Result<(Vec<TrainingRow>, usize, Option<(i64, i64)>), String> {
+/// Rows, markets that built rows, their span, and the windows among them whose
+/// record was written live from the book ([B172]: the holdout judges those when
+/// the fold has enough of them).
+pub type LoadedRows = (Vec<TrainingRow>, usize, Option<(i64, i64)>, HashSet<i64>);
+
+pub fn load_rows(inputs: &CycleInputs) -> Result<LoadedRows, String> {
     let from = floor_hour(inputs.now) - inputs.window_days * 86400;
     let funding: Vec<(i64, f64)> = read_json::<Vec<(i64, f64)>>(&inputs.dir.funding()).unwrap_or_default();
     let (deriv_oi, deriv_tl) = load_metrics(&inputs.dir);
@@ -1881,11 +1893,13 @@ pub fn load_rows(inputs: &CycleInputs) -> Result<(Vec<TrainingRow>, usize, Optio
         }
     }
     ws.sort_unstable();
+    let mut recorded: HashSet<i64> = HashSet::new();
     for w in ws {
         let Ok(rec) = read_json::<MarketRecord>(&inputs.dir.market(w)) else { continue };
         let slice: Vec<Bar> = ((w - 62 * 60)..(w + 3600)).step_by(60).filter_map(|o| bars.get(&o).copied()).collect();
         let mut r = build_market_rows(w, &rec, &slice, &funding, (&deriv_oi, &deriv_tl), &inputs.plan);
         if !r.is_empty() {
+            if rec.recorded_live { recorded.insert(w); }
             markets += 1;
             first_w = first_w.min(w);
             last_w = last_w.max(w);
@@ -1893,7 +1907,42 @@ pub fn load_rows(inputs: &CycleInputs) -> Result<(Vec<TrainingRow>, usize, Optio
         rows.append(&mut r);
     }
     let span = (markets > 0).then_some((first_w, last_w));
-    Ok((rows, markets, span))
+    Ok((rows, markets, span, recorded))
+}
+
+/// [B172] Whether an incumbent's stamped gate pass stands against this cycle:
+/// a pass reached on every fold hour does not stand once the cycle judges the
+/// live-recorded hours alone.
+pub fn pass_counts(passed: bool, inc_recorded_only: bool, cycle_recorded_only: bool) -> bool {
+    passed && (inc_recorded_only || !cycle_recorded_only)
+}
+
+/// [B172] The fewest distinct live-recorded hours a fold needs before the
+/// holdout judges them alone: a week of them. Fifty rows is two or three hours
+/// (minutes 5 to 45 on two sides), and a gate needing 30 trades at two an hour
+/// could not pass on that, while the incumbent comparison would swap models
+/// on a few hours of noise ([B172] review).
+pub const MIN_RECORDED_HOLDOUT_HOURS: usize = 7 * 24;
+
+/// [B172] The holdout rows a cycle is judged on. The live viper scores on the
+/// book mid it samples itself; on Polymarket International the store's
+/// backfilled hours are the Data API's price buckets (no asks), and only the
+/// hours the loop recorded live share the live series. Once the fold holds
+/// enough of those ([`MIN_RECORDED_HOLDOUT_HOURS`] hours, `MIN_TEST_ROWS`, both
+/// outcomes) the gate judges them alone;
+/// until then it judges every fold hour, as before. Other venues: every row (a
+/// Kalshi candle is a quote, the same definition as its recorded hours).
+pub fn holdout_rows<'a>(fold: Vec<&'a TrainingRow>, recorded: &HashSet<i64>, source: StoreSource) -> (Vec<&'a TrainingRow>, bool) {
+    if source != StoreSource::Gamma {
+        return (fold, false);
+    }
+    let rec: Vec<&TrainingRow> = fold.iter().copied().filter(|r| recorded.contains(&r.w)).collect();
+    let hours = rec.iter().map(|r| r.w).collect::<HashSet<_>>().len();
+    if hours >= MIN_RECORDED_HOLDOUT_HOURS && rec.len() >= MIN_TEST_ROWS && rec.iter().any(|r| r.y) && rec.iter().any(|r| !r.y) {
+        (rec, true)
+    } else {
+        (fold, false)
+    }
 }
 
 /// One full cycle on the calling (blocking) thread: rows, split, fit, calibrate, score,
@@ -1918,7 +1967,7 @@ pub fn run_cycle_blocking(inputs: &CycleInputs) -> CycleReport {
         rep
     };
 
-    let (rows, markets, span) = match load_rows(inputs) {
+    let (rows, markets, span, recorded) = match load_rows(inputs) {
         Ok(v) => v,
         Err(e) => return finish(rep, "error", e),
     };
@@ -1946,7 +1995,18 @@ pub fn run_cycle_blocking(inputs: &CycleInputs) -> CycleReport {
     let fold_start = floor_hour(inputs.now) - holdout_days * 86400;
     rep.fold_from = rfc3339(fold_start);
     rep.fold_through = rfc3339(floor_hour(inputs.now));
-    let test: Vec<&TrainingRow> = elig.iter().copied().filter(|r| r.w >= fold_start).collect();
+    let fold: Vec<&TrainingRow> = elig.iter().copied().filter(|r| r.w >= fold_start).collect();
+    let fold_all = fold.clone();
+    let (test, recorded_only) = holdout_rows(fold, &recorded, store_source());
+    rep.holdout_recorded_only = recorded_only;
+    rep.test_rows_recorded = test.iter().filter(|r| recorded.contains(&r.w)).count();
+    if store_source() == StoreSource::Gamma {
+        info!(
+            "GBoost plan-B pipeline [{}]: holdout judged on {} ({} row(s), {} from hours recorded live)",
+            inputs.asset, if recorded_only { "the hours recorded live from the book" } else { "every fold hour (too few recorded live yet)" },
+            test.len(), rep.test_rows_recorded,
+        );
+    }
     let train: Vec<&TrainingRow> = elig.iter().copied().filter(|r| r.w + 3600 <= fold_start - PURGE_SECS).collect();
     let mut ws: Vec<i64> = train.iter().map(|r| r.w).collect::<HashSet<_>>().into_iter().collect();
     ws.sort_unstable();
@@ -1974,7 +2034,10 @@ pub fn run_cycle_blocking(inputs: &CycleInputs) -> CycleReport {
     let xc_cov: Vec<[f64; N_FEATURES]> = cal.iter().map(|r| r.features).collect();
     let xt_cov: Vec<[f64; N_FEATURES]> = test.iter().map(|r| r.features).collect();
     let newest_day = floor_hour(inputs.now) - 86400;
-    let xr_cov: Vec<[f64; N_FEATURES]> = test.iter().filter(|r| r.w >= newest_day).map(|r| r.features).collect();
+    // The newest day's column coverage from the whole fold: whether a column is
+    // still published does not depend on which hours judge the gate, and a
+    // recorded-only holdout can have none in the last day ([B172] review).
+    let xr_cov: Vec<[f64; N_FEATURES]> = fold_all.iter().filter(|r| r.w >= newest_day).map(|r| r.features).collect();
     let mut zeroed = dead_columns(&xf);
     let partial = partial_columns(&[&xf, &xc_cov, &xt_cov, &xr_cov], MIN_COLUMN_COVERAGE);
     for j in partial {
@@ -2115,6 +2178,7 @@ pub fn run_cycle_blocking(inputs: &CycleInputs) -> CycleReport {
         // report: the viper's loader reads it back and `shadow_blocks_live`
         // refuses to spend money on a model that did not clear the gate.
         ("gate_passed", rep.gate.passed.to_string()),
+        ("holdout_recorded_only", rep.holdout_recorded_only.to_string()),
     ];
     for (k, v) in &meta {
         booster.insert_metadata(k.to_string(), v.clone());
@@ -2148,7 +2212,10 @@ pub fn run_cycle_blocking(inputs: &CycleInputs) -> CycleReport {
     let inc_refused = matches!(inc_defect, Some(IncumbentDefect::Refused));
     let inc_stranded: Option<String> = match &inc_defect { Some(IncumbentDefect::Stranded(why)) => Some(why.clone()), _ => None };
     let inc_state = rep.incumbent.as_ref().map(|stats| Incumbent {
-        gate_passed: incumbent.as_ref().is_some_and(|m| m.gate_passed),
+        // [B172] A pass on a holdout of backfilled buckets is not a pass on the
+        // recorded hours this cycle judges: it is not trusted over a candidate
+        // judged the stricter way.
+        gate_passed: incumbent.as_ref().is_some_and(|m| pass_counts(m.gate_passed, m.holdout_recorded_only(), rep.holdout_recorded_only)),
         usable: inc_defect.is_none(),
         market_skill: stats.market_skill,
         shadow_trades: inputs.incumbent_shadow_trades,
@@ -2474,7 +2541,10 @@ async fn fetch_market(w: i64, now: i64) -> Result<Fetched, String> {
         end_date: m["endDate"].as_str().map(str::to_string),
         tape: Vec::new(),
         hist: HashMap::new(),
-        strike: None,
+        // [B171] The Chainlink reference the market settles against, as the live
+        // viper's strike is since 2026-11-17; `None` for earlier hours, which
+        // settled on the Binance open the rows then read from the bars.
+        strike: crate::helpers::time::price_to_beat(&ev).and_then(|d| d.to_f64()),
         recorded_live: false,
         quotes_checked: false,
     };
@@ -2506,8 +2576,8 @@ async fn fetch_market(w: i64, now: i64) -> Result<Fetched, String> {
         }
     }
     for (i, tok) in rec.tokens.iter().enumerate() {
-        let h = get_json(&format!("{CLOB}/prices-history?market={tok}&startTs={}&endTs={}&fidelity=1", w - 3600, w + 3900)).await?;
-        let pts: Vec<HistPoint> = h["history"].as_array().map(|a| a.iter().filter_map(|p| Some(HistPoint { t: num(&p["t"])? as i64, p: num(&p["p"])?, a: None })).collect()).unwrap_or_default();
+        let h = get_json(&crate::helpers::clob_public::price_history_url(tok, w - 3600, w + 3900)).await?;
+        let pts: Vec<HistPoint> = parse_price_history(&h).into_iter().map(|(t, p)| HistPoint { t, p, a: None }).collect();
         rec.hist.insert(i.to_string(), pts);
     }
     Ok(Fetched::Record(rec))
@@ -3084,6 +3154,16 @@ async fn catch_up(asset: &str, dir: &DataDir, knobs: &TrainingKnobs, now: i64) -
     let mut todo: Vec<i64> = Vec::new();
     for &w in &windows {
         match read_json::<MarketRecord>(&dir.market(w)) {
+            // [B170] A market recorded missing under a slug that is no longer
+            // this window's (the dated hourly slug Polymarket stopped answering
+            // on 2026-11-17) is fetched again under the right one, once.
+            Ok(r) if r.missing && r.slug != slug_for(w) => todo.push(w),
+            // [B172] An hour the intl loop recorded live is settled from Gamma,
+            // which also supplies its tape; the recorded book mids are kept.
+            // Bounded by the give-up time: past it Gamma's answer is final, and an
+            // hour it never settled stays unscored rather than refetched each pass.
+            Ok(r) if source == StoreSource::Gamma && r.recorded_live && !r.missing && r.up_won().is_none()
+                && now < w + 3600 + UNRESOLVED_GIVE_UP_SECS => todo.push(w),
             Ok(r) => { done += 1; if r.missing { missing += 1; } }
             Err(_) => todo.push(w),
         }
@@ -3177,6 +3257,26 @@ async fn catch_up(asset: &str, dir: &DataDir, knobs: &TrainingKnobs, now: i64) -
         if !training_knobs().enabled { break; }
         match fetch_window(source, dir, asset, w, Utc::now().timestamp()).await {
             Ok(Fetched::Record(rec)) => {
+                let rec = match read_json::<MarketRecord>(&dir.market(w)) {
+                    Ok(recorded) if source == StoreSource::Gamma && recorded.recorded_live && !recorded.missing && recorded.up_won().is_none() => {
+                        // [B172] A recorded hour is not given up for a Gamma miss:
+                        // a lookup that found no market is retried until the
+                        // give-up time, which bounds the re-queue.
+                        if rec.missing {
+                            unresolved += 1;
+                            update_status(asset, |s| { s.backfill_unresolved = unresolved; });
+                            continue;
+                        }
+                        if rec.tokens != recorded.tokens {
+                            warn!(
+                                "GBoost plan-B pipeline [{asset}]: recorded market {} ({w}) has legs {:?} but Gamma lists {:?}; its recorded mids are replaced by the fetched history",
+                                recorded.slug, recorded.tokens, rec.tokens,
+                            );
+                        }
+                        settle_recorded(recorded, rec)
+                    }
+                    _ => rec,
+                };
                 if rec.missing { missing += 1; }
                 if let Err(e) = write_json_atomically(&dir.market(w), &rec) {
                     warn!("GBoost plan-B pipeline [{asset}]: cannot write market {w}: {e}");
@@ -3214,10 +3314,9 @@ async fn catch_up(asset: &str, dir: &DataDir, knobs: &TrainingKnobs, now: i64) -
 }
 
 /// Does this build's venue publish the history THIS MODULE'S fetcher reads
-/// (Gamma, the data API, the CLOB)? Only Polymarket International. The flag also
-/// decides where the live viper takes its market price from (the CLOB price
-/// history there, its own minute samples elsewhere), so it stays about that
-/// venue; which store a venue backfills from is [`store_source`].
+/// (Gamma, the data API)? Only Polymarket International. It no longer decides
+/// the live viper's price source: every venue scores on its own minute samples
+/// of the book since [B172]. Which store a venue backfills from is [`store_source`].
 pub fn has_public_history() -> bool {
     crate::venues::ledger_venue() == TRAINED_VENUE
 }
@@ -3225,7 +3324,8 @@ pub fn has_public_history() -> bool {
 /// Where this venue's training store comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreSource {
-    /// Polymarket International: Gamma, the data API and the CLOB, fetched here.
+    /// Polymarket International: Gamma and the data API, fetched here, plus the
+    /// hours the intl loop recorded live, settled from Gamma ([B172]).
     Gamma,
     /// The venue's own public history of settled hourly markets and their
     /// per-minute quotes, through `venues::fetch_hourly_history` (Kalshi).
@@ -3311,6 +3411,31 @@ async fn fetch_window(source: StoreSource, dir: &DataDir, underlying: &str, w: i
             HistoryFetch::NoMarket => Fetched::Record(MarketRecord { slug: format!("{underlying}-{w}"), missing: true, window_start: rfc3339(w), ..Default::default() }),
         }),
         StoreSource::Recorder => Ok(Fetched::NotResolved),
+    }
+}
+
+/// [B172] A live-recorded hour given Gamma's settlement: the outcome, the
+/// market's ids and tape from `fetched`, the book mids and asks the loop
+/// recorded kept, which are what the live viper scores on. The recorded strike
+/// stands when it has one. Anything but an unsettled live record yields
+/// `fetched` unchanged, and so does a fetch that found no market (the hour is
+/// then not one Gamma can settle; the missing record stops it being asked for)
+/// or one whose legs are not the recorded legs in the recorded order, since the
+/// recorded series are keyed by that order.
+pub fn settle_recorded(recorded: MarketRecord, fetched: MarketRecord) -> MarketRecord {
+    if !recorded.recorded_live || recorded.missing || recorded.up_won().is_some() || fetched.missing
+        || recorded.tokens != fetched.tokens
+    {
+        return fetched;
+    }
+    MarketRecord {
+        condition_id: fetched.condition_id,
+        outcome_prices: fetched.outcome_prices,
+        closed: fetched.closed,
+        end_date: fetched.end_date,
+        tape: fetched.tape,
+        strike: recorded.strike.or(fetched.strike),
+        ..recorded
     }
 }
 
@@ -4548,6 +4673,10 @@ mod tests {
         // Midnight and noon.
         assert_eq!(slug_for(1780286400), "bitcoin-up-or-down-june-1-2026-12am-et");
         assert_eq!(slug_for(1780329600), "bitcoin-up-or-down-june-1-2026-12pm-et");
+        // [B170] After Polymarket's 2026-11-17 cutover the slug is unix-keyed.
+        assert_eq!(slug_for(1794956400), "bitcoin-up-or-down-november-17-2026-6pm-et");
+        assert_eq!(slug_for(1794960000), "btc-updown-1h-1794960000");
+        assert_eq!(slug_for(1797879600), "btc-updown-1h-1797879600");
     }
 
     #[test]
@@ -4616,7 +4745,7 @@ mod tests {
             threads: 1, fit_memory_limit_gb: 8.0, incumbent_shadow_trades: 0, shadow_min_trades: 40,
         };
         // Band wide open at build time so every row survives to be filtered here.
-        let (rows, _markets, _span) = load_rows(&inputs).expect("rows build");
+        let (rows, _markets, _span, _recorded) = load_rows(&inputs).expect("rows build");
         // `GBOOST_SWEEP_BACK` slides the fold back by whole fold-widths, so a
         // combination chosen on the newest fold can be re-read on an earlier,
         // DISJOINT one. Without that check the sweep is choosing and scoring on
@@ -4882,6 +5011,58 @@ mod venue_store_tests {
         assert_eq!(settled_records(&dir, 0), 1);
         assert_eq!(settled_records(&dir, 7201), 0, "the window bound applies");
         let _ = std::fs::remove_dir_all(&dir.root);
+    }
+
+    /// [B172] On the Gamma store the holdout judges the live-recorded hours once
+    /// the fold has enough of them; otherwise, and on other venues, every row.
+    #[test]
+    fn the_holdout_judges_recorded_hours_once_there_are_enough() {
+        let row = |w: i64, y: bool| TrainingRow { w, k: 5, side: 0, ask: 0.5, features: [0.0; N_FEATURES], y, ret: 0.0, exit: ExitKind::Settle, exit_t: 0, elig: true };
+        let rows: Vec<TrainingRow> = (0..120).map(|i| row((i / 2) * 3600, i % 2 == 0)).collect();
+        let fold: Vec<&TrainingRow> = rows.iter().collect();
+        let few: HashSet<i64> = (0..10).map(|m| m * 3600).collect();
+        let (t, only) = holdout_rows(fold.clone(), &few, StoreSource::Gamma);
+        assert_eq!((t.len(), only), (120, false), "20 recorded rows are too few: every row");
+        let many: HashSet<i64> = (0..30).map(|m| m * 3600).collect();
+        let (t, only) = holdout_rows(fold.clone(), &many, StoreSource::Gamma);
+        assert_eq!((t.len(), only), (120, false), "60 rows in 30 hours: under a week of hours, every row");
+        let week: Vec<TrainingRow> = (0..400).map(|i| row((i / 2) * 3600, i % 2 == 0)).collect();
+        let recorded_week: HashSet<i64> = (0..MIN_RECORDED_HOLDOUT_HOURS as i64).map(|m| m * 3600).collect();
+        let (t, only) = holdout_rows(week.iter().collect(), &recorded_week, StoreSource::Gamma);
+        assert_eq!((t.len(), only), (2 * MIN_RECORDED_HOLDOUT_HOURS, true));
+        let (t, only) = holdout_rows(week.iter().collect(), &recorded_week, StoreSource::VenueHistory);
+        assert_eq!((t.len(), only), (400, false));
+        assert!(pass_counts(true, false, false) && pass_counts(true, true, true) && pass_counts(true, true, false));
+        assert!(!pass_counts(true, false, true), "a pass on every fold hour does not stand against a recorded-only cycle");
+        assert!(!pass_counts(false, true, true));
+        let one_label: Vec<TrainingRow> = (0..200).map(|i| row(i * 3600, true)).collect();
+        let (t, only) = holdout_rows(one_label.iter().collect(), &(0..200).map(|m| m * 3600).collect(), StoreSource::Gamma);
+        assert_eq!((t.len(), only), (200, false), "one outcome only is no judge");
+    }
+
+    /// [B172] A live-recorded intl hour takes Gamma's outcome, ids and tape and
+    /// keeps its own book series and strike; anything else is the fetch as is.
+    #[test]
+    fn a_recorded_hour_is_settled_from_gamma_keeping_its_book_mids() {
+        let mut hist = HashMap::new();
+        hist.insert("0".to_string(), vec![HistPoint { t: 60, p: 0.41, a: Some(0.42) }]);
+        let recorded = MarketRecord {
+            slug: "btc-updown-1h-0".into(), recorded_live: true, tokens: vec!["u".into(), "d".into()],
+            hist: hist.clone(), strike: Some(100.0), ..Default::default()
+        };
+        let fetched = MarketRecord {
+            slug: "btc-updown-1h-0".into(), tokens: vec!["u".into(), "d".into()], condition_id: Some("0xc".into()),
+            outcome_prices: Some("[\"1\",\"0\"]".into()), strike: Some(101.0),
+            tape: vec![Print { ts: 61, side: "BUY".into(), o: 0, p: 0.42, s: 5.0 }], ..Default::default()
+        };
+        let s = settle_recorded(recorded.clone(), fetched.clone());
+        assert_eq!((s.up_won(), s.recorded_live, s.strike, s.tape.len(), s.condition_id.as_deref()),
+                   (Some(true), true, Some(100.0), 1, Some("0xc")));
+        assert_eq!(s.hist["0"].iter().map(|h| (h.t, h.p, h.a)).collect::<Vec<_>>(), vec![(60, 0.41, Some(0.42))]);
+        let swapped = MarketRecord { tokens: vec!["d".into(), "u".into()], ..fetched.clone() };
+        assert!(!settle_recorded(recorded.clone(), swapped).recorded_live, "legs in another order: the fetch as is");
+        let gone = MarketRecord { missing: true, ..Default::default() };
+        assert!(settle_recorded(recorded, gone).missing);
     }
 }
 

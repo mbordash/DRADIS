@@ -182,9 +182,14 @@ pub fn is_crypto_market(name: &str) -> bool {
 /// Ultra-short time window market detection (15-minute windows only).
 /// 4-hour windows (e.g. "4:00PM-8:00PM ET") are explicitly NOT ultra-short —
 /// they are valid "window markets" suitable for the Maker strategy.
+///
+/// [B170] Two hours or longer: since 2026-11-17 Polymarket titles its hourly
+/// markets as a clock range ("Bitcoin Up or Down - December 21, 2:00PM-3:00PM
+/// ET"). Counted as a window at `> 30` minutes they left the hourly venue and
+/// became maker windows.
 pub fn is_window_market(name: &str) -> bool {
     if let Some(mins) = parse_window_duration_minutes(name) {
-        mins > 30  // at least a 1-hour window
+        mins >= 120
     } else {
         false
     }
@@ -259,3 +264,24 @@ pub fn connector_init_delay() -> StdDuration {
 pub fn order_execution_delay() -> StdDuration {
     StdDuration::from_millis(300)
 }
+
+#[cfg(test)]
+mod b170_tests {
+    use super::*;
+
+    /// [B170] The new hourly title is an hourly venue; the four-hour and
+    /// 15-minute titles keep their classes, and the hourly window length is
+    /// still an hour.
+    #[test]
+    fn a_one_hour_clock_range_is_not_a_window_market() {
+        let hourly = "Bitcoin Up or Down - December 21, 2:00PM-3:00PM ET";
+        assert!(!is_window_market(hourly));
+        assert!(!is_ultra_short_window_market(hourly));
+        assert!(is_hourly_crypto_market(hourly));
+        assert!(is_window_market("Bitcoin Up or Down - October 13, 4:00PM-8:00PM ET"));
+        assert!(!is_window_market("Bitcoin Up or Down - December 21, 3:00PM-3:15PM ET"));
+        assert!(is_ultra_short_window_market("Bitcoin Up or Down - December 21, 3:00PM-3:15PM ET"));
+        assert_eq!(crate::helpers::time::up_down_window_secs(hourly), 3600);
+    }
+}
+

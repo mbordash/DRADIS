@@ -29,7 +29,7 @@ use tracing::info;
 
 use crate::config;
 use crate::helpers::market::{get_market_pair, MarketCandidate};
-use crate::helpers::time::{fetch_historical_strike_price, fetch_strike_price_from_close_time, hourly_window_reference_time};
+use crate::helpers::time::{fetch_historical_strike_price, fetch_strike_price_from_close_time, window_reference_time};
 use crate::venues::core::MarketId;
 use crate::venues::intl::market_id_from_u256;
 
@@ -136,10 +136,11 @@ fn log_maker_carry(carry: &MakerCarry, held: Option<&MarketCandidate>, now: chro
 fn strike_refresh_due(
     strike: Option<Decimal>,
     close_time: Option<chrono::DateTime<Utc>>,
+    name: &str,
     now: chrono::DateTime<Utc>,
 ) -> bool {
     strike.is_none()
-        && close_time.is_some_and(|ct| ct > now && hourly_window_reference_time(ct, now).is_some())
+        && close_time.is_some_and(|ct| ct > now && window_reference_time(name, ct, now).is_some())
 }
 
 /// Whether a held market should be released when no replacement candidate exists.
@@ -185,6 +186,11 @@ async fn resolve_maker_strike(
     if strike.is_none() {
         strike = fetch_historical_strike_price(http, crypto_filter, &mk.name).await;
     }
+    // [B171] A daily market's text names no time since 2026-11-17; its window
+    // length is the handle.
+    if strike.is_none() {
+        strike = fetch_strike_price_from_close_time(http, crypto_filter, mk.close_time, &mk.name).await;
+    }
     mk.strike_price = strike;
     match strike {
         Some(s) => info!("✅ Maker market strike price resolved (monitor): ${}", s),
@@ -218,10 +224,10 @@ async fn resolve_owed_strike(
         let ms = market_tx.borrow();
         (ms.4, ms.3, ms.2.clone())
     };
-    if !strike_refresh_due(cur_strike, cur_close, Utc::now()) {
+    if !strike_refresh_due(cur_strike, cur_close, &cur_name, Utc::now()) {
         return;
     }
-    match fetch_strike_price_from_close_time(http, crypto_filter, cur_close).await {
+    match fetch_strike_price_from_close_time(http, crypto_filter, cur_close, &cur_name).await {
         Some(strike) => {
             info!("✅ Hourly strike resolved at window open: ${} for \"{}\"", strike, cur_name);
             let (y, n, nm, ct, _, ds, mk, cid) = market_tx.borrow().clone();
@@ -250,7 +256,7 @@ async fn wait_for_scan_chasing_strike(
     loop {
         let owed = {
             let ms = market_tx.borrow();
-            strike_refresh_due(ms.4, ms.3, Utc::now())
+            strike_refresh_due(ms.4, ms.3, &ms.2, Utc::now())
         };
         if !owed {
             interval.tick().await;
@@ -454,17 +460,19 @@ pub async fn run_market_monitor(
             strike = fetch_historical_strike_price(&http, &crypto_filter, &candidate.name).await;
         }
         if strike.is_none() {
-            strike = fetch_strike_price_from_close_time(&http, &crypto_filter, candidate.close_time).await;
+            strike = fetch_strike_price_from_close_time(&http, &crypto_filter, candidate.close_time, &candidate.name).await;
         }
         match (strike, candidate.close_time) {
             (Some(s), _) => info!("✅ Hourly strike resolved: ${} for \"{}\"", s, candidate.name),
             // The normal state for a fresh "Up or Down" market: it is picked
             // up before its window opens, and no strike exists until then.
             // Strike-dependent vipers idle on it; the refresh above fills it in.
-            (None, Some(ct)) if hourly_window_reference_time(ct, Utc::now()).is_none() => info!(
+            (None, Some(ct)) if window_reference_time(&candidate.name, ct, Utc::now()).is_none() => info!(
                 "⏳ \"{}\" opens at {} — no strike until then; strike-dependent vipers idle on it until the open",
                 candidate.name,
-                (ct - chrono::Duration::hours(1)).with_timezone(&chrono_tz::US::Eastern).format("%H:%M ET"),
+                crate::helpers::time::window_reference_time(&candidate.name, ct, ct)
+                    .unwrap_or(ct - chrono::Duration::hours(1))
+                    .with_timezone(&chrono_tz::US::Eastern).format("%H:%M ET"),
             ),
             (None, _) => tracing::warn!("⚠️ Hourly strike unresolved for \"{}\"", candidate.name),
         }
@@ -503,11 +511,11 @@ mod strike_refresh_tests {
     #[test]
     fn a_strike_is_owed_only_while_the_window_is_open_and_the_strike_unknown() {
         let close = Some(utc("2026-09-03T11:00:00Z"));
-        assert!(!strike_refresh_due(None, close, utc("2026-09-03T09:55:00Z")), "pre-open: nothing to fetch yet");
-        assert!(strike_refresh_due(None, close, utc("2026-09-03T10:00:30Z")), "just opened: owed");
-        assert!(strike_refresh_due(None, close, utc("2026-09-03T10:48:00Z")), "mid-hour: still owed");
-        assert!(!strike_refresh_due(None, close, utc("2026-09-03T11:00:01Z")), "closed: nothing to price");
-        assert!(!strike_refresh_due(Some(dec!(77600)), close, utc("2026-09-03T10:30:00Z")), "already known");
+        assert!(!strike_refresh_due(None, close, "Bitcoin Up or Down - September 3, 6AM ET", utc("2026-09-03T09:55:00Z")), "pre-open: nothing to fetch yet");
+        assert!(strike_refresh_due(None, close, "Bitcoin Up or Down - September 3, 6AM ET", utc("2026-09-03T10:00:30Z")), "just opened: owed");
+        assert!(strike_refresh_due(None, close, "Bitcoin Up or Down - September 3, 6AM ET", utc("2026-09-03T10:48:00Z")), "mid-hour: still owed");
+        assert!(!strike_refresh_due(None, close, "Bitcoin Up or Down - September 3, 6AM ET", utc("2026-09-03T11:00:01Z")), "closed: nothing to price");
+        assert!(!strike_refresh_due(Some(dec!(77600)), close, "Bitcoin Up or Down - September 3, 6AM ET", utc("2026-09-03T10:30:00Z")), "already known");
 
         // The fast poll's guard is this same predicate, so what matters is that
         // it goes false the moment the strike lands: `wait_for_scan_chasing_strike`
@@ -516,10 +524,29 @@ mod strike_refresh_tests {
         // market could sit most of a minute and a half of its own window with no
         // reference price — time in which Momentum refuses to enter and FairValue
         // idles — and the phase was an accident of when the process last started.
-        assert!(strike_refresh_due(None, close, utc("2026-09-03T10:00:03Z")),
+        assert!(strike_refresh_due(None, close, "Bitcoin Up or Down - September 3, 6AM ET", utc("2026-09-03T10:00:03Z")),
                 "three seconds into the window the strike is already owed");
-        assert!(!strike_refresh_due(Some(dec!(77600)), close, utc("2026-09-03T10:00:03Z")),
+        assert!(!strike_refresh_due(Some(dec!(77600)), close, "Bitcoin Up or Down - September 3, 6AM ET", utc("2026-09-03T10:00:03Z")),
                 "and the moment it lands the poll must stand down");
+    }
+
+    /// [B171] A daily market is owed its strike from the noon ET a day before
+    /// its close, not from the open of its last hour; a four-hour range title
+    /// from four hours before its close.
+    #[test]
+    fn a_strike_is_owed_from_the_window_the_title_names() {
+        let daily_close = Some(utc("2026-12-22T17:00:00Z")); // noon ET on the 22nd
+        let daily = "Bitcoin Up or Down on December 22?";
+        assert!(strike_refresh_due(None, daily_close, daily, utc("2026-12-21T17:00:01Z")), "owed from noon ET the day before");
+        assert!(!strike_refresh_due(None, daily_close, daily, utc("2026-12-21T16:59:00Z")), "not before the window opens");
+        assert_eq!(crate::helpers::time::window_reference_time(daily, utc("2026-12-22T17:00:00Z"), utc("2026-12-22T12:00:00Z")),
+                   Some(utc("2026-12-21T17:00:00Z")));
+        let four_h = "Bitcoin Up or Down - December 22, 8:00AM-12:00PM ET";
+        assert_eq!(crate::helpers::time::window_reference_time(four_h, utc("2026-12-22T17:00:00Z"), utc("2026-12-22T16:00:00Z")),
+                   Some(utc("2026-12-22T13:00:00Z")));
+        let hourly = "Bitcoin Up or Down - December 22, 2:00PM-3:00PM ET";
+        assert_eq!(crate::helpers::time::window_reference_time(hourly, utc("2026-12-22T20:00:00Z"), utc("2026-12-22T19:30:00Z")),
+                   Some(utc("2026-12-22T19:00:00Z")));
     }
 
     /// The ZERO sentinel (no market held) and a market with no close time can
@@ -527,8 +554,8 @@ mod strike_refresh_tests {
     #[test]
     fn no_close_time_means_nothing_is_owed() {
         let now = Utc::now();
-        assert!(!strike_refresh_due(None, None, now));
-        assert!(!strike_refresh_due(None, Some(now + Duration::minutes(30)), now - Duration::hours(2)));
+        assert!(!strike_refresh_due(None, None, "Bitcoin Up or Down - September 3, 6AM ET", now));
+        assert!(!strike_refresh_due(None, Some(now + Duration::minutes(30)), "Bitcoin Up or Down - September 3, 6AM ET", now - Duration::hours(2)));
     }
 }
 
