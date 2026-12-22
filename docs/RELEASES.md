@@ -4,6 +4,18 @@ Customer-facing notes, one entry per Marketplace version, newest first. The
 short form at the top of each entry is what goes in the AWS Marketplace
 version's release notes field; the detail below it is the full account.
 
+## 2.2.1 (unreleased)
+
+- **Polymarket International hourly and daily markets are found again.** On 2026-11-17 Polymarket renamed its hourly and daily markets, and the engine went on asking for names that no longer answered, so every hourly squadron on Polymarket International sat with no market and its vipers stayed idle. The engine now uses the new names, including XRP's hourly. It also files the new hour-long titles as hourly windows, and reads price history from the new endpoint (the old one answers 410).
+- **Polymarket International settles on Chainlink.** These markets resolve on the Chainlink BTC/USD price, not Binance. The engine takes each window's opening price from Polymarket's published start price. If that has not appeared within two minutes of the open, it falls back to the Binance USDC price for the window's first minute. Fair-value vipers now price in US dollars on this venue.
+- **GBoost on Polymarket International** reads the market from its own order book once a minute, as it does on Kalshi and Polymarket US, and records each hour's book for training. Note: a model trained on 2.2.0 or earlier serves only in the shadow lane until the next retrain passes its holdout. The holdout judges recorded hours once a week of them is stored.
+- **Momentum and Fair Value** size their window from the market's own length (15 minutes, an hour, four hours or a day) instead of assuming an hour.
+- **Kalshi: two vipers on the same leg.** When two vipers held the same contracts on one market and both won, only the first booking was kept, so the second viper's trade went unrecorded. Each viper's settlement is now booked.
+- **Daily drawdown halt banner.** When the Daily Drawdown Limit stops new entries, every Control Tower view now says so, with the day's loss, the limit and when trading resumes. Before, the only sign was a log line.
+- **Convergence shadow ledger.** On BTC squadrons, an observe-only record of what Convergence would have bought, scored net of fees against real asks in four pre-registered lanes. It never places an order. Switch: Convergence settings › Shadow Ledger (on by default). The summary is on the Convergence card.
+- **Kalshi Ed25519 API keys.** Kalshi lets you create an Ed25519 key instead of RSA, and the engine now signs with either. The type is read from the key itself. A key pasted onto one line, or with damaged line breaks, is repaired the same way on Save and on Test.
+- Control Tower: hover boxes in tables are no longer clipped, simulated script trades show as chart markers, and the Trade Log says when its window cut the list short.
+
 ## 2.2.0 (unreleased)
 
 - **Multi-market vipers.** A scripted viper can now read every squadron's markets, not just its own: `ctx.peers` gives each squadron's books (bids, asks, depth, imbalance, time to close, book age), and a manifest's `watch` field follows a market family the squadron does not trade, such as an hour's strike ladder, as `ctx.watch.<name>` with `ctx.watch_status.<name>` saying why it is empty. Orders still go only to markets the engine has checked. Build a Viper shows what a viper reads in a panel, and the optional book tape (Setup › Engine › Record Book Tape, off by default) records the books a viper read. A viper using these needs script API level 2, which the engine stamps on save and export; an older engine refuses to install it instead of running it wrong.
