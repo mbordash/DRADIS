@@ -79,6 +79,7 @@ CONFIG_CHANGES_APPLIED.md
 /control-tower/tsconfig.tsbuildinfo
 deploy-live.sh
 deploy-test.sh
+deploy-canary.sh
 logs-all-live.sh
 logs-test.sh
 session.file

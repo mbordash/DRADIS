@@ -36,6 +36,7 @@
 //! Spec: `docs/us_retail_api.md` + live-API order-routing/auth update.
 
 pub mod auth;
+pub mod canary;
 pub mod markets;
 pub mod sports;
 pub mod trader;

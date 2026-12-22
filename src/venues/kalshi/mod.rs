@@ -32,6 +32,7 @@
 //! * `KALSHI_BASE_URL` / `KALSHI_WS_URL` → explicit overrides (rare)
 
 pub mod auth;
+pub mod canary;
 pub mod history;
 pub mod orders;
 pub mod status;

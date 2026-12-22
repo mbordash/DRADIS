@@ -25,3 +25,4 @@ pub mod raptors;
 pub mod squadron;
 pub mod cag;
 pub mod api;
+pub mod canary;

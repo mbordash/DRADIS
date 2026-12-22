@@ -240,6 +240,21 @@ pub fn taker_fee_rate() -> Decimal { dec!(0.07) }
 /// fee, which switched off every fee-aware gate and floor on that build.
 #[cfg(feature = "us_retail")]
 pub fn taker_fee_rate() -> Decimal { crate::venues::us::live_taker_fee_rate() }
+/// [E139] The drift canary's probes of the venue this binary was compiled for
+/// (see [`crate::canary`]).
+#[cfg(feature = "intl_clob")]
+pub async fn canary_checks(http: &reqwest::Client, now: chrono::DateTime<chrono::Utc>) -> Vec<crate::canary::Check> {
+    intl::canary::checks(http, now).await
+}
+#[cfg(feature = "us_retail")]
+pub async fn canary_checks(http: &reqwest::Client, now: chrono::DateTime<chrono::Utc>) -> Vec<crate::canary::Check> {
+    us::canary::checks(http, now).await
+}
+#[cfg(feature = "kalshi")]
+pub async fn canary_checks(http: &reqwest::Client, now: chrono::DateTime<chrono::Utc>) -> Vec<crate::canary::Check> {
+    kalshi::canary::checks(http, now).await
+}
+
 /// The venue this binary was compiled for, as a stable string.
 ///
 /// Recorded on rows that outlive a process and may be read on an instance built

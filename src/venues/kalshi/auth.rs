@@ -135,8 +135,15 @@ impl KalshiAuth {
                 key.replace("\\n", "\n")
             }
             (Some(key), None) => key.replace("\\n", "\n"),
-            (None, Some(p)) => std::fs::read_to_string(&p)
-                .with_context(|| format!("reading KALSHI_PRIVATE_KEY_PATH={p}"))?,
+            // The path is named only when it looks like one: a PEM pasted into
+            // the path variable by mistake must not be echoed into a log.
+            (None, Some(p)) => std::fs::read_to_string(&p).with_context(|| {
+                if p.contains("-----") || p.contains('\n') || p.len() > 512 {
+                    "reading KALSHI_PRIVATE_KEY_PATH (its value is not a file path; is the key itself in it?)".to_string()
+                } else {
+                    format!("reading KALSHI_PRIVATE_KEY_PATH={p}")
+                }
+            })?,
             (None, None) => {
                 anyhow::bail!("set KALSHI_PRIVATE_KEY (Control Tower → Setup) or KALSHI_PRIVATE_KEY_PATH")
             }

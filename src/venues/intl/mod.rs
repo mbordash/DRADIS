@@ -24,6 +24,7 @@
 //! [`MarketId`] carries a decimal-`U256` string that we parse only at the
 //! trait boundary (see `docs/VENUE_ABSTRACTION.md`, decision D5).
 
+pub mod canary;
 pub mod data_api;
 pub mod orders;
 pub mod watch;

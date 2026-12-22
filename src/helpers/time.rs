@@ -137,7 +137,7 @@ pub async fn chainlink_window_open(
 ) -> Option<Decimal> {
     let coin = crate::helpers::coins::by_slug(filter);
     let gamma = if at <= now && at.timestamp() % 900 == 0 && at.timestamp() >= HOURLY_UNIX_SLUG_FROM {
-        let slug = format!("{}-updown-15m-{}", coin.map_or("btc", |c| c.slug), at.timestamp());
+        let slug = quarter_hour_market_slug(filter, at);
         let url = format!("https://gamma-api.polymarket.com/events?slug={slug}");
         let answer = async {
             let resp = http.get(&url).timeout(std::time::Duration::from_secs(5)).send().await.ok()?.error_for_status().ok()?;
@@ -165,6 +165,15 @@ pub async fn chainlink_window_open(
             Some(open)
         }
     }
+}
+
+/// [E139] Slug of the 15-minute "Up or Down" market that opens at `at`
+/// (`btc-updown-15m-1797879600`), keyed by the window's opening time like the
+/// four-hour and hourly markets. Bitcoin's stem for a filter the coin table
+/// does not know. Named so the drift canary resolves the same slug the
+/// strike lookup asks Gamma for.
+pub fn quarter_hour_market_slug(crypto_filter: &str, at: DateTime<Utc>) -> String {
+    format!("{}-updown-15m-{}", unix_slug_stem(crypto_filter), at.timestamp())
 }
 
 /// [B171] What a Gamma probe for a window's Chainlink reference came back with.
@@ -227,7 +236,7 @@ pub fn usdc_pair(usdt_pair: &str) -> String {
 }
 
 /// The Binance one-minute open of `binance_symbol` at `at`.
-async fn binance_window_open(
+pub async fn binance_window_open(
     http: &reqwest::Client,
     binance_symbol: &str,
     at: DateTime<Utc>,

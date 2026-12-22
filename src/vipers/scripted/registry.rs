@@ -430,6 +430,16 @@ pub async fn fetch_index() -> Result<Index, String> {
     Ok(index)
 }
 
+/// [E139] The registry index with its signature checked, for the drift canary:
+/// [`fetch_index`] without the rollback check against, and the write of, the
+/// last index time seen, so a probe from a box that runs no engine leaves no
+/// state behind.
+pub async fn probe_index() -> Result<Index, String> {
+    let body = get_capped("index.json", MAX_INDEX_BYTES).await?;
+    let doc: SignedIndex = serde_json::from_slice(&body).map_err(|e| format!("registry index: {e}"))?;
+    verify_index(&doc)
+}
+
 /// One published version, checked against both its own signature and the
 /// signed index: it must be listed there with the same digest and not yanked.
 pub async fn fetch_bundle(publisher: &str, name: &str, version: &str) -> Result<(Bundle, Signed), FetchError> {
