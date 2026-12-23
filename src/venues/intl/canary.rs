@@ -62,7 +62,12 @@ pub async fn checks(http: &reqwest::Client, now: DateTime<Utc>) -> Vec<Check> {
         let found = crate::helpers::market::fetch_hourly_candidates_by_slug(http, coin.slug, now).await;
         out.push(candidates_check(format!("engine hourly discovery {}", coin.slug), &found));
     }
-    let found = crate::helpers::market::fetch_window_candidates_by_slug(http, "btc", now).await;
+    // In the live window's last `MAKER_MIN_SECS_TO_EXPIRY` the engine refuses
+    // it by design and carries the venue it holds, so the window that must
+    // validate then is the next one, asked as of its opening.
+    let window_end = time::window_market_start(now) + chrono::Duration::hours(4);
+    let asked_at = if (window_end - now).num_seconds() < crate::config::MAKER_MIN_SECS_TO_EXPIRY { window_end } else { now };
+    let found = crate::helpers::market::fetch_window_candidates_by_slug(http, "btc", asked_at).await;
     out.push(candidates_check("engine 4h discovery btc".to_string(), &found));
 
     // Daily: the builder names today's market and tomorrow's (by the ET date
@@ -86,19 +91,37 @@ pub async fn checks(http: &reqwest::Client, now: DateTime<Utc>) -> Vec<Check> {
     }
 
     // The Chainlink reference of the last 15-minute window old enough to carry
-    // it (B171): the strike every intl market settles against.
-    let at = (now.timestamp() - time::CHAINLINK_STRIKE_GRACE_SECS).div_euclid(900) * 900;
-    let at = DateTime::from_timestamp(at, 0).unwrap_or(now);
-    let slug = time::quarter_hour_market_slug("btc", at);
-    let r = get_json(http, &format!("{GAMMA}/events?slug={slug}")).await.and_then(|v| {
-        if v.as_array().is_none_or(|a| a.is_empty()) {
-            return Err("no event for this slug (empty answer)".to_string());
+    // it (B171): the strike every intl market settles against. Gamma has been
+    // seen to post it minutes late (2026-12-22 19:30 ET: absent at 4 minutes),
+    // so a missing reference on the newest window is checked against the one
+    // before: the field gone from both is the break, a late one only a note.
+    let newest = (now.timestamp() - time::CHAINLINK_STRIKE_GRACE_SECS).div_euclid(900) * 900;
+    let mut ptb: Result<String, String> = Err("not asked".into());
+    let mut asked = String::new();
+    for (i, at) in [newest, newest - 900].into_iter().enumerate() {
+        let at = DateTime::from_timestamp(at, 0).unwrap_or(now);
+        let slug = time::quarter_hour_market_slug("btc", at);
+        if i == 0 {
+            asked = slug.clone();
         }
-        time::price_to_beat(&v)
-            .map(|p| format!("priceToBeat ${p} for the {} UTC window", at.format("%H:%M")))
-            .ok_or_else(|| "no eventMetadata.priceToBeat".to_string())
-    });
-    out.push(Check::of("gamma 15m priceToBeat btc", format!("gamma /events?slug={slug}"), r));
+        ptb = get_json(http, &format!("{GAMMA}/events?slug={slug}")).await.and_then(|v| {
+            if v.as_array().is_none_or(|a| a.is_empty()) {
+                return Err(format!("{slug}: no event for this slug (empty answer)"));
+            }
+            time::price_to_beat(&v)
+                .map(|p| format!("priceToBeat ${p} for the {} UTC window", at.format("%H:%M")))
+                .ok_or_else(|| format!("{slug}: no eventMetadata.priceToBeat"))
+        });
+        match (&ptb, i) {
+            (Ok(_), 0) => break,
+            (Ok(d), _) => {
+                ptb = Ok(format!("{d}; the newer window's was not posted yet (late)"));
+                break;
+            }
+            (Err(_), _) => {}
+        }
+    }
+    out.push(Check::of("gamma 15m priceToBeat btc", format!("gamma /events?slug={asked} (and the window before)"), ptb));
 
     // The live hourly market's book, tape and history.
     match &btc_hourly {
