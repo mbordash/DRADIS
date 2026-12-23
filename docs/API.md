@@ -81,8 +81,8 @@ DRADIS_API_KEY=replace-with-a-strong-random-secret
 ### MCP Server (Claude Desktop, Claude Code, any MCP client)
 
 Query your running deployment conversationally from any client that speaks the
-[Model Context Protocol](https://modelcontextprotocol.io) — 12 read-only tools
-covering positions, trades, P&L, raptor telemetry and the AI advisor audit trail.
+[Model Context Protocol](https://modelcontextprotocol.io) — 18 read-only tools
+covering status and halts, positions, portfolio, trades and the Trade Log, P&L, squadron config, scripted vipers and raptors, telemetry and the AI advisor audit trail.
 
 ```bash
 cd integrations/mcp && npm install
@@ -101,7 +101,9 @@ stdio to your client and HTTPS to your DRADIS API, so no new port is opened on
 the host holding your wallet keys and your API key never leaves your laptop.
 
 **Read-only by construction.** The server has no code path that issues a
-non-GET request, and pairing it with `DRADIS_READ_ONLY=true` makes the engine
-reject mutating methods in middleware as well. Configuration changes and order
-placement are deliberately not exposed — see [`integrations/mcp/README.md`](../integrations/mcp/README.md) for
-setup for why write-capable tools are gated behind future work.
+non-GET request, refuses redirects and requires HTTPS. On a live deployment that
+code is the guarantee: the API key in your client's config is the engine's full
+read-write key. Do not set `DRADIS_READ_ONLY` on a live engine for extra safety —
+it is the demo mode and replaces every stored setting with compiled defaults.
+Configuration changes and order placement are deliberately not exposed; see
+[`integrations/mcp/README.md`](../integrations/mcp/README.md) for setup.

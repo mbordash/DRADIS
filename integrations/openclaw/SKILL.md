@@ -5,10 +5,13 @@ homepage: https://github.com/mbordash/DRADIS
 user-invocable: true
 ---
 
-# Skill: DRADIS Tactical Command (v2.2.1)
+# Skill: DRADIS Tactical Command (v2.2.2)
 
 Monitoring and configuration supervisor for the **DRADIS** prediction-market trading engine. This version matches DRADIS engine **2.2.1**.
 
+> **What's new in v2.2.2**
+> - **Corrected:** v2.2.1 suggested running the engine with `DRADIS_READ_ONLY=true` for monitoring. That switch is the demo mode and replaces every stored setting with compiled defaults; never set it on a live deployment.
+>
 > **What's new in v2.2.1**
 > - **Corrected: the global config PATCH changes live trading.** Since engine 1.0.6 (2026-08-29), `PATCH /api/config` writes the global record **and every deployed squadron** by default. Earlier versions of this skill said it only governed the LLM advisor; that is no longer true. See [Which config endpoint to use](#which-config-endpoint-to-use).
 > - **Corrected squadron ids.** Every id ends in `-open` (`btc-open`, `eth-open`), or `-open-{name}` for a named squadron. The `-hourly` ids in earlier versions no longer exist.
@@ -54,7 +57,7 @@ These are intentional and documented. The skill **never** applies config changes
 
 This skill is **monitoring and configuration only, by design.** It deliberately exposes no tool that opens, closes, or settles a position, moves funds, deploys or stands down a squadron, or installs code. The engine's API offers such endpoints (listed [below](#endpoints-deliberately-not-exposed)); they are omitted, and the config fields that would do the same indirectly are refused (see [Fields this skill never changes](#fields-this-skill-never-changes)), so that no agent turn can place an order by itself, move money, deploy a squadron, or flatten a position. Config changes can still make the engine's own strategies trade differently — that is what the confirmation rules below are for. Perform the omitted actions in the Control Tower UI.
 
-I strongly recommend using a dedicated, least-privilege API key and only running this skill against your own trusted DRADIS instance. For pure monitoring, run the engine with `DRADIS_READ_ONLY=true`, which refuses every write at the engine.
+Only run this skill against your own trusted DRADIS instance. The engine has a single API key, and it can write: store it as carefully as any trading credential. Do not set the engine's `DRADIS_READ_ONLY` switch on a live deployment to limit this skill: it is the demo mode, and it also replaces every stored setting with compiled defaults. For read-only access in natural language, use the DRADIS MCP server (`integrations/mcp`) instead.
 
 ## Authentication
 
@@ -71,7 +74,7 @@ DRADIS supports optional API key authentication via the `X-API-Key` header.
 | Code | Meaning | What to tell the user |
 |---|---|---|
 | `401` | Missing/incorrect `X-API-Key` | Configure `DRADIS_API_KEY` to match the engine's env var |
-| `403` | `DRADIS_READ_ONLY=true` — the engine rejects **every** non-GET request | This is a read-only/demo instance; config changes are disabled at the engine, not by the skill |
+| `403` | The engine runs in read-only demo mode (`DRADIS_READ_ONLY`) and rejects **every** non-GET request | This is a demo instance running compiled defaults; config changes are disabled at the engine, not by the skill |
 | `404` (squadron GETs) | Unknown squadron id | Re-read ids from `list_squadrons`; do not retry with a guessed id. **A squadron PATCH never 404s** — see [Applying config changes](#applying-config-changes) |
 | `404` (LLM actions) | No such action id | Re-read `get_llm_actions` |
 | `409` (LLM actions) | Action is not in `proposed` state, failed apply-time revalidation, or predates squadron-scoped advice | Re-read `get_llm_actions`; the proposal was already handled or is stale |
