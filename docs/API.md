@@ -61,13 +61,17 @@ All data endpoints accept `?asset=btc` query param to scope to a specific asset 
 openclaw skills install dradis-tactical-command
 ```
 
-| You say                            | Effect                              |
-|------------------------------------|-------------------------------------|
-| *"Pause GBoost"*                   | Stops GBoost entries on next tick   |
-| *"Enable ghost mode"*              | Switches to ghost mode (simulated fills) instantly |
-| *"What's my P&L today?"*           | Returns session profit/loss         |
-| *"Show open positions"*            | Lists all in-flight positions       |
-| *"Tighten GBoost stop loss to 8%"* | Updates risk parameter live         |
+Monitoring and configuration only: the skill never places or closes an order,
+moves funds, or deploys a squadron, and every config change is confirmed with you
+before it is applied. Skill definition: [`integrations/openclaw/SKILL.md`](../integrations/openclaw/SKILL.md).
+
+| You say                                       | Effect                                                  |
+|-----------------------------------------------|---------------------------------------------------------|
+| *"Why isn't the sniper trading?"*             | Reads each viper's last evaluation and refusal reasons  |
+| *"What has the closing sniper made this week?"* | Returns that strategy's trade stats for the window    |
+| *"Show open positions with live quotes"*      | Lists in-flight positions with venue bid/ask            |
+| *"Pause GBoost on btc-open"*                  | Proposes the change, applies it after you confirm       |
+| *"Switch DRADIS to ghost mode"*               | Proposes the change, applies it after you confirm       |
 
 ```bash
 # .env — enables API key enforcement for OpenClaw
