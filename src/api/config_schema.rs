@@ -1453,12 +1453,11 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
                  side. An expected move is how far the price typically travels in the time left. 0 (the default) \
                  turns this off. 2.25 is the level under test; it refuses about two thirds of the buys, and has not \
                  been shown to improve results. Needs about 40 minutes of prices after an engine restart: until then \
-                 a floor above 0 refuses every buy. Kalshi only, for now: the 15-minute market carries no strike \
-                 on the other venues.").range(0.0, 6.0).step(0.05).classes(&["crypto"]).venues(VENUE_KALSHI));
+                 a floor above 0 refuses every buy.").range(0.0, 6.0).step(0.05).classes(&["crypto"]));
             v.push(F::new(g, e, "sniper_z_recent_vol", "Count Recent Swings", "bool", false,
                 "For Min Strike Distance: size the expected move by the last ten minutes when they were choppier than \
                  the last hour, which makes the floor stricter in a sudden swing. Off uses the last hour alone. Does \
-                 nothing while Min Strike Distance is 0.").classes(&["crypto"]).venues(VENUE_KALSHI));
+                 nothing while Min Strike Distance is 0.").classes(&["crypto"]));
         }
         // ── Bookline (sports, maker-first, ghost-only) ────────────────────────
         // MUST equal the Control Tower card name in `VIPER_DEFS`: both ViperCard and

@@ -71,7 +71,59 @@ struct IntlUltra {
     cfg: MarketConfig,
     yes_rx: tokio::sync::watch::Receiver<crate::state::PriceState>,
     no_rx: tokio::sync::watch::Receiver<crate::state::PriceState>,
+    /// [B174] The window's opening reference, `None` until Polymarket has
+    /// published it (`chase_ultra_strike`).
+    strike_rx: tokio::sync::watch::Receiver<Option<Decimal>>,
     cancel: CancellationToken,
+}
+
+impl IntlUltra {
+    /// The market as the vipers see it this tick, its strike filled in once known.
+    fn market_now(&self) -> MarketConfig {
+        MarketConfig { strike_price: *self.strike_rx.borrow(), ..self.cfg.clone() }
+    }
+}
+
+/// [B174] How often a 15-minute market's owed strike is asked for: the hourly's
+/// cadence (`market_monitor::STRIKE_POLL_SECS`) while Polymarket normally
+/// publishes it, slower once it is late, so an outage is not hammered.
+const ULTRA_STRIKE_POLL_SECS: u64 = 3;
+const ULTRA_STRIKE_LATE_POLL_SECS: u64 = 15;
+
+/// [B174] Ask for the strike of the window that opened at `opens` until it is
+/// known, then publish it once. The market is listed before its window opens
+/// and the reference appears some seconds to minutes after, so the slot is filled
+/// without one. No Binance stand-in here: the strike stays unknown until the real
+/// one is out, so nothing measures against an approximate price. Ends when the strike is known, the window closes or the slot is
+/// dropped; nothing here runs on the tick.
+async fn chase_ultra_strike<F, Fut>(
+    lookup: F,
+    opens: chrono::DateTime<Utc>,
+    closes: chrono::DateTime<Utc>,
+    tx: tokio::sync::watch::Sender<Option<Decimal>>,
+    cancel: CancellationToken,
+) where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Option<Decimal>>,
+{
+    let chase = async {
+        if let Ok(wait) = (opens - Utc::now()).to_std() {
+            tokio::time::sleep(wait).await;
+        }
+        while Utc::now() < closes {
+            if let Some(k) = lookup().await {
+                let _ = tx.send(Some(k));
+                return;
+            }
+            let late = (Utc::now() - opens).num_seconds() > crate::helpers::time::CHAINLINK_STRIKE_GRACE_SECS;
+            tokio::time::sleep(Duration::from_secs(
+                if late { ULTRA_STRIKE_LATE_POLL_SECS } else { ULTRA_STRIKE_POLL_SECS })).await;
+        }
+    };
+    tokio::select! {
+        _ = cancel.cancelled() => {}
+        _ = chase => {}
+    }
 }
 
 impl Drop for IntlUltra {
@@ -1455,7 +1507,22 @@ impl Squadron {
                                               squadron_id, cfg.market_name, cfg.market_close_time, cfg.yes_fee_bps, cfg.no_fee_bps);
                                         cag.update_ultra_market(&squadron_id, Some(cfg.market_name.clone()));
                                         publish_intl_ultra_markets(&markets_tx, &strategies, &cfg.market_name);
-                                        ultra = Some(IntlUltra { cfg, yes_rx: yrx, no_rx: nrx, cancel: feed_cancel });
+                                        // [B174] The strike follows the window's open.
+                                        let (stx, srx) = tokio::sync::watch::channel(cfg.strike_price);
+                                        if let (None, Some(closes)) = (cfg.strike_price, cfg.market_close_time) {
+                                            let opens = closes - chrono::Duration::seconds(cfg.window_secs.unwrap_or(900));
+                                            let (http, asset, sq, name) = (Arc::clone(&shared_http), asset_lc.clone(), squadron_id.clone(), cfg.market_name.clone());
+                                            let lookup = move || {
+                                                let (http, asset, sq, name) = (Arc::clone(&http), asset.clone(), sq.clone(), name.clone());
+                                                async move {
+                                                    let k = crate::helpers::time::published_window_open(&http, &asset, opens).await?;
+                                                    info!("⚡ Ultra-short strike for [{}]: ${} \"{}\"", sq, k, name);
+                                                    Some(k)
+                                                }
+                                            };
+                                            tokio::spawn(chase_ultra_strike(lookup, opens, closes, stx, feed_cancel.clone()));
+                                        }
+                                        ultra = Some(IntlUltra { cfg, yes_rx: yrx, no_rx: nrx, strike_rx: srx, cancel: feed_cancel });
                                         ultra_closed_at = None;
                                     }
                                 }
@@ -1814,7 +1881,7 @@ impl Squadron {
                                 us.no_bid_depth_total = nbd_all; us.no_ask_depth_total = nad_all;
                                 us.secs_to_expiry = u.cfg.market_close_time.map(|t| (t - Utc::now()).num_seconds()).unwrap_or(0);
                                 us.timestamp = yts.min(nts);
-                                (Some(u.cfg.clone()), Some(us))
+                                (Some(u.market_now()), Some(us))
                             }
                         }
                         None => (None, None),
@@ -5885,5 +5952,82 @@ mod b172_recorder_tests {
         let settled = MarketRecord { outcome_prices: Some("[\"1\",\"0\"]".into()), ..live(1) };
         assert!(!recorded_hour_replaces(Some(&settled), 50));
         assert!(recorded_hour_replaces(Some(&MarketRecord::default()), 5), "an unsettled fetched record is replaced");
+    }
+}
+
+#[cfg(test)]
+mod b174_ultra_strike_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn secs(n: i64) -> chrono::Duration { chrono::Duration::seconds(n) }
+
+    /// The reference is not out on the first ask: the chase asks again and
+    /// publishes it, then stops.
+    #[tokio::test]
+    async fn the_chase_retries_until_the_strike_is_published() {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let n = Arc::new(AtomicU32::new(0));
+        let m = Arc::clone(&n);
+        let lookup = move || { let k = m.fetch_add(1, Ordering::SeqCst); async move { (k >= 1).then_some(dec!(49700.5)) } };
+        let now = Utc::now();
+        chase_ultra_strike(lookup, now - secs(5), now + secs(895), tx, CancellationToken::new()).await;
+        assert_eq!(*rx.borrow(), Some(dec!(49700.5)));
+        assert_eq!(n.load(Ordering::SeqCst), 2);
+    }
+
+    /// A closed window or a dropped slot ends it without a strike.
+    #[tokio::test]
+    async fn the_chase_ends_with_the_window_and_with_the_slot() {
+        let now = Utc::now();
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        chase_ultra_strike(|| async { Some(dec!(1)) }, now - secs(900), now - secs(1), tx, CancellationToken::new()).await;
+        assert_eq!(*rx.borrow(), None);
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        // The window has not opened: only the cancel can end this one.
+        chase_ultra_strike(|| async { None }, now + secs(600), now + secs(1500), tx, cancel).await;
+        assert_eq!(*rx.borrow(), None);
+    }
+
+    /// Nothing is asked before the window opens, and dropping the slot ends a
+    /// request already in flight.
+    #[tokio::test]
+    async fn the_chase_waits_for_the_open_and_cancels_in_flight() {
+        for (opens_in, asked) in [(600, 0), (-5, 1)] {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            let n = Arc::new(AtomicU32::new(0));
+            let m = Arc::clone(&n);
+            let lookup = move || { m.fetch_add(1, Ordering::SeqCst); std::future::pending::<Option<Decimal>>() };
+            let cancel = CancellationToken::new();
+            let now = Utc::now();
+            let job = tokio::spawn(chase_ultra_strike(lookup, now + secs(opens_in), now + secs(opens_in + 900), tx, cancel.clone()));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(n.load(Ordering::SeqCst), asked);
+            cancel.cancel();
+            tokio::time::timeout(Duration::from_secs(5), job).await.expect("ends when the slot is dropped").unwrap();
+            assert_eq!(*rx.borrow(), None);
+        }
+    }
+
+    #[test]
+    fn the_market_vipers_see_carries_the_strike_once_known() {
+        let feed: crate::state::PriceState = (dec!(0), dec!(0), dec!(1), dec!(0), Utc::now(), dec!(0), dec!(0));
+        let (_y, yes_rx) = tokio::sync::watch::channel(feed);
+        let (_n, no_rx) = tokio::sync::watch::channel(feed);
+        let (tx, strike_rx) = tokio::sync::watch::channel(None);
+        let u = IntlUltra {
+            cfg: MarketConfig {
+                yes_token: MarketId::new("y"), no_token: MarketId::new("n"), market_name: "m".into(),
+                market_close_time: Some(Utc::now()), strike_price: None, window_secs: Some(900),
+                is_neg_risk: false, condition_id: "c".into(), yes_fee_bps: 0, no_fee_bps: 0,
+            },
+            yes_rx, no_rx, strike_rx, cancel: CancellationToken::new(),
+        };
+        assert_eq!(u.market_now().strike_price, None);
+        tx.send(Some(dec!(100))).unwrap();
+        drop(tx); // the chase has ended; its last value stands
+        assert_eq!(u.market_now().strike_price, Some(dec!(100)));
     }
 }

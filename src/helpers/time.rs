@@ -136,20 +136,7 @@ pub async fn chainlink_window_open(
     now: DateTime<Utc>,
 ) -> Option<Decimal> {
     let coin = crate::helpers::coins::by_slug(filter);
-    let gamma = if at <= now && at.timestamp() % 900 == 0 && at.timestamp() >= HOURLY_UNIX_SLUG_FROM {
-        let slug = quarter_hour_market_slug(filter, at);
-        let url = format!("https://gamma-api.polymarket.com/events?slug={slug}");
-        let answer = async {
-            let resp = http.get(&url).timeout(std::time::Duration::from_secs(5)).send().await.ok()?.error_for_status().ok()?;
-            resp.json::<serde_json::Value>().await.ok()
-        }.await;
-        match answer {
-            Some(v) => GammaStrike::Answered(price_to_beat(&v)),
-            None => GammaStrike::Unreachable,
-        }
-    } else {
-        GammaStrike::NotAsked
-    };
+    let gamma = probe_published_strike(http, filter, at, now).await;
     match chainlink_strike_step(at, now, gamma) {
         StrikeStep::Use(p) => Some(p),
         StrikeStep::Wait => None,
@@ -165,6 +152,41 @@ pub async fn chainlink_window_open(
             Some(open)
         }
     }
+}
+
+/// Ask Gamma once for the reference of the window that opened at `at`.
+async fn probe_published_strike(http: &reqwest::Client, filter: &str, at: DateTime<Utc>, now: DateTime<Utc>) -> GammaStrike {
+    if at > now || at.timestamp() % 900 != 0 || at.timestamp() < HOURLY_UNIX_SLUG_FROM {
+        return GammaStrike::NotAsked;
+    }
+    let url = strike_probe_url(&quarter_hour_market_slug(filter, at), now);
+    let answer = async {
+        let resp = http.get(&url).timeout(std::time::Duration::from_secs(5)).send().await.ok()?.error_for_status().ok()?;
+        resp.json::<serde_json::Value>().await.ok()
+    }.await;
+    match answer {
+        Some(v) => GammaStrike::Answered(price_to_beat(&v)),
+        None => GammaStrike::Unreachable,
+    }
+}
+
+/// [B174] The published reference only, never the Binance stand-in: for the
+/// 15-minute market, where a few basis points decide how far the price is from
+/// the strike and a viper that sees no strike can wait for the real one.
+pub async fn published_window_open(http: &reqwest::Client, filter: &str, at: DateTime<Utc>) -> Option<Decimal> {
+    match probe_published_strike(http, filter, at, Utc::now()).await {
+        GammaStrike::Answered(p) => p,
+        GammaStrike::Unreachable | GammaStrike::NotAsked => None,
+    }
+}
+
+/// [B174] The Gamma request for a window's published reference. Gamma's CDN keeps
+/// an answer for five minutes per URL, so the first "not published yet" was
+/// served back to every retry until the grace ran out and the Binance stand-in
+/// stuck (nearly every hour on the demo box, 2026-12-25). The time in the query
+/// makes each retry a new URL; Gamma ignores the parameter.
+fn strike_probe_url(slug: &str, now: DateTime<Utc>) -> String {
+    format!("https://gamma-api.polymarket.com/events?slug={slug}&_={}", now.timestamp_millis())
 }
 
 /// [E139] Slug of the 15-minute "Up or Down" market that opens at `at`
@@ -823,6 +845,14 @@ mod window_slug_tests {
     /// [B171] The strike decision: a failed probe waits rather than settling on
     /// a stand-in; a published reference wins; an unpublished one falls back
     /// only past the grace; pre-cutover and future instants.
+    #[test]
+    fn each_strike_retry_is_a_new_url() {
+        let t = Utc::now();
+        let u = |ms| strike_probe_url("btc-updown-15m-1", t + chrono::Duration::milliseconds(ms));
+        assert!(u(0).contains("slug=btc-updown-15m-1&"));
+        assert_ne!(u(0), u(3000), "the CDN would answer the retry with the old answer");
+    }
+
     #[test]
     fn chainlink_strike_step_waits_on_failures_and_falls_back_only_after_grace() {
         let at = Utc.timestamp_opt(1_797_946_200, 0).unwrap();

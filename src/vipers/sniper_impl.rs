@@ -43,8 +43,7 @@
 //! venue's loop flies one (Kalshi, Polymarket International) and idles with the
 //! reason where none is listed (Polymarket US). It needs no oracle or strike,
 //! only the market's own book and close time, unless the strike distance floor
-//! is on, which needs both. Polymarket International's 15-minute market carries
-//! no strike yet, so there the floor refuses every buy and says so.
+//! is on, which needs both.
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -227,7 +226,7 @@ struct StrikeZ {
 
 /// Why a strike distance could not be measured, in the operator's words.
 type Unknown = &'static str;
-const NO_STRIKE: Unknown = "this market lists no strike price";
+const NO_STRIKE: Unknown = "the market's strike price is not known yet";
 const NO_ORACLE: Unknown = "no oracle price";
 const WARMING_UP: Unknown = "still collecting prices, about 40 minutes after an engine start";
 const FLAT: Unknown = "the price has not moved in the last hour";
