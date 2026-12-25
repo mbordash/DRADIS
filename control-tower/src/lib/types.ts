@@ -325,6 +325,10 @@ export interface DynamicConfig {
   sniper_hold_floor?: string;
   sniper_hold_secs?: number;
   sniper_window_secs?: number;
+  /** [E135] Minimum strike distance in expected moves; 0 is off. */
+  sniper_min_z?: string;
+  /** [E140] Measure it by the choppier of the last hour and the last ten minutes. */
+  sniper_z_recent_vol?: boolean;
 
   // ── Helm Viper (the operator's own position, posture-enforced exit) ─────────
   helm_enabled?: boolean;

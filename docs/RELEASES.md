@@ -4,6 +4,10 @@ Customer-facing notes, one entry per Marketplace version, newest first. The
 short form at the top of each entry is what goes in the AWS Marketplace
 version's release notes field; the detail below it is the full account.
 
+## 2.2.2 (unreleased)
+
+- **Closing Sniper: Min Strike Distance** (off by default). Skips a buy when the price sits too close to the strike for the time left, counted in expected moves. **Count Recent Swings** makes it stricter when the last ten minutes were choppier than the last hour. A floor above 0 needs about 40 minutes of prices after an engine restart and refuses every buy until then. Kalshi only for now, because Polymarket International's 15-minute market lists no strike. No setup profile changes either setting.
+
 ## 2.2.1 (unreleased)
 
 - **Polymarket International hourly and daily markets are found again.** On 2026-11-17 Polymarket renamed its hourly and daily markets, and the engine went on asking for names that no longer answered, so every hourly squadron on Polymarket International sat with no market and its vipers stayed idle. The engine now uses the new names, including XRP's hourly. It also files the new hour-long titles as hourly windows, and reads price history from the new endpoint (the old one answers 410).

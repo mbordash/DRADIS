@@ -1955,6 +1955,10 @@ mod tests {
                 // [E132] Likewise its hold time (30 s on Polymarket International,
                 // whose favorites cross the band in under a minute; 120 s elsewhere).
                 "sniper_hold_secs",
+                // [E135] Its strike distance floor is under test and the
+                // operator's own call: a profile must not drop one that is set.
+                "sniper_min_z",
+                "sniper_z_recent_vol",
                 // [E130] The book tape is research recording the operator
                 // turns on; no risk posture has an opinion about it.
                 "book_tape_enabled",
