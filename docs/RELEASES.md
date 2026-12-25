@@ -9,6 +9,7 @@ version's release notes field; the detail below it is the full account.
 - **Closing Sniper: Min Strike Distance** (off by default). Skips a buy when the price sits too close to the strike for the time left, counted in expected moves. **Count Recent Swings** makes it stricter when the last ten minutes were choppier than the last hour. A floor above 0 needs about 40 minutes of prices after an engine restart and refuses every buy until then. No setup profile changes either setting.
 - **Polymarket International: the 15-minute market has its strike.** Vipers on that market now see the window's opening price, taken from Polymarket's published Chainlink start price. It appears some time after the open; until then the strike reads as unknown. **If you run a script there**, check it: `ctx.strike` used to be `()` for the whole window, so a script that waited on a strike never traded, and can now start to.
 - **Polymarket International: strikes come from Chainlink again.** Polymarket's servers repeat an answer for five minutes, so asking for a window's start price just after the open kept returning "not published yet", and the engine settled for the Binance price instead for most hours. It now gets a fresh answer each time.
+- **Polymarket International: the hourly strike arrives sooner.** The engine now starts asking when the hour opens, instead of up to 90 seconds later, so vipers that need a strike can start trading earlier in the hour.
 
 ## 2.2.1 (unreleased)
 

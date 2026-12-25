@@ -210,6 +210,53 @@ async fn resolve_maker_strike(
 /// somewhere in [0, 90) seconds with no way to predict it.
 const STRIKE_POLL_SECS: u64 = 3;
 
+/// [B176] How long until the held market's strike is due: zero once it is owed,
+/// the time to the window's open before that, `None` when none will be (it is
+/// known, or the market has closed or names no close). The open has to wake the
+/// monitor: a market is usually held before its window opens, and a check made
+/// then used to sleep through the open to the next 90 s scan.
+fn strike_due_in(
+    strike: Option<Decimal>,
+    close_time: Option<chrono::DateTime<Utc>>,
+    name: &str,
+    now: chrono::DateTime<Utc>,
+) -> Option<std::time::Duration> {
+    if strike_refresh_due(strike, close_time, name, now) {
+        return Some(std::time::Duration::ZERO);
+    }
+    let close = close_time.filter(|ct| strike.is_none() && *ct > now)?;
+    // Read as of the close, by which time the window has always opened.
+    (window_reference_time(name, close, close)? - now).to_std().ok()
+}
+
+/// How long to wait before asking: until the open, and never less than one poll
+/// interval, so an owed strike or a wake just short of the open cannot spin.
+fn strike_wait(due_in: std::time::Duration) -> std::time::Duration {
+    due_in.max(std::time::Duration::from_secs(STRIKE_POLL_SECS))
+}
+
+/// What ended a wait between scans.
+#[derive(Debug, PartialEq, Eq)]
+enum Wake {
+    Scan,
+    Strike,
+}
+
+/// Wait for the next scan tick or, if it comes first, for `strike_in`.
+async fn wait_for_scan_or_strike(
+    interval: &mut tokio::time::Interval,
+    strike_in: Option<std::time::Duration>,
+) -> Wake {
+    let Some(d) = strike_in else {
+        interval.tick().await;
+        return Wake::Scan;
+    };
+    tokio::select! {
+        _ = interval.tick() => Wake::Scan,
+        _ = tokio::time::sleep(d) => Wake::Strike,
+    }
+}
+
 /// Fetch and broadcast the held market's strike if it is owed one.
 ///
 /// Re-broadcasts the SAME market with its strike filled in: the patrol treats an
@@ -233,10 +280,22 @@ async fn resolve_owed_strike(
             let (y, n, nm, ct, _, ds, mk, cid) = market_tx.borrow().clone();
             let _ = market_tx.send((y, n, nm, ct, Some(strike), ds, mk, cid));
         }
-        None => tracing::warn!(
-            "⚠️ Hourly strike still unresolved for \"{}\" after its window opened — retrying shortly",
-            cur_name,
-        ),
+        None => {
+            // The venue publishes it some seconds after the open; only a late one
+            // is worth a warning.
+            let now = Utc::now();
+            let late = cur_close
+                .and_then(|ct| window_reference_time(&cur_name, ct, now))
+                .is_some_and(|open| (now - open).num_seconds() >= crate::helpers::time::CHAINLINK_STRIKE_GRACE_SECS);
+            if late {
+                tracing::warn!(
+                    "⚠️ Hourly strike still unresolved for \"{}\" after its window opened — retrying shortly",
+                    cur_name,
+                );
+            } else {
+                tracing::debug!("Hourly strike not published yet for \"{}\"; asking again shortly", cur_name);
+            }
+        }
     }
 }
 
@@ -254,19 +313,13 @@ async fn wait_for_scan_chasing_strike(
     market_tx: &watch::Sender<MarketState>,
 ) {
     loop {
-        let owed = {
+        let due_in = {
             let ms = market_tx.borrow();
-            strike_refresh_due(ms.4, ms.3, &ms.2, Utc::now())
+            strike_due_in(ms.4, ms.3, &ms.2, Utc::now())
         };
-        if !owed {
-            interval.tick().await;
-            return;
-        }
-        tokio::select! {
-            _ = interval.tick() => return,
-            _ = tokio::time::sleep(std::time::Duration::from_secs(STRIKE_POLL_SECS)) => {
-                resolve_owed_strike(http, crypto_filter, market_tx).await;
-            }
+        match wait_for_scan_or_strike(interval, due_in.map(strike_wait)).await {
+            Wake::Scan => return,
+            Wake::Strike => resolve_owed_strike(http, crypto_filter, market_tx).await,
         }
     }
 }
@@ -497,7 +550,7 @@ pub async fn run_market_monitor(
 
 #[cfg(test)]
 mod strike_refresh_tests {
-    use super::strike_refresh_due;
+    use super::{strike_due_in, strike_refresh_due, strike_wait, wait_for_scan_or_strike, Wake};
     use chrono::{Duration, TimeZone, Utc};
     use rust_decimal_macros::dec;
 
@@ -547,6 +600,42 @@ mod strike_refresh_tests {
         let hourly = "Bitcoin Up or Down - December 22, 2:00PM-3:00PM ET";
         assert_eq!(crate::helpers::time::window_reference_time(hourly, utc("2026-12-22T20:00:00Z"), utc("2026-12-22T19:30:00Z")),
                    Some(utc("2026-12-22T19:00:00Z")));
+    }
+
+    /// [B176] Demo, 2026-12-25: held at 08:59:33 for the 9:00 window, checked once,
+    /// and the strike was not asked for until the 09:01:03 scan.
+    #[test]
+    fn a_market_held_before_its_open_is_due_at_the_open() {
+        let (close, name) = (Some(utc("2026-12-25T15:00:00Z")), "Bitcoin Up or Down - December 25, 9:00AM-10:00AM ET");
+        let due = |strike, now| strike_due_in(strike, close, name, utc(now));
+        let secs = |n| Some(std::time::Duration::from_secs(n));
+        assert_eq!(due(None, "2026-12-25T13:59:33Z"), secs(27), "wakes at the open, not at the next scan");
+        assert_eq!(due(None, "2026-12-25T14:00:00Z"), secs(0));
+        assert_eq!(due(None, "2026-12-25T14:20:00Z"), secs(0));
+        assert_eq!(due(None, "2026-12-25T15:00:00Z"), None, "closed");
+        assert_eq!(due(Some(dec!(49698.97)), "2026-12-25T14:20:00Z"), None, "known");
+        assert_eq!(strike_due_in(None, None, name, utc("2026-12-25T14:20:00Z")), None, "no close time");
+    }
+
+    #[test]
+    fn asks_are_never_closer_than_the_poll_interval() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(strike_wait(ms(0)), ms(3000));
+        assert_eq!(strike_wait(ms(1)), ms(3000));
+        assert_eq!(strike_wait(ms(27_000)), ms(27_000));
+    }
+
+    /// Whichever comes first ends the wait; a strike that is not due never does.
+    #[tokio::test]
+    async fn the_open_ends_the_wait_for_the_next_scan() {
+        let ms = std::time::Duration::from_millis;
+        let mut long = tokio::time::interval(ms(60_000));
+        long.tick().await; // the first tick is immediate
+        assert_eq!(wait_for_scan_or_strike(&mut long, Some(ms(20))).await, Wake::Strike);
+        let mut short = tokio::time::interval(ms(20));
+        short.tick().await;
+        assert_eq!(wait_for_scan_or_strike(&mut short, Some(ms(60_000))).await, Wake::Scan);
+        assert_eq!(wait_for_scan_or_strike(&mut short, None).await, Wake::Scan);
     }
 
     /// The ZERO sentinel (no market held) and a market with no close time can
