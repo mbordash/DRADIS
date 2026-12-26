@@ -1723,6 +1723,22 @@ impl Strategy for MakerStrategyImpl {
                 }
             }
 
+            // [B168] A stop that fires says what the grace saw, or a thin book and
+            // an adverse oracle cannot be told apart afterwards.
+            let drift_read = ctx.has_price_feed && ctx.market_class.as_deref() == Some("crypto")
+                && dc.maker_oracle_drift_exit_frac > dec!(0)
+                && maker_quote_oracle_drift(token_id.as_str(), snapshot.oracle_price).is_some();
+            if stop_wanted && !defer && maker_toxic_log_permitted(&format!("stop-fired:{}", token_id.as_str())) {
+                let drift = maker_quote_oracle_drift(token_id.as_str(), snapshot.oracle_price)
+                    .map_or("none".to_string(), |d| format!("{:+.3}%", d * dec!(100)));
+                tracing::info!(
+                    "🛑 Maker stop fires on {}: bid ${:.4} is {:.0} deep for {:.0} sh (thin={thin}), oracle drift since the quote {drift} ({}), wanted for {}s, grace {}s",
+                    market.market_name, bid, touch_depth, position.shares,
+                    if oracle_flat { "flat" } else if drift_read { "against us" } else { "not consulted" },
+                    deferred_for.unwrap_or(0), dc.maker_thin_book_stop_grace_secs,
+                );
+            }
+
             if !defer && profit_pct <= -catastrophic_pct {
                 // Loss exits arm the same re-entry lockout as ToxicFill: without it the
                 // maker re-quotes the falling side within 1s of the stop (2026-08-02:

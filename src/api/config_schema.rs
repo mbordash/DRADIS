@@ -1462,8 +1462,7 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
                 "Sell a held position when the price crosses the strike against it while its bid is between 0.50 and \
                  0.90, instead of holding to settlement. It can cut a full loss to roughly half, but it also sells \
                  some positions that would have won, and in testing the two about canceled out: treat it as \
-                 insurance. A fast move can pass 0.50 before the sale, and then the position is held; one held through an \
-                 engine restart is no longer protected either. A market sold this way is not bought again. Off (the default) holds every position to settlement.").classes(&["crypto"]));
+                 insurance. A fast move can pass 0.50 before the sale, and then the position is held. A market sold this way is not bought again. Off (the default) holds every position to settlement.").classes(&["crypto"]));
         }
         // ── Bookline (sports, maker-first, ghost-only) ────────────────────────
         // MUST equal the Control Tower card name in `VIPER_DEFS`: both ViperCard and

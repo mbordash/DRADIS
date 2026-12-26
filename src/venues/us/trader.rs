@@ -882,6 +882,9 @@ async fn run_wing(
 
     // [B159] Positions handed on from the last run's secondary market.
     let mut carry: Option<Carry> = None;
+    // [B79] Only the first selection after a start looks for held markets: in
+    // between, a position on a market left behind was carried or sold.
+    let mut first_selection = true;
     loop {
         if cancel.is_cancelled() {
             return;
@@ -944,6 +947,10 @@ async fn run_wing(
             }
         }
 
+        if std::mem::take(&mut first_selection) {
+            fly_held_markets(venue, wing, &mut selection).await;
+        }
+
         // Per-market cancellation — a child of `cancel`, fired on rotation so this
         // market's WS feeds drain cleanly (mirrors intl's `ws_cancel`). It also
         // completes automatically if the global `cancel` fires.
@@ -988,6 +995,48 @@ async fn run_wing(
     }
 }
 
+/// [B79] After a restart, fly the markets the wing already holds a position on:
+/// another market would leave that position with no viper. On the crypto wing a
+/// longer-dated market takes the secondary slot; otherwise it is the primary.
+async fn fly_held_markets(venue: &Arc<UsRetailVenue>, wing: Wing, selection: &mut UsMarketSelection) {
+    let Some(pool) = db::pool_for(wing.asset()) else { return };
+    let squadron_id = format!("{}-open", wing.asset().to_lowercase());
+    let Some(held) = crate::venues::restore::read_at_start(
+        &format!("[{squadron_id}] held markets"), || crate::venues::restore::held_markets(&pool, &squadron_id),
+    ).await else { return };
+    if held.iter().all(|h| selection.flies(h)) { return; }
+    let Some(board) = crate::venues::restore::read_at_start(
+        &format!("[{squadron_id}] the board, for held markets"), || wing.discover(venue),
+    ).await else { return };
+    place_held(&squadron_id, wing, selection, &held, &board, Utc::now());
+}
+
+/// Put the held markets the wing's own pick left out in the slots they are
+/// flown in; `held` is most important first.
+fn place_held(squadron_id: &str, wing: Wing, selection: &mut UsMarketSelection, held: &[String], board: &[super::markets::UsMarketPair], now: chrono::DateTime<Utc>) {
+    let (mut primary_held, mut maker_held) = (
+        // A slot whose market is itself held is never given away.
+        held.contains(&selection.primary.slug),
+        selection.maker.as_ref().is_some_and(|m| held.contains(&m.slug)),
+    );
+    for slug in held {
+        if selection.flies(slug) { continue; }
+        let Some(p) = board.iter().find(|p| &p.slug == slug && p.close_time.is_none_or(|c| c > now)).cloned() else {
+            warn!("📌 [{squadron_id}] holds a position on {slug}, which is not listed any more — left to settle");
+            continue;
+        };
+        let long_dated = p.close_time.is_some_and(|c| (c - now).num_seconds() > MAX_CLOSE_SHORT_SECS);
+        let secondary = wing == Wing::Crypto && long_dated;
+        let taken = if secondary { std::mem::replace(&mut maker_held, true) } else { std::mem::replace(&mut primary_held, true) };
+        if taken {
+            warn!("📌 [{squadron_id}] also holds a position on \"{}\", but another held market has the slot — left to settle", p.question);
+            continue;
+        }
+        info!("📌 [{squadron_id}] flying \"{}\" again: a position is held there from before the restart", p.question);
+        if secondary { selection.maker = Some(p) } else { selection.primary = p }
+    }
+}
+
 /// Discover markets and pick one to trade, skipping any already closed or closing
 /// within [`MIN_TIME_TO_CLOSE_SECS`]. Retries until a market matches or `cancel`
 /// fires. Returns `None` only on cancellation.
@@ -1013,6 +1062,12 @@ struct UsMarketSelection {
     /// the general wing, whose event markets have no hourly/daily pair, and for
     /// any underlying that happens to list only one cadence.
     maker: Option<super::markets::UsMarketPair>,
+}
+
+impl UsMarketSelection {
+    fn flies(&self, slug: &str) -> bool {
+        self.primary.slug == slug || self.maker.as_ref().is_some_and(|m| m.slug == slug)
+    }
 }
 
 /// Ordering of short-dated markets for the primary slot: one-hour first.
@@ -1471,6 +1526,23 @@ async fn trade_one_market(
     crate::helpers::dynamic_config::register_squadron_config_handle(&squadron_id, Arc::clone(&live_cfg));
     // See `TradeScope::ghost`: the ledger records whether a trade was real.
     scope.ghost = crate::config::GHOST_MODE || dyn_cfg.ghost_mode;
+    // [B79] Set when simulation is switched off mid-run; the restore below was
+    // skipped then.
+    let mut restore_due = false;
+    let mut restore_tried_at: Option<Instant> = None;
+    // [B79] What this squadron already holds on these markets, from its rows, so
+    // a viper started again knows its position. Before the first sync and the
+    // first tick. Not while simulating: a real position is not a simulated
+    // viper's to sell, and the sweep still books it.
+    if let Some(p) = pool.as_ref().filter(|_| !scope.ghost) {
+        let mut legs = vec![(pair.long.clone(), pair.short.clone())];
+        if let Some(mp) = &maker_pair { legs.push((mp.long.clone(), mp.short.clone())); }
+        if !crate::venues::restore::restore_guards_or_wait(
+            venue.as_ref(), p, &positions, &squadron_id, &legs, cancel, || touch_heartbeat(process_heartbeat_secs),
+        ).await {
+            return MarketOutcome::Cancelled;
+        }
+    }
     if let Some(p) = &pool {
         let (coll, total) = sync_dashboard(&squadron_id, venue.as_ref(), p, Some(&positions), Some(lifecycle.as_ref()), starting, None, crate::venues::core::DashboardSync::Scheduled).await;
         available_collateral = coll;
@@ -1485,7 +1557,7 @@ async fn trade_one_market(
     let mut lifecycle_tick = tokio::time::interval(Duration::from_secs(LIFECYCLE_SYNC_SECS));
     let mut rescan_tick = tokio::time::interval(Duration::from_secs(MARKET_RESCAN_SECS));
     let _ = rescan_tick.tick().await; // skip the immediate first fire
-    let mut cooldown_until = Instant::now();
+    let mut action_pause = crate::venues::pause::ActionPause::default();
     let mut winding_down = false;
 
     // Squadron is now actively patrolling its market — reflect that in the UI.
@@ -1535,7 +1607,9 @@ async fn trade_one_market(
                 dyn_cfg = DynamicConfig::load_for_squadron(&squadron_id).await;
                 if let Ok(mut live) = live_cfg.write() { *live = (*dyn_cfg).clone(); }
                 // Track a mid-session mode flip in the filing scope too.
-                scope.ghost = crate::config::GHOST_MODE || dyn_cfg.ghost_mode;
+                let ghost = crate::config::GHOST_MODE || dyn_cfg.ghost_mode;
+                if scope.ghost && !ghost { restore_due = true; restore_tried_at = None; }
+                scope.ghost = ghost;
                 continue;
             }
             _ = rescan_tick.tick() => {
@@ -1667,6 +1741,22 @@ async fn trade_one_market(
             MarketPhase::Open => {}
         }
 
+        // [B79] Switched from simulated to live mid-run: the real positions
+        // skipped at the start come back before anything is evaluated.
+        if restore_due {
+            if restore_tried_at.is_some_and(|t: Instant| t.elapsed().as_secs() < 3) { continue; }
+            restore_tried_at = Some(Instant::now());
+            let mut legs = vec![(pair.long.clone(), pair.short.clone())];
+            if let Some(mp) = &maker_pair { legs.push((mp.long.clone(), mp.short.clone())); }
+            if let Some(p) = &pool {
+                if let Err(e) = crate::venues::restore::restore_guards(venue.as_ref(), p, &positions, &squadron_id, &legs).await {
+                    warn!("📌 [{squadron_id}] open positions could not be read back: {e} — trading waits");
+                    continue;
+                }
+            }
+            restore_due = false;
+        }
+
         // [E86] A script saved since this loop started joins it now, not at
         // the next market. One atomic load on a tick with nothing new.
         let attached: Vec<String> = script_attacher.sync(&mut strategies).iter().map(|sn| sn.to_lowercase()).collect();
@@ -1682,7 +1772,6 @@ async fn trade_one_market(
         // 30 s after its own entry filled a stop could not even be evaluated,
         // and the remainder of a partial exit waited the same 30 s. The tick
         // now runs; the pause holds back only what opens exposure, per signal.
-        let in_action_cooldown = Instant::now() < cooldown_until;
 
         // Build a venue-neutral snapshot from both legs' live books. The crypto
         // wing enriches it with live Raptor intelligence (oracle, velocity,
@@ -1816,7 +1905,7 @@ async fn trade_one_market(
         // quotes reaches the rows before any signal acts on them, so a figure
         // for a quote that has since been exited never lands on a newer row.
         settle_lifecycle_reports(&pool, &lifecycle).await;
-        let mut acted = false;
+        let signals_at = Instant::now();
         for (strategy_name, signal) in signals {
             // Inside the RTB window we manage what we hold but take on nothing
             // new: cancels and exits still flow, entries and quotes do not.
@@ -1826,8 +1915,9 @@ async fn trade_one_market(
                 release_entry_reservations(&squadron_id, &strategy_name, &signal);
                 continue;
             }
-            // [E113] Settling after an order: entries wait, exits flow.
-            if in_action_cooldown && signal.opens_exposure() {
+            // [E113] Settling after this viper's own order, or a basket: its
+            // entries wait, exits flow [B166].
+            if action_pause.holds(&strategy_name, signals_at) && signal.opens_exposure() {
                 crate::helpers::viper_status::report_reason(&asset.to_uppercase(), &strategy_name, &crate::helpers::viper_status::action_cooldown_reason(ACTION_COOLDOWN_SECS));
                 release_entry_reservations(&squadron_id, &strategy_name, &signal);
                 continue;
@@ -1844,17 +1934,18 @@ async fn trade_one_market(
             if let StrategySignal::Basket(b) = &signal {
                 let v: Arc<dyn crate::venues::core::Execution> = venue.clone();
                 tokio::spawn(crate::vipers::scripted::basket_exec::run(v, (**b).clone(), pool.clone(), scope.clone(), None));
-                acted = true;
+                action_pause.start_all(ACTION_COOLDOWN_SECS);
+                available_collateral = (available_collateral - signal.cost_opened()).max(Decimal::ZERO);
                 continue;
             }
             if dispatch_signal(&squadron_id, venue.as_ref(), &pool, &positions, &lifecycle, &scope, &strategy_name, &signal, starting, dyn_cfg.exit_retry_cooldown_secs_floored()).await {
-                acted = true;
+                action_pause.start(&strategy_name, ACTION_COOLDOWN_SECS);
+                // The balance is read every 30 s; until then the next viper
+                // must not size an order against money this one has spent.
+                available_collateral = (available_collateral - signal.cost_opened()).max(Decimal::ZERO);
             } else if signal.opens_exposure() {
                 release_entry_reservations(&squadron_id, &strategy_name, &signal);
             }
-        }
-        if acted {
-            cooldown_until = Instant::now() + Duration::from_secs(ACTION_COOLDOWN_SECS);
         }
     }
 }
@@ -1941,6 +2032,28 @@ mod complement_tests {
 #[cfg(test)]
 mod wing_claim_tests {
     use super::*;
+
+    /// [B79] The market held through a restart takes its slot: short-dated as the
+    /// primary, long-dated as the crypto wing's secondary. A pick that is itself
+    /// held stays, and a delisted market changes nothing.
+    #[test]
+    fn held_markets_take_their_slots() {
+        let now = Utc::now();
+        let p = |slug: &str, hours: i64| super::super::markets::UsMarketPair {
+            close_time: Some(now + chrono::Duration::hours(hours)), ..pair("crypto", slug)
+        };
+        let board = [p("h1", 1), p("h2", 1), p("d1", 12), p("d2", 12)];
+        let place = |wing: Wing, held: &[&str]| {
+            let mut s = UsMarketSelection { primary: p("h1", 1), maker: Some(p("d1", 12)) };
+            let held: Vec<String> = held.iter().map(|h| h.to_string()).collect();
+            place_held("us-crypto-open", wing, &mut s, &held, &board, now);
+            format!("{} {}", s.primary.slug, s.maker.unwrap().slug)
+        };
+        assert_eq!(place(Wing::Crypto, &["h2", "d2"]), "h2 d2");
+        assert_eq!(place(Wing::Crypto, &["h2", "h1"]), "h1 d1");
+        assert_eq!(place(Wing::Crypto, &["gone"]), "h1 d1");
+        assert_eq!(place(Wing::Sports, &["d2"]), "d2 d1");
+    }
 
     fn pair(category: &str, slug: &str) -> super::super::markets::UsMarketPair {
         pair_of(category, "moneyline", slug)

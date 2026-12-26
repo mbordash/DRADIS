@@ -27,6 +27,7 @@
  * an editor rather than a gatekeeper.
  */
 
+import ScriptHealthLine, { peakText } from '@/components/ScriptHealthLine';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import useSWR from 'swr';
 import {
@@ -843,6 +844,10 @@ function WhereItRuns({ item, squadrons, enabled, venue }: {
       badge = { label: st.last_outcome === 'signal' ? 'signal' : 'running', cls: 'text-teal-300 border-teal-500/40' };
       line = st.last_reason ? `${st.last_outcome === 'signal' ? 'entry' : 'hold'}: ${st.last_reason}` : null;
     }
+    // [B173] A script failing on some ticks still ticks: say so over "running".
+    if ((a?.health?.errors ?? 0) > 0 && (badge.label === 'running' || badge.label === 'signal')) {
+      badge = { label: 'errors', cls: 'text-red-300 border-red-500/40' };
+    }
     return (
       <div key={squadron} className="rounded border border-[#1e1e32] px-2 py-1.5 space-y-0.5">
         <div className="flex items-center justify-between gap-2">
@@ -855,6 +860,7 @@ function WhereItRuns({ item, squadrons, enabled, venue }: {
           </span>
         </div>
         {line && <div className="text-[10px] font-mono text-gray-400 break-words">{line}</div>}
+        <ScriptHealthLine health={a?.health} />
         {st && st.refusals.length > 0 && (
           <div className="text-[10px] font-mono text-gray-500">
             Refused: {st.refusals.slice(0, 3).map((r) => `${r.reason} ×${r.count}`).join(' · ')}
@@ -959,6 +965,8 @@ function TestRunPanel({ name, squadrons, unsavedSource, isNew, manifest, manifes
         <div className="space-y-2">
           <div className="text-[11px] font-mono text-gray-400">
             Market data from {new Date(result.context_at).toLocaleTimeString()} · {result.micros} µs
+            {result.operations != null && result.max_operations != null
+              && ` · ${peakText({ peak_operations: result.operations, max_operations: result.max_operations })}`}
           </div>
           <div className={`rounded border px-3 py-2 text-xs font-mono whitespace-pre-wrap ${result.entry.error ? 'border-red-500/30 bg-red-500/10 text-red-300' : 'border-teal-500/30 bg-teal-500/5 text-teal-200'}`}>
             entry(): {result.entry.error ?? result.entry.ok}
@@ -1429,6 +1437,7 @@ export default function BuildViperPage() {
             )}
             {list?.scripts.map((s) => {
               const st = status(s.name);
+              const errors = s.running_on.reduce((n, a) => n + (a.health?.errors ?? 0), 0);
               return (
                 <button key={s.name} onClick={() => open(s.name)}
                         className={`w-full text-left rounded border px-2 py-1.5 transition-colors ${selected === s.name ? 'border-teal-500/50 bg-teal-500/10' : 'border-[#1e1e32] hover:bg-white/[0.02]'}`}>
@@ -1438,6 +1447,7 @@ export default function BuildViperPage() {
                   </div>
                   <div className="text-[10px] font-mono text-gray-500">
                     {s.name} · paper {s.paper.closed} closed, {money(s.paper.pnl)}
+                    {errors > 0 && <span className="text-red-300"> · {errors.toLocaleString('en-US')} error{errors === 1 ? '' : 's'}</span>}
                     {s.provenance === 'imported' && <span className="text-indigo-300"> · imported</span>}
                     {s.provenance === 'edited' && <span className="text-indigo-300"> · imported, edited</span>}
                   </div>

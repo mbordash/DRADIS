@@ -1255,6 +1255,18 @@ impl StrategySignal {
         }
     }
 
+    /// [B166] Dollars this signal would commit, at its own prices and before
+    /// fees: what the balance is short by until the account is read again.
+    pub fn cost_opened(&self) -> Decimal {
+        let cost = |p: &OrderParams| p.price * p.shares;
+        match self {
+            Self::Entry { params, pair_params } => cost(params) + pair_params.as_ref().map_or(Decimal::ZERO, cost),
+            Self::MakerQuote { yes, no } => yes.iter().chain(no.iter()).map(cost).sum(),
+            Self::Basket(b) => b.reserved,
+            _ => Decimal::ZERO,
+        }
+    }
+
     /// Tokens this signal CLOSES or reduces.
     ///
     /// Used to stop a strategy re-opening, in the same tick, a position it is
@@ -1288,6 +1300,21 @@ mod tests {
             yes_fee_bps: 0,
             no_fee_bps: 0,
         }
+    }
+
+    /// [B166] What the next viper must not count on: both legs of a pair, and
+    /// nothing for a sale.
+    #[test]
+    fn cost_opened_counts_every_leg_and_no_exit() {
+        let p = |price: Decimal, shares: Decimal| OrderParams {
+            token_id: MarketId::new("t"), price, shares, fee_bps: 0, is_neg_risk: false, market_name: "t".into(),
+            condition_id: String::new(), order_type: crate::venues::core::TimeInForce::Fak, post_only: false, ghost_mode: false,
+        };
+        let (a, b) = (p(Decimal::new(98, 2), Decimal::from(30)), p(Decimal::new(40, 2), Decimal::from(10)));
+        assert_eq!(StrategySignal::Entry { params: a.clone(), pair_params: None }.cost_opened(), Decimal::new(294, 1));
+        assert_eq!(StrategySignal::Entry { params: a.clone(), pair_params: Some(b.clone()) }.cost_opened(), Decimal::new(334, 1));
+        assert_eq!(StrategySignal::MakerQuote { yes: None, no: Some(b) }.cost_opened(), Decimal::from(4));
+        assert_eq!(StrategySignal::Exit { params: a, reason: String::new(), exit_pair: false }.cost_opened(), Decimal::ZERO);
     }
 
     #[test]

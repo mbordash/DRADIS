@@ -464,6 +464,69 @@ pub fn with_state<R>(squadron: &str, script: &str, f: impl FnOnce(&mut Dynamic) 
     out
 }
 
+// ── [B173] Faults ────────────────────────────────────────────────────────────
+
+/// Share of the operation limit past which a script's peak is worth a warning:
+/// it has not failed yet, and a busier market may take it over.
+pub const NEAR_LIMIT_PCT: u64 = 70;
+
+/// How one version of a script has fared on one squadron since the engine
+/// started or the version was saved. An error here is a fault in the script,
+/// never a refusal: refusals are ranked by count, and an error on a rare branch
+/// is always outranked by "not yet" (it went unseen for eleven hours on 2026-12-22).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Health {
+    pub version: String,
+    pub errors: u64,
+    pub last_error: Option<String>,
+    pub last_error_at: Option<DateTime<Utc>>,
+    /// Most operations one call has spent, and the limit it is stopped at.
+    pub peak_operations: u64,
+    pub max_operations: u64,
+    pub near_limit: bool,
+}
+
+fn healths() -> &'static Mutex<BTreeMap<(String, String), Health>> {
+    static M: OnceLock<Mutex<BTreeMap<(String, String), Health>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Record one call of `script` on `squadron`: what it spent, and its error.
+pub fn note_call(squadron: &str, script: &str, version: &str, operations: u64, error: Option<&str>) {
+    let mut m = healths().lock().unwrap_or_else(|p| p.into_inner());
+    let h = m.entry((script.to_string(), squadron.to_string())).or_default();
+    if h.version != version {
+        *h = Health { version: version.to_string(), max_operations: runtime::MAX_OPERATIONS, ..Default::default() };
+    }
+    if operations > h.peak_operations {
+        h.peak_operations = operations;
+        if !h.near_limit && operations * 100 >= runtime::MAX_OPERATIONS * NEAR_LIMIT_PCT {
+            h.near_limit = true;
+            warn!("📜 Script viper '{script}' on {squadron}: one call used {operations} of {} operations; past the limit a call is stopped and does nothing", runtime::MAX_OPERATIONS);
+        }
+    }
+    if let Some(e) = error {
+        h.errors += 1;
+        h.last_error = Some(e.chars().take(500).collect());
+        h.last_error_at = Some(Utc::now());
+    }
+}
+
+/// The running version's record on `squadron`; `None` before its first call
+/// there, so a fix that has not run yet does not wear the old version's errors.
+pub fn health(squadron: &str, script: &str) -> Option<Health> {
+    healths().lock().unwrap_or_else(|p| p.into_inner()).get(&(script.to_string(), squadron.to_string())).cloned()
+        .filter(|h| get(script).is_some_and(|s| s.hash == h.version))
+}
+
+/// Every (script, squadron) whose current version has failed, by script name.
+pub fn faults() -> Vec<(String, String, Health)> {
+    healths().lock().unwrap_or_else(|p| p.into_inner()).iter()
+        .filter(|((script, _), h)| h.errors > 0 && get(script).is_some_and(|s| s.hash == h.version))
+        .map(|((script, squadron), h)| (script.clone(), squadron.clone(), h.clone()))
+        .collect()
+}
+
 /// The state's approximate size, when it is over the limit. A walk rather
 /// than a serialization: it runs after every entry and exit call under the
 /// shared state lock, allocates nothing, and stops as soon as the limit is
@@ -497,6 +560,7 @@ pub fn state_copy(squadron: &str, script: &str) -> Dynamic {
 
 /// Clear a script's state everywhere (the page's "reset state").
 pub fn reset_state(script: &str) {
+    healths().lock().unwrap_or_else(|p| p.into_inner()).retain(|(s, _), _| s != script);
     states().lock().unwrap_or_else(|p| p.into_inner()).retain(|(_, s), _| s != script);
 }
 

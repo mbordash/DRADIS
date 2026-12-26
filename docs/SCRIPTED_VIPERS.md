@@ -450,10 +450,16 @@ a patch that names one viper leaves the others alone. Within one viper,
   already running on keeps it until that squadron moves to a new market;
   **Where it runs** marks it. (While the viper holds a real position, a save
   that narrows its classes or venues is refused.)
-- **"script error: …" on the card.** The script raised an error or returned
-  something malformed. The message names the function and the line.
-- **"Too many operations".** The script did too much work in one call. Look
-  for a loop that does not end.
+- **"N script errors" in red on the card.** The script raised an error or
+  returned something malformed. The message names the function and the line. An
+  error stops only that one call, so a script can keep running and still never
+  trade because the branch that buys is the one that fails. The count is per
+  squadron, and starts again when you save a changed script, use Reset state, or
+  the engine restarts.
+- **"Too many operations".** The script did too much work in one call: a loop
+  that does not end, or a long history walked on every tick. The card shows the
+  most work one call has done ("peak 12,400 / 50,000 operations"), in amber from
+  70% of the limit; a test run shows it too.
 - **"exposure cap: …".** The order would take the viper over its cap. This
   counts what it holds on every squadron.
 - **"buy price … is below the ask".** A taker order at that limit would not

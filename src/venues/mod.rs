@@ -738,6 +738,16 @@ pub async fn cancel_leftover_orders_at_startup<V: core::Execution + ?Sized>(
 /// US drives it today, intl migrates onto it next.
 pub mod lifecycle;
 
+/// [B166] The per-viper pause after an order, for the same two loops.
+#[cfg_attr(feature = "intl_clob", allow(dead_code))]
+pub mod pause;
+
+/// [B79] Rebuilds a squadron's in-memory positions from its open rows. Used by
+/// the Kalshi and Polymarket US loops; Polymarket International rebuilds its own
+/// from the wallet.
+#[cfg_attr(feature = "intl_clob", allow(dead_code))]
+pub mod restore;
+
 /// Venue-neutral deployment-queue consumer, shared by every venue that accepts
 /// operator-deployed squadrons.
 pub mod deployment;

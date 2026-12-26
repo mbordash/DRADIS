@@ -1681,6 +1681,17 @@ export interface TradelogPage {
   strategies: string[];
 }
 
+/** [B173] How this version of a script has fared on one squadron. */
+export interface ScriptHealth {
+  version: string;
+  errors: number;
+  last_error: string | null;
+  last_error_at: string | null;
+  peak_operations: number;
+  max_operations: number;
+  near_limit: boolean;
+}
+
 /** One squadron a script runs on, with that squadron's latest status row for
  *  it (null until its first tick there). */
 export interface ScriptAttachment {
@@ -1690,6 +1701,8 @@ export interface ScriptAttachment {
   /** Joined a running squadron after a save, rather than at the squadron's start. */
   hot: boolean;
   status: ViperStatusRow | null;
+  /** Null before its first call there; absent on engines before 2.2.2. */
+  health?: ScriptHealth | null;
 }
 
 export interface ScriptListItem {
@@ -1746,6 +1759,9 @@ export interface ScriptDryRun {
   entry: { ok?: string; error?: string };
   exits: { paper_row: number; side: string; exit: { ok?: string; error?: string } }[];
   micros: number;
+  /** Absent on engines before 2.2.2. */
+  operations?: number;
+  max_operations?: number;
   note: string;
 }
 

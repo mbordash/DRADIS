@@ -1395,9 +1395,11 @@ pub async fn settled_prices_for_market(
     tokens: &[String],
 ) -> HashMap<String, f64> {
     let mut out = HashMap::new();
+    // [B175] A fresh answer: see `helpers::time::gamma_uncached`.
+    let now = Utc::now().timestamp_millis().to_string();
     let Ok((v, _, _)) = get_json(
         http, &format!("{GAMMA}/markets"), None,
-        &[("condition_ids", condition_id), ("closed", "true")],
+        &[("condition_ids", condition_id), ("closed", "true"), ("_", &now)],
     ).await else { return out };
     let Some(market) = v.as_array().and_then(|a| a.first()) else { return out };
     for token in tokens {

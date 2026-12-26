@@ -439,9 +439,8 @@ pub(crate) fn event_market_fee_bps(published: Option<Decimal>, venue_wide_rate: 
 /// two, which is the difference between "this tennis match ended" and "this id
 /// is wrong". Only called on the failure path, so it costs nothing normally.
 async fn closed_market_question(http: &reqwest::Client, condition_id: &str) -> Option<String> {
-    let url = format!(
-        "https://gamma-api.polymarket.com/markets?condition_ids={condition_id}&closed=true"
-    );
+    let url = crate::helpers::time::gamma_uncached(
+        format!("https://gamma-api.polymarket.com/markets?condition_ids={condition_id}&closed=true"), Utc::now());
     let resp = http.get(&url).send().await.ok()?;
     let markets: Vec<serde_json::Value> = resp.json().await.ok()?;
     let m = markets.first()?;
@@ -539,10 +538,10 @@ pub async fn fetch_market_info(http: &reqwest::Client, condition_id: &str) -> Op
     // second try, for the Markets page showing a resolved market's outcome.
     let mut markets: Vec<serde_json::Value> = Vec::new();
     for closed in [false, true] {
-        let url = format!(
+        let url = crate::helpers::time::gamma_uncached(format!(
             "https://gamma-api.polymarket.com/markets?condition_ids={}{}",
             condition_id, if closed { "&closed=true" } else { "" }
-        );
+        ), Utc::now());
 
         // Each failure says which one it was. This used to be a chain of `.ok()?`,
         // so every cause — transport error, unexpected shape, empty result —

@@ -188,10 +188,11 @@ pub fn entry_cutoff_reason(window_secs: i64) -> String {
     format!("inside the entry cutoff: no new positions in the last {window_secs}s of the market (Entry Cutoff setting)")
 }
 
-/// [E113] The reason shown while a squadron is settling after an order it
-/// just placed: entries wait out the pause, exits do not.
+/// [E113] The reason shown while a viper is settling after an order it just
+/// placed ([B166]: its own, not another viper's): its entries wait out the
+/// pause, exits do not.
 pub fn action_cooldown_reason(secs: u64) -> String {
-    format!("settling for {secs}s after an order on this squadron; exits still flow")
+    format!("settling for {secs}s after this viper's own order or a basket; exits still flow")
 }
 
 pub fn normalize_reason(reason: &str) -> String {

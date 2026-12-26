@@ -2296,7 +2296,14 @@ impl Strategy for FairValueStrategyImpl {
             // false and the percentage stop would re-arm on a position the
             // hold is supposed to carry to settlement. The latch protected the
             // other five rules and this one was reachable by the other path.
-            let price_stop_armed = (!settle_snipe && !sports_hold) || catastrophic;
+            // [B79] The same hole on crypto: with no model value yet (the ten
+            // minutes of prices after a start) `settle_snipe` is false for a
+            // position bought to be held to settlement, and the plain stop
+            // would sell it on a dip its posture sits through.
+            let settle_unread = fair_side.is_none() && !is_sports
+                && dc.fairvalue_settle_snipe_hold
+                && Self::tp_unreachable(avg_entry, dc.fairvalue_target_profit_pct);
+            let price_stop_armed = (!settle_snipe && !sports_hold && !settle_unread) || catastrophic;
             if price_stop_armed
                 && profit_margin <= -dc.fairvalue_stop_loss_pct
                 && (catastrophic || secs_held >= config::FAIRVALUE_MIN_HOLD_SECS_BEFORE_STOP_LOSS)
@@ -4435,6 +4442,41 @@ mod entry_book_tests {
         assert_eq!(params.price, dec!(0.78));
         assert!(reason.starts_with("FairValueSL: bid=$0.7800, loss=-15.2"), "{reason}");
         assert!(!reason.contains("posture="), "{reason}");
+    }
+
+    /// [B79] Back from a restart the model has no prices yet. A position bought
+    /// to be held to settlement sits through a one-stop dip, as it did before
+    /// the restart; the catastrophic floor, and the plain stop on a position
+    /// that has a take-profit, still fire.
+    #[tokio::test]
+    async fn a_warming_model_does_not_stop_out_a_hold_to_settlement_position() {
+        async fn sells(entry: Decimal, bid: Decimal) -> bool {
+            let mut hourly = book(dec!(200), dec!(150));
+            hourly.no_bid = bid; hourly.no_bid_depth = dec!(50);
+            hourly.no_ask = bid + dec!(0.02); hourly.no_ask_depth = dec!(50);
+            hourly.yes_bid = dec!(0.98) - bid; hourly.yes_ask = dec!(1) - bid;
+            let mut c = ctx(hourly, book(dec!(100), dec!(100)));
+            c.crypto_filter = format!("btc-b79-warming-{entry}-{bid}"); // no samples seeded
+            let mut dc = DynamicConfig::default();
+            dc.enable_fairvalue = true;
+            dc.fairvalue_target_profit_pct = dec!(0.20);
+            dc.fairvalue_stop_loss_pct = dec!(0.15);
+            dc.fairvalue_settle_snipe_hold = true;
+            c.dynamic_config = Arc::new(dc);
+            let opened = Utc::now() - chrono::Duration::seconds(3000);
+            c.positions.lock().await.insert(
+                PositionKey::new(c.squadron_id.clone(), "FairValueStrategy", c.market.no_token.clone()),
+                crate::state::Position {
+                    shares: dec!(5), avg_entry: entry, opened_at: opened, close_time: None,
+                    market_name: c.market.market_name.clone(), pair_token_id: c.market.no_token.clone(),
+                    fill_confirmed_at: Some(opened), paired_leg_token_id: None, entry_fee: dec!(0),
+                },
+            );
+            matches!(FairValueStrategyImpl::default().evaluate_exit(&c).await.unwrap(), StrategySignal::Exit { .. })
+        }
+        assert!(!sells(dec!(0.92), dec!(0.74)).await, "a one-stop dip is held");
+        assert!(sells(dec!(0.92), dec!(0.60)).await, "the catastrophic floor still fires");
+        assert!(sells(dec!(0.60), dec!(0.48)).await, "a position with a take-profit keeps its stop");
     }
 
     /// The two exits that remain armed in the posture. A model that has given

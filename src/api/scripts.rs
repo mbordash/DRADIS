@@ -101,6 +101,7 @@ fn running_on(name: &str) -> Vec<serde_json::Value> {
             "attached_at": a.attached_at,
             "hot": a.hot,
             "status": status,
+            "health": store::health(&a.squadron, name),
         })
     }).collect()
 }
@@ -124,6 +125,9 @@ async fn list() -> Response {
         "scripts": scripts,
         "squadrons": store::running_loops(),
         "broken": store::broken(),
+        // [B173] Scripts that load and run but fail on some ticks.
+        "errors": store::faults().into_iter()
+            .map(|(name, squadron, h)| serde_json::json!({ "name": name, "squadron": squadron, "health": h })).collect::<Vec<_>>(),
         "venue": crate::venues::venue_name(),
         "dry_run_squadrons": store::context_squadrons()
             .into_iter().map(|(s, at)| serde_json::json!({ "squadron": s, "context_at": at })).collect::<Vec<_>>(),

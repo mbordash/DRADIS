@@ -817,10 +817,8 @@ pub async fn resolution_for_token(
         ($e:expr) => { match $e { Some(v) => v, None => return TokenResolution::Unknown } };
     }
 
-    let url = format!(
-        "https://gamma-api.polymarket.com/markets?clob_token_ids={}&closed=true",
-        token_id
-    );
+    let url = crate::helpers::time::gamma_uncached(
+        format!("https://gamma-api.polymarket.com/markets?clob_token_ids={token_id}&closed=true"), chrono::Utc::now());
     let resp = unknown!(http.get(&url).send().await.ok());
     let data: serde_json::Value = unknown!(resp.json().await.ok());
     let arr = unknown!(data.as_array().cloned()
@@ -871,7 +869,8 @@ pub async fn resolution_for_token(
 /// it), so the sweep asks the market instead. `None` on any failure: the
 /// caller then books with the mark it has, or labels the exit unknown.
 pub async fn open_market_mark_for_token(http: &reqwest::Client, token_id: &str) -> Option<rust_decimal::Decimal> {
-    let url = format!("https://gamma-api.polymarket.com/markets?clob_token_ids={}", token_id);
+    let url = crate::helpers::time::gamma_uncached(
+        format!("https://gamma-api.polymarket.com/markets?clob_token_ids={token_id}"), chrono::Utc::now());
     let resp = http.get(&url).send().await.ok()?;
     let data: serde_json::Value = resp.json().await.ok()?;
     let arr = data.as_array().cloned()
@@ -919,10 +918,8 @@ fn parse_end_date(m: &serde_json::Value) -> Option<chrono::DateTime<chrono::Utc>
 /// already, not yet served by the closed view), and invisible-everywhere is
 /// precisely "no answer", not "still trading".
 async fn not_closed_or_pending(http: &reqwest::Client, token_id: &str) -> TokenResolution {
-    let url = format!(
-        "https://gamma-api.polymarket.com/markets?clob_token_ids={}",
-        token_id
-    );
+    let url = crate::helpers::time::gamma_uncached(
+        format!("https://gamma-api.polymarket.com/markets?clob_token_ids={token_id}"), chrono::Utc::now());
     let end_date = async {
         let resp = http.get(&url).send().await.ok()?;
         let data: serde_json::Value = resp.json().await.ok()?;

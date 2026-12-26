@@ -460,6 +460,10 @@ fn sports_side(line: &crate::raptors::sports_ledger::SportsLine, now: DateTime<U
     }
 }
 
+/// How long after a window opens its strike is taken as final: Polymarket
+/// publishes the start price well inside this.
+const STRIKE_SETTLED_SECS: i64 = 3_600;
+
 /// The strike of an "Up or Down" market: the underlying's one-minute open at
 /// the window start, cached for a day once the window has opened (it never
 /// changes after that). `Err` carries the sentence for `model_unavailable`.
@@ -477,8 +481,11 @@ async fn up_down_strike(asset: &str, market_id: &str, question: &str, criteria: 
         let et = reference.with_timezone(&chrono_tz::US::Eastern);
         return Err(format!("no strike until the window opens at {} ET", et.format("%-I:%M %p")));
     }
-    let key = format!("strike:{asset}:{market_id}:{}", reference.timestamp());
-    if let Some(v) = cache_get(&key, Duration::from_secs(86_400)) {
+    // [B175] Early in a window the answer may be the Binance stand-in, with the
+    // published start price still to come: keep that one two minutes, not a day.
+    let early = (now - reference).num_seconds() < STRIKE_SETTLED_SECS;
+    let key = format!("strike:{asset}:{market_id}:{}{}", reference.timestamp(), if early { ":early" } else { "" });
+    if let Some(v) = cache_get(&key, Duration::from_secs(if early { 120 } else { 86_400 })) {
         if let Some(d) = v.as_str().and_then(|x| x.parse::<Decimal>().ok()) {
             return Ok(d);
         }

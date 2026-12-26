@@ -309,15 +309,17 @@ const TP_FILL_GRACE_SECS: i64 = 300;
 async fn tp_load(pool: &sqlx::SqlitePool, sq: &str, script: &str) {
     let key = (sq.to_string(), script.to_string());
     if tp_lock().get(&key).is_some_and(|b| b.loaded) { return; }
-    let rows: Vec<(String, f64, String)> = sqlx::query_as(
-        "SELECT token_id, take_profit, set_at FROM script_take_profit WHERE squadron_id = ? AND script = ?"
+    let rows: Vec<(String, f64)> = sqlx::query_as(
+        "SELECT token_id, take_profit FROM script_take_profit WHERE squadron_id = ? AND script = ?"
     ).bind(sq).bind(script).fetch_all(pool).await.unwrap_or_default();
     let mut m = tp_lock();
     let b = m.entry(key).or_default();
     if b.loaded { return; }
-    for (t, tp, at) in rows {
-        let at = chrono::DateTime::parse_from_rfc3339(&at).map(|x| x.with_timezone(&Utc)).unwrap_or_else(|_| Utc::now());
-        b.by_token.entry(t).or_insert((Decimal::from_f64_retain(tp).unwrap_or_default().round_dp(4), at));
+    // [B79] The prune's grace counts from this read, not from when the target was
+    // set: after a restart a 15-minute position comes back a few ticks later.
+    let now = Utc::now();
+    for (t, tp) in rows {
+        b.by_token.entry(t).or_insert((Decimal::from_f64_retain(tp).unwrap_or_default().round_dp(4), now));
     }
     b.loaded = true;
 }
@@ -545,6 +547,17 @@ impl ScriptedStrategy {
         viper_status::report_reason(&ctx.crypto_filter, &self.name, r);
     }
 
+    /// [B173] File the call just made, straight after it (see `last_ops`).
+    fn note_call(&self, ctx: &StrategyContext, live: &Live, error: Option<&String>) {
+        store::note_call(&ctx.squadron_id, &self.script, &live.script.hash, runtime::last_ops(), error.map(String::as_str));
+    }
+
+    /// [B173] A return the function may not make: the script's fault too.
+    fn wrong_return(&self, ctx: &StrategyContext, live: &Live, msg: &str) {
+        self.reason(ctx, msg);
+        store::note_call(&ctx.squadron_id, &self.script, &live.script.hash, 0, Some(msg));
+    }
+
     /// The script, its settings and its mode, whether or not it may enter
     /// here. Exits need only this: a viper switched off, or taken off live,
     /// still manages what it holds.
@@ -729,6 +742,7 @@ impl ScriptedStrategy {
         store::note_context(&ctx.squadron_id, self.market_role(), &cmap);
         let ast = std::sync::Arc::clone(&live.script.ast);
         let out = store::with_state(&ctx.squadron_id, &self.script, |st| runtime::call_entry(&ast, cmap, st));
+        self.note_call(ctx, &live, out.as_ref().err());
         let action = match out {
             Ok(a) => a,
             Err(e) => {
@@ -747,7 +761,7 @@ impl ScriptedStrategy {
             }
             Action::Buy { side, price, shares, take_profit, reason } => (side, price, shares, take_profit, reason),
             other => {
-                self.reason(ctx, &format!("entry() may only hold or buy, got {other:?}"));
+                self.wrong_return(ctx, &live, &format!("entry() may only hold or buy, got {other:?}"));
                 return StrategySignal::NoSignal;
             }
         };
@@ -1122,7 +1136,9 @@ impl ScriptedStrategy {
     fn call_exit(&self, ctx: &StrategyContext, live: &Live, cmap: &LazyCtx<'_>, pos: &PosView) -> Result<Action, String> {
         let ast = std::sync::Arc::clone(&live.script.ast);
         let cmap = cmap.get().clone();
-        store::with_state(&ctx.squadron_id, &self.script, |st| runtime::call_exit(&ast, cmap, context::position(pos), st))
+        let out = store::with_state(&ctx.squadron_id, &self.script, |st| runtime::call_exit(&ast, cmap, context::position(pos), st));
+        self.note_call(ctx, live, out.as_ref().err());
+        out
     }
 
     /// Book paper rows whose market has closed, at the venue's resolution.
@@ -1180,7 +1196,7 @@ impl ScriptedStrategy {
                         None
                     }
                     Ok(Action::Hold(_)) => None,
-                    Ok(other) => { self.reason(ctx, &format!("exit() may only hold, sell or set take_profit, got {other:?}")); None }
+                    Ok(other) => { self.wrong_return(ctx, live, &format!("exit() may only hold, sell or set take_profit, got {other:?}")); None }
                     Err(e) => { warn_throttled(&self.script, &e); self.reason(ctx, &format!("script error: {e}")); None }
                 }
             };
@@ -1244,7 +1260,7 @@ impl ScriptedStrategy {
                     }
                 }
                 Ok(Action::Hold(_)) => {}
-                Ok(other) => self.reason(ctx, &format!("exit() may only hold, sell or set take_profit, got {other:?}")),
+                Ok(other) => self.wrong_return(ctx, &live, &format!("exit() may only hold, sell or set take_profit, got {other:?}")),
                 Err(e) => { warn_throttled(&self.script, &e); self.reason(ctx, &format!("script error: {e}")); }
             }
         }
@@ -1403,6 +1419,7 @@ pub fn dry_run(squadron: &str, script: &str, source: Option<&str>,
     let mut st = store::state_copy(squadron, script);
     let t = std::time::Instant::now();
     let entry = runtime::call_entry(&ast, last.ctx.clone(), &mut st);
+    let mut operations = runtime::last_ops();
     let show = |r: Result<Action, String>| match r {
         Ok(a) => serde_json::json!({ "ok": format!("{a:?}") }),
         Err(e) => serde_json::json!({ "error": e }),
@@ -1418,8 +1435,9 @@ pub fn dry_run(squadron: &str, script: &str, source: Option<&str>,
                 entry_fee: r.entry_fee, held_secs: (now - r.opened_at).num_seconds(),
                 take_profit: r.take_profit, market_name: r.market.clone(),
             };
-            serde_json::json!({ "paper_row": r.id, "side": r.side,
-                "exit": show(runtime::call_exit(&ast, last.ctx.clone(), context::position(&pv), &mut st)) })
+            let exit = runtime::call_exit(&ast, last.ctx.clone(), context::position(&pv), &mut st);
+            operations = operations.max(runtime::last_ops());
+            serde_json::json!({ "paper_row": r.id, "side": r.side, "exit": show(exit) })
         })
         .collect();
     let micros = t.elapsed().as_micros();
@@ -1430,6 +1448,8 @@ pub fn dry_run(squadron: &str, script: &str, source: Option<&str>,
         "entry": show(entry),
         "exits": exits,
         "micros": micros,
+        "operations": operations,
+        "max_operations": runtime::MAX_OPERATIONS,
         "note": "evaluated against a copy of the viper's state; nothing was sent. The adapter's exposure, size and price checks still apply on a real tick; a basket's legs are priced and checked only on a real tick, and a refusal shows on the viper card.",
     }))
 }
@@ -1968,6 +1988,44 @@ mod tests {
             let status = serde_json::to_string(&viper_status::snapshot(Some(&asset))).unwrap();
             assert!(!status.contains("script error"), "{}: {status}", t.id);
         }
+    }
+
+    /// [B173] A script that fails only on a rare branch is a fault on the API and
+    /// the card, however many ordinary holds come before and after it; a save of
+    /// a new version starts it clean.
+    #[tokio::test]
+    async fn an_error_on_a_rare_branch_shows_as_a_fault() {
+        let asset = "scriptfault";
+        let _pool = pool(asset).await;
+        let m: crate::vipers::scripted::manifest::Manifest = serde_json::from_value(serde_json::json!({
+            "name": asset, "display_name": "Fault", "classes": ["crypto"], "max_exposure_usdc": 5
+        })).unwrap();
+        store::insert_hidden_for_test(m.clone(), "fn entry(ctx) { if ctx.yes.ask < 0.10 { let n = 0; loop { n += 1; } } \
+            #{ hold: \"not yet\" } } fn exit(ctx, pos) { () }");
+        let strat = ScriptedStrategy::new(asset);
+        let calm = ctx(asset, DynamicConfig::default());
+        let sq = calm.squadron_id.clone();
+        for _ in 0..5 { strat.evaluate_entry(&calm).await.unwrap(); }
+        let h = store::health(&sq, asset).unwrap();
+        assert_eq!((h.errors, h.near_limit), (0, false));
+        assert!(h.peak_operations > 0 && h.peak_operations < 1_000, "{}", h.peak_operations);
+        assert!(!store::faults().iter().any(|(s, _, _)| s == asset));
+
+        let mut rare = ctx(asset, DynamicConfig::default());
+        rare.snapshot.yes_ask = dec!(0.05);
+        strat.evaluate_entry(&rare).await.unwrap();
+        for _ in 0..5 { strat.evaluate_entry(&calm).await.unwrap(); }
+        let h = store::health(&sq, asset).unwrap();
+        assert_eq!(h.errors, 1, "holds after it do not hide it");
+        assert!(h.last_error.as_deref().is_some_and(|e| e.contains("Too many operations")), "{:?}", h.last_error);
+        assert_eq!((h.peak_operations, h.near_limit), (runtime::MAX_OPERATIONS, true));
+        assert!(store::faults().iter().any(|(s, q, _)| s == asset && *q == sq));
+
+        store::insert_hidden_for_test(m, "fn entry(ctx) { () } fn exit(ctx, pos) { () }");
+        assert!(!store::faults().iter().any(|(s, _, _)| s == asset), "the failing version is gone");
+        assert!(store::health(&sq, asset).is_none(), "a fix does not wear the old version's errors before it runs");
+        strat.evaluate_entry(&calm).await.unwrap();
+        assert_eq!(store::health(&sq, asset).unwrap().errors, 0);
     }
 
     /// [E130] A script reads squadrons through `ctx.peers` (its own included),

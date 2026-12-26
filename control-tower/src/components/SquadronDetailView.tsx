@@ -614,7 +614,7 @@ export default function SquadronDetailView({ squadron, onBack, onOpenMarket }: P
               {/* [E86] The operator's scripts, in the same grid: a separate row
                   below read as "not on the list". */}
               {scriptRows.map((r) => (
-                <ScriptViperCard key={r.strategy} row={r} config={config} onPatch={handlePatch} />
+                <ScriptViperCard key={r.strategy} row={r} squadronId={squadron.id} config={config} onPatch={handlePatch} />
               ))}
             </div>
           ) : (

@@ -7077,6 +7077,85 @@ pub async fn close_ghost_open_position_for(pool: &SqlitePool, squadron_id: &str,
     }
 }
 
+/// A live row the engine's own fill wrote, as the in-memory guard is rebuilt
+/// from it after a restart ([B79], `venues::restore`).
+#[derive(Debug, Clone)]
+pub struct RestorableRow {
+    pub strategy: String,
+    pub market: String,
+    pub entry_price: Decimal,
+    pub shares: Decimal,
+    pub entry_fee: Decimal,
+    pub opened_at: DateTime<Utc>,
+    /// Placed but not confirmed when it was last written.
+    pub pending: bool,
+}
+
+/// [B79] `squadron_id`'s own live rows on `token_id`. Left out: simulated rows
+/// (the startup sweep closes those), rows sized from the wallet rather than a
+/// fill, basket legs (a basket manages its own), and rows whose size or price
+/// does not parse to something held. An error is returned, never an empty
+/// answer, because the caller would trade on it.
+pub async fn rows_to_restore(pool: &SqlitePool, squadron_id: &str, token_id: &str) -> Result<Vec<RestorableRow>, sqlx::Error> {
+    let rows: Vec<(String, String, String, String, Option<String>, String, String)> = sqlx::query_as(
+        "SELECT strategy, market, entry_price, shares, entry_fee, ts, COALESCE(status,'confirmed') FROM open_positions
+          WHERE squadron_id = ? AND token_id = ? AND ghost_mode = 0 AND engine_attributed = 1
+            AND basket_id IS NULL AND strategy != 'ChainAdopted'
+          ORDER BY id"
+    )
+    .bind(squadron_id)
+    .bind(token_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().filter_map(|(strategy, market, entry, shares, fee, ts, status)| {
+        let (Ok(entry_price), Ok(shares)) = (entry.parse::<Decimal>(), shares.parse::<Decimal>()) else {
+            error!("❌ [{squadron_id}] {strategy} row on {token_id} has an unreadable size or price ({shares} @ {entry}); its position is not restored");
+            return None;
+        };
+        if shares <= Decimal::ZERO || entry_price <= Decimal::ZERO { return None; }
+        let opened_at = match opened_at_or_dawn(&ts) { t if t == DateTime::<Utc>::MIN_UTC => Utc::now(), t => t };
+        Some(RestorableRow {
+            strategy, market, entry_price, shares,
+            entry_fee: fee.and_then(|f| f.parse::<Decimal>().ok()).unwrap_or_default(),
+            opened_at, pending: status == "pending",
+        })
+    }).collect())
+}
+
+/// [B79] Contracts on `token_id` that confirmed live rows claim, over every
+/// squadron and shard: what a pending row on the leg cannot also claim.
+pub async fn confirmed_shares_on(token_id: &str) -> Result<Decimal, sqlx::Error> {
+    let mut total = Decimal::ZERO;
+    for pool in all_pools() {
+        let rows: Vec<(String,)> = match sqlx::query_as(
+            "SELECT shares FROM open_positions WHERE token_id = ? AND ghost_mode = 0 AND COALESCE(status,'confirmed') = 'confirmed'"
+        ).bind(token_id).fetch_all(&pool).await {
+            Ok(r) => r,
+            // A shard with no positions table claims nothing; any other error is
+            // an unknown, not a zero.
+            Err(sqlx::Error::Database(e)) if e.message().contains("no such table") => continue,
+            Err(e) => return Err(e),
+        };
+        total += rows.iter().filter_map(|(s,)| s.parse::<Decimal>().ok()).sum::<Decimal>();
+    }
+    Ok(total)
+}
+
+/// [B79] The legs of `squadron_id`'s own confirmed live rows, each with its stake (price
+/// × size). Baskets left out, as in [`rows_to_restore`].
+pub async fn held_legs(pool: &SqlitePool, squadron_id: &str) -> Result<Vec<(String, Decimal)>, sqlx::Error> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT token_id, entry_price, shares FROM open_positions
+          WHERE squadron_id = ? AND ghost_mode = 0 AND engine_attributed = 1 AND basket_id IS NULL
+            AND strategy != 'ChainAdopted' AND COALESCE(status,'confirmed') = 'confirmed'
+          ORDER BY id"
+    ).bind(squadron_id).fetch_all(pool).await?;
+    Ok(rows.into_iter().filter_map(|(t, p, s)| {
+        let stake = p.parse::<Decimal>().ok()? * s.parse::<Decimal>().ok()?;
+        (stake > Decimal::ZERO).then_some((t, stake))
+    }).collect())
+}
+
 pub async fn confirmed_open_positions(pool: &SqlitePool) -> Vec<(String, String)> {
     sqlx::query_as::<_, (String, String)>(
         "SELECT token_id, ts FROM open_positions

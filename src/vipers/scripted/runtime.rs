@@ -57,6 +57,14 @@ impl Side {
     pub fn as_str(self) -> &'static str { match self { Side::Yes => "yes", Side::No => "no" } }
 }
 
+std::thread_local! {
+    static LAST_OPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Operations the last call on this thread spent, at most [`MAX_OPERATIONS`].
+/// Read it straight after the call, before any await.
+pub fn last_ops() -> u64 { LAST_OPS.with(|c| c.get()).min(MAX_OPERATIONS) }
+
 /// The shared engine.
 pub fn engine() -> &'static Engine {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
@@ -86,6 +94,8 @@ fn build_engine() -> Engine {
     e.register_fn("sleep", |_: rhai::INT| -> Result<(), Box<EvalAltResult>> {
         Err("sleep() is not available to scripts".into())
     });
+    // [B173] What the last call spent, for the peak shown beside the limit.
+    e.on_progress(|n| { LAST_OPS.with(|c| c.set(n)); None });
     e.on_print(|_| {});
     e.on_debug(|_, _, _| {});
     register_helpers(&mut e);
@@ -165,6 +175,7 @@ pub fn call_exit(ast: &AST, ctx: Map, pos: Map, state: &mut Dynamic) -> Result<A
 
 fn call(ast: &AST, f: &str, args: impl rhai::FuncArgs, state: &mut Dynamic) -> Result<Dynamic, String> {
     if !state.is_map() { *state = Map::new().into(); }
+    LAST_OPS.with(|c| c.set(0));
     let opts = rhai::CallFnOptions::new().bind_this_ptr(state).eval_ast(false);
     engine()
         .call_fn_with_options::<Dynamic>(opts, &mut Scope::new(), ast, f, args)

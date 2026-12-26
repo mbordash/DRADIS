@@ -186,7 +186,15 @@ pub async fn published_window_open(http: &reqwest::Client, filter: &str, at: Dat
 /// stuck (nearly every hour on the demo box, 2026-12-25). The time in the query
 /// makes each retry a new URL; Gamma ignores the parameter.
 fn strike_probe_url(slug: &str, now: DateTime<Utc>) -> String {
-    format!("https://gamma-api.polymarket.com/events?slug={slug}&_={}", now.timestamp_millis())
+    gamma_uncached(format!("https://gamma-api.polymarket.com/events?slug={slug}"), now)
+}
+
+/// [B175] A Gamma query no earlier answer can be served for: its CDN keeps one
+/// for five minutes per URL, and Gamma ignores the parameter. For questions
+/// whose answer changes at a moment that matters (has it settled, does it still
+/// trade), not for listings. `url` must already carry a query.
+pub fn gamma_uncached(url: String, now: DateTime<Utc>) -> String {
+    format!("{url}&_={}", now.timestamp_millis())
 }
 
 /// [E139] Slug of the 15-minute "Up or Down" market that opens at `at`

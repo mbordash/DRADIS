@@ -29,6 +29,7 @@ import type { ScriptReads, ViperStatusRow } from '@/lib/api';
 import { listRaptors, listScripts } from '@/lib/api';
 import { raptorWhy } from '@/lib/raptorBadge';
 import { fmtAgo, isTroubled } from '@/components/ViperCard';
+import ScriptHealthLine from '@/components/ScriptHealthLine';
 
 /** [E123] "needs: Tennis Live Score ✓" for each scripted raptor the viper's
  *  manifest declares, green when the raptor is providing it now (healthy, not
@@ -133,8 +134,9 @@ function ReadsPanel({ reads }: { reads: ScriptReads }) {
   );
 }
 
-export default function ScriptViperCard({ row, config, onPatch }: {
+export default function ScriptViperCard({ row, squadronId, config, onPatch }: {
   row: ViperStatusRow;
+  squadronId: string;
   config: DynamicConfig;
   onPatch: (patch: Partial<DynamicConfig>) => Promise<void>;
 }) {
@@ -148,7 +150,9 @@ export default function ScriptViperCard({ row, config, onPatch }: {
   const modeCls = mode === 'live' ? 'text-red-300 border-red-500/40'
     : mode === 'live · ghost' ? 'text-amber-300 border-amber-500/40'
     : mode === 'paper' || mode === 'paper here' ? 'text-teal-300 border-teal-500/40' : 'text-gray-500 border-gray-600/40';
-  const bad = isTroubled(row);
+  const { data: scripts } = useSWR('scripts', listScripts, { refreshInterval: 15_000 });
+  const health = scripts?.scripts.find((s) => s.name === name)?.running_on.find((a) => a.squadron === squadronId)?.health;
+  const bad = isTroubled(row) || (health?.errors ?? 0) > 0;
   // [E102b] This squadron's share of the script's cap; blank = no share,
   // only the script's cap applies.
   const savedHere = cfg.max_exposure_here_usdc == null ? '' : String(cfg.max_exposure_here_usdc);
@@ -168,6 +172,7 @@ export default function ScriptViperCard({ row, config, onPatch }: {
         <span className={`text-[9px] font-mono uppercase border rounded px-1 ${modeCls}`}>{mode}</span>
       </div>
       {row.detail && <div className="text-[11px] font-mono text-gray-300">{row.detail}</div>}
+      <ScriptHealthLine health={health} />
       <NeedsLine name={name} />
       {row.reads && <ReadsPanel reads={row.reads} />}
       {row.last_reason && row.last_reason !== row.last_buy_refused && (

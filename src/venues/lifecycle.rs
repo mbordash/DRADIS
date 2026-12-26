@@ -564,6 +564,10 @@ impl OrderLifecycle {
                         // count is the later truth, and a guard never shrinks
                         // below contracts the venue already reported.
                         filled = p.shares.max(filled).min(ord.quantity);
+                        // [B167] Or the log shows the first partial fill only.
+                        if filled > p.shares {
+                            info!("➕ [{}] fill grew: {} — {} → {filled} of {} @ {:.4} (order {})", ord.strategy, ord.market, p.shares, ord.quantity, if price > Decimal::ZERO { price } else { p.avg_entry }, ord.id);
+                        }
                         p.shares = filled;
                         if price > Decimal::ZERO { p.avg_entry = price; }
                     }

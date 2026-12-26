@@ -940,6 +940,9 @@ async fn run_rotation_loop(
     let mut closed_rank: Option<u8> = None;
     // [B159] Positions handed on from the last run's secondary market.
     let mut carry: Option<Carry> = None;
+    // [B79] Only the first selection after a start looks for held markets: in
+    // between, a position on a market left behind was carried or sold.
+    let mut first_selection = true;
 
     loop {
         if cancel.is_cancelled() {
@@ -985,6 +988,9 @@ async fn run_rotation_loop(
                 }
             }
         }
+        if std::mem::take(&mut first_selection) {
+            fly_held_markets(&venue, &mut selection).await;
+        }
         let wanted_after_close = successor_rank(&selection.primary);
 
         let market_cancel = cancel.child_token();
@@ -1022,6 +1028,88 @@ async fn run_rotation_loop(
                 }
             }
         }
+    }
+}
+
+/// [B79] After a restart, fly the strikes the squadron already holds a position
+/// on: another strike of the same hour would leave that position with no viper.
+/// The hourly market becomes the primary (which is not rotated away from while
+/// held), a longer one the secondary. A held 15-minute market is found by the
+/// ultra-short slot instead ([`held_fifteen`]).
+async fn fly_held_markets(venue: &KalshiVenue, selection: &mut MarketSelection) {
+    let coin = selection.primary.underlying;
+    let Some(pool) = db::pool_for(KALSHI_ASSET) else { return };
+    let squadron_id = format!("{coin}-open");
+    let Some(held) = crate::venues::restore::read_at_start(
+        &format!("[{squadron_id}] held markets"), || crate::venues::restore::held_markets(&pool, &squadron_id),
+    ).await else { return };
+    let mut pairs = Vec::new();
+    for ticker in &held {
+        if selection.flies(ticker) || Cadence::from_ticker(ticker) == Some(Cadence::FifteenMin) { continue; }
+        let m = crate::venues::restore::read_at_start(&format!("[{squadron_id}] held market {ticker}"), || venue.market(ticker)).await;
+        pairs.extend(m.as_ref().and_then(pair_from_market));
+    }
+    place_held(&squadron_id, selection, &held, pairs, Utc::now());
+}
+
+/// Put `pairs`, the held markets the board did not pick, in the slots they are
+/// flown in. `held` is every held ticker, most important first; a slot whose
+/// market is itself held is never given away.
+fn place_held(squadron_id: &str, selection: &mut MarketSelection, held: &[String], pairs: Vec<KalshiPair>, now: chrono::DateTime<Utc>) {
+    let coin = selection.primary.underlying;
+    let mut primary_held = held.contains(&selection.primary.ticker);
+    let mut maker_held = selection.maker.as_ref().is_some_and(|m| held.contains(&m.ticker));
+    for p in pairs {
+        if p.underlying != coin || !p.close_time.is_some_and(|c| c > now) { continue; }
+        let slot = held_slot(p.cadence);
+        let taken = match slot {
+            HeldSlot::BySlot => continue,
+            HeldSlot::Primary => std::mem::replace(&mut primary_held, true),
+            HeldSlot::Secondary => std::mem::replace(&mut maker_held, true),
+        };
+        if taken {
+            warn!("📌 [{squadron_id}] also holds a position on \"{}\", but another held market has the slot — left to settle", p.question);
+            continue;
+        }
+        info!("📌 [{squadron_id}] flying \"{}\" again: a position is held there from before the restart", p.question);
+        match slot {
+            HeldSlot::Primary => selection.primary = p,
+            _ => selection.maker = Some(p),
+        }
+    }
+}
+
+/// [B79] The open 15-minute market `squadron_id` holds a position on, for the
+/// ultra-short slot. Asked for by ticker because the board leaves out a market
+/// with under `MIN_TIME_TO_CLOSE_SECS` left, which is when the Closing Sniper
+/// holds one. An error means a held market could not be read.
+async fn held_fifteen(venue: &KalshiVenue, squadron_id: &str, coin: &str) -> anyhow::Result<Option<KalshiPair>> {
+    let Some(pool) = db::pool_for(KALSHI_ASSET) else { return Ok(None) };
+    for ticker in crate::venues::restore::held_markets(&pool, squadron_id).await? {
+        if Cadence::from_ticker(&ticker) != Some(Cadence::FifteenMin) { continue; }
+        let p = pair_from_market(&venue.market(&ticker).await?);
+        if let Some(p) = p.filter(|p| p.underlying == coin && p.close_time.is_some_and(|c| c > Utc::now())) {
+            return Ok(Some(p));
+        }
+    }
+    Ok(None)
+}
+
+/// Where a held market is flown.
+#[derive(Debug, PartialEq)]
+enum HeldSlot {
+    /// The ultra-short slot looks for a held 15-minute market itself
+    /// ([`held_fifteen`]).
+    BySlot,
+    Primary,
+    Secondary,
+}
+
+fn held_slot(cadence: Option<Cadence>) -> HeldSlot {
+    match cadence {
+        Some(Cadence::FifteenMin) => HeldSlot::BySlot,
+        Some(Cadence::Hourly) => HeldSlot::Primary,
+        _ => HeldSlot::Secondary,
     }
 }
 
@@ -1350,6 +1438,12 @@ struct MarketSelection {
     primary: KalshiPair,
     /// Daily market for passive maker/FairValue orders (longer-lived, lower fee).
     maker: Option<KalshiPair>,
+}
+
+impl MarketSelection {
+    fn flies(&self, ticker: &str) -> bool {
+        self.primary.ticker == ticker || self.maker.as_ref().is_some_and(|m| m.ticker == ticker)
+    }
 }
 
 /// [B94] How long the selection after a close waits for a market of the
@@ -1941,6 +2035,23 @@ async fn trade_one_market(
     crate::helpers::dynamic_config::register_squadron_config_handle(&squadron_id, Arc::clone(&live_cfg));
     // See `TradeScope::ghost`: the ledger records whether a trade was real.
     scope.ghost = crate::config::GHOST_MODE || dyn_cfg.ghost_mode;
+    // [B79] Set when simulation is switched off mid-run; the restore below was
+    // skipped then.
+    let mut restore_due = false;
+    let mut restore_tried_at: Option<Instant> = None;
+    // [B79] What this squadron already holds on these markets, from its rows, so
+    // a viper started again knows its position. Before the first sync and the
+    // first tick. Not while simulating: a real position is not a simulated
+    // viper's to sell, and the sweep still books it.
+    if let Some(p) = pool.as_ref().filter(|_| !scope.ghost) {
+        let mut legs = vec![(pair.long.clone(), pair.short.clone())];
+        if let Some(mp) = &maker_pair { legs.push((mp.long.clone(), mp.short.clone())); }
+        if !crate::venues::restore::restore_guards_or_wait(
+            venue.as_ref(), p, &positions, &squadron_id, &legs, cancel, || touch_heartbeat(process_heartbeat_secs),
+        ).await {
+            return MarketOutcome::Cancelled;
+        }
+    }
     if let Some(p) = &pool {
         let (coll, total) = sync_dashboard(&squadron_id, venue.as_ref(), p, &positions, Some(lifecycle.as_ref()), starting, None, crate::venues::core::DashboardSync::Scheduled).await;
         available_collateral = coll;
@@ -1958,7 +2069,8 @@ async fn trade_one_market(
     let mut ultra_closed_at: Option<Instant> = Some(Instant::now());
     // Discovery runs off the tick: a REST call with no timeout must never
     // hold up exits and stops (review of E95 phase 2).
-    let mut ultra_job: Option<tokio::task::JoinHandle<Vec<KalshiPair>>> = None;
+    // The board, and first the market already held there, if any.
+    let mut ultra_job: Option<tokio::task::JoinHandle<(Option<KalshiPair>, Vec<KalshiPair>)>> = None;
     // Whether the slot is wanted this tick; a slot kept only for a held
     // position (setting switched off) takes no new exposure.
     let mut ultra_wanted: bool;
@@ -1972,7 +2084,7 @@ async fn trade_one_market(
     // hotter strike; a line every rescan would be noise.
     let mut pin_logged = false;
     let _ = rescan_tick.tick().await; // skip the immediate first fire
-    let mut cooldown_until = Instant::now();
+    let mut action_pause = crate::venues::pause::ActionPause::default();
     let mut winding_down = false;
     // Venue status and game-over probes for a pinned market; see the tick body.
     // Both clocks start due so the first tick asks at once.
@@ -2050,7 +2162,9 @@ async fn trade_one_market(
                 dyn_cfg = DynamicConfig::load_for_squadron(&squadron_id).await;
                 if let Ok(mut live) = live_cfg.write() { *live = (*dyn_cfg).clone(); }
                 // Track a mid-session mode flip in the filing scope too.
-                scope.ghost = crate::config::GHOST_MODE || dyn_cfg.ghost_mode;
+                let ghost = crate::config::GHOST_MODE || dyn_cfg.ghost_mode;
+                if scope.ghost && !ghost { restore_due = true; restore_tried_at = None; }
+                scope.ghost = ghost;
                 continue;
             }
             _ = rescan_tick.tick() => {
@@ -2412,6 +2526,23 @@ async fn trade_one_market(
             MarketPhase::Open => {}
         }
 
+        // [B79] Switched from simulated to live mid-run: the real positions
+        // skipped at the start come back before anything is evaluated.
+        if restore_due {
+            if restore_tried_at.is_some_and(|t: Instant| t.elapsed().as_secs() < 3) { continue; }
+            restore_tried_at = Some(Instant::now());
+            let mut legs = vec![(pair.long.clone(), pair.short.clone())];
+            if let Some(mp) = &maker_pair { legs.push((mp.long.clone(), mp.short.clone())); }
+            if let Some(u) = &ultra { legs.push((u.pair.long.clone(), u.pair.short.clone())); }
+            if let Some(p) = &pool {
+                if let Err(e) = crate::venues::restore::restore_guards(venue.as_ref(), p, &positions, &squadron_id, &legs).await {
+                    warn!("📌 [{squadron_id}] open positions could not be read back: {e} — trading waits");
+                    continue;
+                }
+            }
+            restore_due = false;
+        }
+
         // [E95] Keep the ultra-short slot filled. Wanted only for a rotating
         // crypto squadron with the setting on and a viper that trades it; not
         // wanted, it is dropped once nothing is held on it (a held position
@@ -2444,8 +2575,24 @@ async fn trade_one_market(
             } else if ultra.is_none() {
                 // A finished search fills the slot.
                 if ultra_job.as_ref().is_some_and(|j| j.is_finished()) {
-                    let board = match ultra_job.take() { Some(j) => j.await.unwrap_or_default(), None => Vec::new() };
-                    if let Some(up) = choose_ultra(&board, &pair).filter(|u| u.close_time.is_some_and(|c| c > now)) {
+                    let (held, board) = match ultra_job.take() { Some(j) => j.await.unwrap_or_default(), None => Default::default() };
+                    let next = held.or_else(|| choose_ultra(&board, &pair)).filter(|u| u.close_time.is_some_and(|c| c > now));
+                    // [B79] A position held here through a restart comes back
+                    // before a viper sees the market; until the rows can be
+                    // read the slot stays empty and is searched for again.
+                    let next = match (next, pool.as_ref().filter(|_| !scope.ghost)) {
+                        (Some(u), Some(p)) => match crate::venues::restore::restore_guards(
+                            venue.as_ref(), p, &positions, &squadron_id, &[(u.long.clone(), u.short.clone())],
+                        ).await {
+                            Ok(_) => Some(u),
+                            Err(e) => {
+                                warn!("📌 [{squadron_id}] open positions on {} could not be read back: {e} — the 15-minute market waits", u.ticker);
+                                None
+                            }
+                        },
+                        (n, _) => n,
+                    };
+                    if let Some(up) = next {
                         let shared = up.ticker == pair.ticker;
                         let feed = (!shared).then(|| {
                             let t = cancel.child_token();
@@ -2463,17 +2610,30 @@ async fn trade_one_market(
                 let every = if ultra_closed_at.is_some_and(|t| t.elapsed().as_secs() < 90) { ULTRA_RELIST_POLL_SECS } else { ULTRA_IDLE_POLL_SECS };
                 if ultra.is_none() && ultra_job.is_none() && ultra_checked_at.is_none_or(|t| t.elapsed().as_secs() >= every) {
                     ultra_checked_at = Some(Instant::now());
-                    if pair.cadence == Some(Cadence::FifteenMin) {
-                        // The primary is the 15-minute market: nothing to look up.
-                        let me = vec![pair.clone()];
-                        ultra_job = Some(tokio::spawn(async move { me }));
-                    } else {
-                        let (v, ser) = (Arc::clone(venue), series.to_vec());
-                        ultra_job = Some(tokio::spawn(async move {
-                            tokio::time::timeout(Duration::from_secs(ULTRA_DISCOVERY_TIMEOUT_SECS), discover_pairs(&v, &ser))
-                                .await.unwrap_or_default()
-                        }));
-                    }
+                    let (v, ser, sq, me) = (Arc::clone(venue), series.to_vec(), squadron_id.clone(), pair.clone());
+                    // While the slot is asked for often, an unread held market
+                    // waits for the next poll rather than lose its place; after
+                    // that the board goes on without it.
+                    let insist = every == ULTRA_RELIST_POLL_SECS;
+                    let simulating = scope.ghost;
+                    ultra_job = Some(tokio::spawn(async move {
+                        tokio::time::timeout(Duration::from_secs(ULTRA_DISCOVERY_TIMEOUT_SECS), async move {
+                            // [B79] Real positions only, as the restore is.
+                            if !simulating {
+                                match held_fifteen(&v, &sq, me.underlying).await {
+                                    Ok(Some(p)) => return (Some(p), Vec::new()),
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        warn!("📌 [{sq}] a held 15-minute market could not be read: {e}");
+                                        if insist { return Default::default(); }
+                                    }
+                                }
+                            }
+                            // The primary is the 15-minute market: nothing to look up.
+                            if me.cadence == Some(Cadence::FifteenMin) { return (None, vec![me]); }
+                            (None, discover_pairs(&v, &ser).await)
+                        }).await.unwrap_or_default()
+                    }));
                 }
             }
         }
@@ -2508,7 +2668,6 @@ async fn trade_one_market(
         // was re-emitted. On a 15-minute market that was most of the trade.
         // The tick now runs; what the pause holds back is decided per signal
         // below, and it holds back only what opens exposure.
-        let in_action_cooldown = Instant::now() < cooldown_until;
 
         // No book yet (feed still connecting) — nothing to evaluate this tick.
         let Some(snapshot) = build_snapshot(&hub, &pair.ticker, &raptors, &market_cfg).await else {
@@ -2656,7 +2815,7 @@ async fn trade_one_market(
         // quotes reaches the rows before any signal acts on them, so a figure
         // for a quote that has since been exited never lands on a newer row.
         settle_lifecycle_reports(&pool, &lifecycle).await;
-        let mut acted = false;
+        let signals_at = Instant::now();
         for (strategy_name, signal) in signals {
             // Inside the RTB window we manage what we hold but take on nothing
             // new: cancels and exits still flow, entries and quotes do not.
@@ -2666,8 +2825,9 @@ async fn trade_one_market(
                 release_entry_reservations(&squadron_id, &strategy_name, &signal);
                 continue;
             }
-            // [E113] Settling after an order: entries wait, exits flow.
-            if in_action_cooldown && signal.opens_exposure() {
+            // [E113] Settling after this viper's own order, or a basket: its
+            // entries wait, exits flow [B166].
+            if action_pause.holds(&strategy_name, signals_at) && signal.opens_exposure() {
                 crate::helpers::viper_status::report_reason(&status_scope.to_uppercase(), &strategy_name, &crate::helpers::viper_status::action_cooldown_reason(ACTION_COOLDOWN_SECS));
                 release_entry_reservations(&squadron_id, &strategy_name, &signal);
                 continue;
@@ -2703,17 +2863,18 @@ async fn trade_one_market(
             if let StrategySignal::Basket(b) = &signal {
                 let v: Arc<dyn crate::venues::core::Execution> = venue.clone();
                 tokio::spawn(crate::vipers::scripted::basket_exec::run(v, (**b).clone(), pool.clone(), scope.clone(), None));
-                acted = true;
+                action_pause.start_all(ACTION_COOLDOWN_SECS);
+                available_collateral = (available_collateral - signal.cost_opened()).max(Decimal::ZERO);
                 continue;
             }
             if dispatch_signal(&squadron_id, venue.as_ref(), &pool, &scope, &positions, &lifecycle, &strategy_name, status_scope, &signal, starting, dyn_cfg.exit_retry_cooldown_secs_floored()).await {
-                acted = true;
+                action_pause.start(&strategy_name, ACTION_COOLDOWN_SECS);
+                // The balance is read every 30 s; until then the next viper
+                // must not size an order against money this one has spent.
+                available_collateral = (available_collateral - signal.cost_opened()).max(Decimal::ZERO);
             } else if signal.opens_exposure() {
                 release_entry_reservations(&squadron_id, &strategy_name, &signal);
             }
-        }
-        if acted {
-            cooldown_until = Instant::now() + Duration::from_secs(ACTION_COOLDOWN_SECS);
         }
     }
 }
@@ -4648,6 +4809,42 @@ mod tests {
             ..mkt("KXDOGE15M-26NOV270445-45", "DOGE price up in next 15 mins?", "Target Price: $0.0581877", "10")
         };
         assert_eq!(pair_from_market(&w).unwrap().strike, None);
+    }
+
+    /// [B79] The hourly strike held through a restart is flown as the primary,
+    /// a longer market as the secondary; the 15-minute slot finds its own.
+    #[test]
+    fn a_held_market_is_flown_in_the_slot_of_its_cadence() {
+        assert_eq!(held_slot(Some(Cadence::Hourly)), HeldSlot::Primary);
+        assert_eq!(held_slot(Some(Cadence::Daily)), HeldSlot::Secondary);
+        assert_eq!(held_slot(None), HeldSlot::Secondary);
+        assert_eq!(held_slot(Some(Cadence::FifteenMin)), HeldSlot::BySlot);
+    }
+
+    /// [B79] The held hourly strike replaces the board's pick, the larger of two
+    /// wins, a held pick is never replaced, and a closed market or another
+    /// coin's is not flown.
+    #[test]
+    fn held_markets_take_their_slots() {
+        let now = Utc::now();
+        let pair = |t: &str, cad: Cadence, mins: i64| KalshiPair {
+            ticker: t.into(), cadence: Some(cad), close_time: Some(now + chrono::Duration::minutes(mins)),
+            ..pair_from_market(&mkt("KXBTCD-26AUG0814-T65000", "BTC", "", "1")).unwrap()
+        };
+        let board = || MarketSelection { primary: pair("H1", Cadence::Hourly, 40), maker: Some(pair("D1", Cadence::Daily, 600)) };
+        let held = |v: &[&str]| v.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        let place = |h: &[&str], pairs: Vec<KalshiPair>| {
+            let mut s = board();
+            place_held("btc-open", &mut s, &held(h), pairs, now);
+            (s.primary.ticker, s.maker.unwrap().ticker)
+        };
+        let t = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(place(&["H2", "D2"], vec![pair("H2", Cadence::Hourly, 40), pair("D2", Cadence::Daily, 600)]), t("H2", "D2"));
+        assert_eq!(place(&["H2", "H3"], vec![pair("H2", Cadence::Hourly, 40), pair("H3", Cadence::Hourly, 40)]), t("H2", "D1"));
+        assert_eq!(place(&["H2", "H1"], vec![pair("H2", Cadence::Hourly, 40)]), t("H1", "D1"), "the pick is held too");
+        assert_eq!(place(&["H2"], vec![pair("H2", Cadence::Hourly, -1)]), t("H1", "D1"), "closed");
+        assert_eq!(place(&["H2"], vec![KalshiPair { underlying: "eth", ..pair("H2", Cadence::Hourly, 40) }]), t("H1", "D1"));
+        assert_eq!(place(&["U1"], vec![pair("U1", Cadence::FifteenMin, 2)]), t("H1", "D1"));
     }
 
     #[test]
