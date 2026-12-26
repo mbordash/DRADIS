@@ -793,7 +793,7 @@ export const VIPER_DEFS: ViperDef[] = [
     accentColor: 'orange',
     statusKey: 'sniper',
     strategyName: 'SniperStrategy',
-    description: '15-minute crypto: in the last few minutes, buys the side the market already prices near certain once its bid has held high, and holds it to settlement. Small wins, rare whole-stake losses; prices are close to fair, so watch it rather than expect an edge. Needs Ultra-short Market on; simulated in ghost mode, real orders otherwise',
+    description: '15-minute crypto: in the last few minutes, buys the side the market already prices near certain once its bid has held high, and holds it to settlement (Sell On Strike Cross, off by default, can sell earlier). Small wins, rare whole-stake losses; prices are close to fair, so watch it rather than expect an edge. Needs Ultra-short Market on; simulated in ghost mode, real orders otherwise',
   },
   {
     name: 'Helm',

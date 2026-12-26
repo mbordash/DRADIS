@@ -1419,7 +1419,7 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
             v.push(F::new(g, e, "sniper_enabled", "Enabled", "bool", false,
                 "Run the Closing Sniper on each crypto squadron's 15-minute market. In the last few minutes it buys the \
                  side the market already prices near certain, once that side's bid has held high for a while, and holds \
-                 it to settlement with no exit order. A win earns the few cents between the price and $1, less the fee; \
+                 it to settlement (Sell On Strike Cross can sell earlier). A win earns the few cents between the price and $1, less the fee; \
                  a loss costs the whole stake, so one loss can undo dozens of wins. The market prices these favorites \
                  close to fairly: treat it as a way to watch a viper work, not as an edge. Trades the way every viper \
                  does: simulated while the instance is in ghost mode, real orders otherwise. Needs Ultra-short Market \
@@ -1458,6 +1458,12 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
                 "For Min Strike Distance: size the expected move by the last ten minutes when they were choppier than \
                  the last hour, which makes the floor stricter in a sudden swing. Off uses the last hour alone. Does \
                  nothing while Min Strike Distance is 0.").classes(&["crypto"]));
+            v.push(F::new(g, e, "sniper_exit_on_cross", "Sell On Strike Cross", "bool", false,
+                "Sell a held position when the price crosses the strike against it while its bid is between 0.50 and \
+                 0.90, instead of holding to settlement. It can cut a full loss to roughly half, but it also sells \
+                 some positions that would have won, and in testing the two about canceled out: treat it as \
+                 insurance. A fast move can pass 0.50 before the sale, and then the position is held; one held through an \
+                 engine restart is no longer protected either. A market sold this way is not bought again. Off (the default) holds every position to settlement.").classes(&["crypto"]));
         }
         // ── Bookline (sports, maker-first, ghost-only) ────────────────────────
         // MUST equal the Control Tower card name in `VIPER_DEFS`: both ViperCard and

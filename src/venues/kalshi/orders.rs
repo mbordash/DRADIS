@@ -251,6 +251,15 @@ impl KalshiVenue {
                 super::truncate(raw, 400)
             );
         }
+        // With no average reported the limit is booked, and a sale's limit can sit
+        // far under its fill (a flatten at 0.01, the sniper's cross exit at 0.50):
+        // say so, or the trade log shows a loss that did not happen.
+        if reported.is_none() && filled > Decimal::ZERO {
+            tracing::warn!(
+                "⚠️ Kalshi reported no average price for {:?} {} × {:.2}: booked at the limit ${:.4}, the real price may be better. Raw response: {}",
+                intent.side, intent.market.as_str(), filled, intent.price, super::truncate(raw, 400)
+            );
+        }
         // Kalshi reports the fee per contract; P&L needs the total.
         let fee_per_contract = types::fp(&o.average_fee_paid).unwrap_or_default();
         let fee = (fee_per_contract * filled).max(Decimal::ZERO);

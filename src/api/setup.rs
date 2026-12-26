@@ -1959,6 +1959,8 @@ mod tests {
                 // operator's own call: a profile must not drop one that is set.
                 "sniper_min_z",
                 "sniper_z_recent_vol",
+                // Nor switch off the exit protecting a position it holds.
+                "sniper_exit_on_cross",
                 // [E130] The book tape is research recording the operator
                 // turns on; no risk posture has an opinion about it.
                 "book_tape_enabled",

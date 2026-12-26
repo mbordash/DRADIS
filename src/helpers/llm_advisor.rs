@@ -688,7 +688,7 @@ These can be adjusted live without restarting the bot:
                 enable_time_decay, enable_arbitrage, enable_trendcapture,
                 enable_fairvalue, enable_convergence, anchor_enabled
                 (bookline_enabled and the Closing Sniper's sniper_* knobs are operator-only: recommend
-                them in prose, never in the json block; the sniper holds to settlement and its record of
+                them in prose, never in the json block; the sniper holds to settlement unless sniper_exit_on_cross is on, and its record of
                 small wins is no evidence of edge, so never recommend sizing it up on win rate)
 
 == Scope of the trade list ==

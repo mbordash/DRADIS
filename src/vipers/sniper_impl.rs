@@ -31,7 +31,10 @@
 //!    least that many expected moves past the strike on the favorite's side
 //!    ([`strike_z`]); a distance that cannot be measured refuses the entry.
 //! 6. One position per market, inside the squadron's exposure cap; taker at the
-//!    ask; no exit order: the position is held to settlement.
+//!    ask; held to settlement, unless `sniper_exit_on_cross` is on (off by
+//!    default): then it sells when the oracle crosses the strike against the
+//!    position while the bid is still worth taking ([`cross_exit`]), and does
+//!    not buy that market again.
 //!
 //! The payoff is lopsided by construction: a win earns the few cents between
 //! the ask and $1 less the taker fee, a loss costs the whole stake. The market
@@ -43,13 +46,14 @@
 //! venue's loop flies one (Kalshi, Polymarket International) and idles with the
 //! reason where none is listed (Polymarket US). It needs no oracle or strike,
 //! only the market's own book and close time, unless the strike distance floor
-//! is on, which needs both.
+//! or the cross exit is on, which need both.
 
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
@@ -260,6 +264,52 @@ fn z_floor(min_z: Decimal, use_recent: bool, z: std::result::Result<StrikeZ, Unk
     }
 }
 
+// ── Cross exit ───────────────────────────────────────────────────────────────
+// The rule the paper copy `sniper_stop_oracle` ran from 2026-11-20: 1,260 paper
+// trades, 14 losses cut, 16 winners sold, net about zero. It is insurance
+// against a whole-stake loss, not an edge, which is why it ships off.
+
+/// Above this the market still calls the position a near-certainty, whatever
+/// one oracle tick says: not a flip.
+const EXIT_MAX_BID: Decimal = dec!(0.90);
+/// Never sold under this: by then most of the stake is gone, and holding keeps
+/// the chance of a reversal.
+const EXIT_MIN_BID: Decimal = dec!(0.50);
+/// Not sold in the first moments: the entry is still settling.
+const EXIT_MIN_HELD_SECS: i64 = 5;
+/// Not sold this close to the close: the settlement average is mostly made.
+const EXIT_MIN_SECS_TO_CLOSE: i64 = 20;
+
+/// What the cross exit makes of a held position this tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CrossExit {
+    /// The oracle is at or past the strike on our side, or cannot be read.
+    Hold,
+    /// Crossed, but not sold, with why.
+    CrossedHeld(&'static str),
+    Sell,
+}
+
+fn cross_exit(side: Fav, oracle: Decimal, strike: Option<Decimal>, bid: Decimal, held_secs: i64, secs_to_close: i64) -> CrossExit {
+    // No price or no strike is not a cross: an outage must never sell.
+    let Some(strike) = strike.filter(|k| *k > Decimal::ZERO) else { return CrossExit::Hold };
+    if oracle <= Decimal::ZERO { return CrossExit::Hold; }
+    let crossed = match side { Fav::Yes => oracle < strike, Fav::No => oracle > strike };
+    if !crossed { return CrossExit::Hold; }
+    if held_secs < EXIT_MIN_HELD_SECS { return CrossExit::CrossedHeld("just bought"); }
+    if secs_to_close <= EXIT_MIN_SECS_TO_CLOSE { return CrossExit::CrossedHeld("too close to the close to sell"); }
+    if bid > EXIT_MAX_BID { return CrossExit::CrossedHeld("the bid is still above 0.90"); }
+    if bid < EXIT_MIN_BID { return CrossExit::CrossedHeld("the bid is under 0.50"); }
+    CrossExit::Sell
+}
+
+/// Markets a cross exit has signalled on, by [`run_key`]: not bought again, or a
+/// price swinging across the strike would be bought and sold in turns.
+fn exited() -> &'static Mutex<HashMap<String, DateTime<Utc>>> {
+    static X: OnceLock<Mutex<HashMap<String, DateTime<Utc>>>> = OnceLock::new();
+    X.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn paths() -> &'static Mutex<HashMap<String, OraclePath>> {
     static P: OnceLock<Mutex<HashMap<String, OraclePath>>> = OnceLock::new();
     P.get_or_init(|| Mutex::new(HashMap::new()))
@@ -270,6 +320,15 @@ fn paths() -> &'static Mutex<HashMap<String, OraclePath>> {
 pub fn order_shares(contracts: Decimal, whole: bool, min_shares: Decimal) -> Option<Decimal> {
     let s = if whole { contracts.floor() } else { contracts };
     (s > Decimal::ZERO && s >= min_shares).then_some(s)
+}
+
+/// The sale's limit. On Kalshi and Polymarket US, the floor itself: the order
+/// still fills at the best bids there are, and a book falling while it is sent
+/// trades down to the floor instead of killing it. A simulated sale books its
+/// limit, and Polymarket International's loop takes its own tick off the price
+/// and reads it as the bid it was marked at, so there it is the bid.
+fn exit_limit(bid: Decimal, ghost: bool, intl: bool) -> Decimal {
+    if ghost || intl { bid } else { EXIT_MIN_BID }
 }
 
 /// Why the squadron has no 15-minute market to trade, in the operator's words.
@@ -336,8 +395,13 @@ impl Strategy for SniperStrategy {
                 if pos.get(&PositionKey::new(&ctx.squadron_id, STRATEGY_NAME, tok.clone()))
                     .is_some_and(|p| p.shares > Decimal::ZERO)
                 {
-                    note(format!("holding {} to settlement", market.market_name));
-                    idle("holding this market to settlement");
+                    if dc.sniper_exit_on_cross {
+                        note(format!("holding {}, sells if the price crosses the strike", market.market_name));
+                        idle("holding this market");
+                    } else {
+                        note(format!("holding {} to settlement", market.market_name));
+                        idle("holding this market to settlement");
+                    }
                     return Ok(StrategySignal::NoSignal);
                 }
             }
@@ -347,6 +411,12 @@ impl Strategy for SniperStrategy {
                 .map(|(_, p)| p.shares * p.avg_entry)
                 .sum::<Decimal>()
         };
+
+        let key = run_key(&ctx.squadron_id, market.yes_token.as_str());
+        if exited().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key) {
+            idle("already sold this market after the price crossed the strike");
+            return Ok(StrategySignal::NoSignal);
+        }
 
         let Some(close) = market.market_close_time else {
             idle("market has no close time");
@@ -365,7 +435,6 @@ impl Strategy for SniperStrategy {
             Fav::Yes => (market.yes_token.clone(), snap.yes_bid, snap.yes_ask, snap.yes_ask_depth, market.yes_fee_bps),
             Fav::No => (market.no_token.clone(), snap.no_bid, snap.no_ask, snap.no_ask_depth, market.no_fee_bps),
         };
-        let key = run_key(&ctx.squadron_id, market.yes_token.as_str());
         let held = observe(&key, side, bid > Decimal::ZERO && bid >= dc.sniper_hold_floor, now);
 
         if t <= 0 {
@@ -470,10 +539,60 @@ impl Strategy for SniperStrategy {
         })
     }
 
-    /// Held to settlement: no exit order. At these prices a stop would mostly
-    /// sell noise (a replay of the scripted sniper's paper stops cost more than
-    /// they saved), and the venue settles the position.
-    async fn evaluate_exit(&self, _ctx: &StrategyContext) -> Result<StrategySignal> {
+    /// Held to settlement, unless the cross exit is on. It watches a position
+    /// even after the viper is switched off: that stops new buys, not the
+    /// protection on what is already held.
+    async fn evaluate_exit(&self, full: &StrategyContext) -> Result<StrategySignal> {
+        let dc = &full.dynamic_config;
+        if !dc.sniper_exit_on_cross { return Ok(StrategySignal::NoSignal); }
+        let Some(ctx) = full.view(MarketRole::UltraShort) else { return Ok(StrategySignal::NoSignal) };
+        let (market, snap) = (&ctx.market, &ctx.snapshot);
+        let now = Utc::now();
+        let Some(close) = market.market_close_time else { return Ok(StrategySignal::NoSignal) };
+        // A book or a price that stopped moving says nothing about a cross.
+        if !ctx.has_price_feed || (now - snap.timestamp).num_seconds() > MAX_SNAPSHOT_AGE_SECS {
+            return Ok(StrategySignal::NoSignal);
+        }
+        for (side, token, bid, fee_bps) in [
+            (Fav::Yes, &market.yes_token, snap.yes_bid, market.yes_fee_bps),
+            (Fav::No, &market.no_token, snap.no_bid, market.no_fee_bps),
+        ] {
+            let Some((shares, opened_at)) = ctx.positions.lock().await
+                .get(&PositionKey::new(&ctx.squadron_id, STRATEGY_NAME, token.clone()))
+                .filter(|p| p.shares > Decimal::ZERO).map(|p| (p.shares, p.opened_at)) else { continue };
+            let secs_to_close = (close - now).num_seconds();
+            match cross_exit(side, snap.oracle_price, market.strike_price, bid, (now - opened_at).num_seconds(), secs_to_close) {
+                CrossExit::Hold => {}
+                CrossExit::CrossedHeld(why) => {
+                    crate::helpers::viper_status::report_detail(&full.crypto_filter, STRATEGY_NAME, Some(format!(
+                        "holding {}: the price crossed the strike, not sold: {why}", market.market_name)));
+                }
+                CrossExit::Sell => {
+                    {
+                        let mut x = exited().lock().unwrap_or_else(|e| e.into_inner());
+                        x.retain(|_, t| (now - *t).num_seconds() <= RUN_PRUNE_SECS);
+                        x.insert(run_key(&ctx.squadron_id, market.yes_token.as_str()), now);
+                    }
+                    return Ok(StrategySignal::Exit {
+                        params: OrderParams {
+                            token_id: token.clone(),
+                            price: exit_limit(bid, dc.ghost_mode, crate::venues::venue_name() == "intl_clob"),
+                            shares,
+                            fee_bps: fee_bps as u16,
+                            is_neg_risk: market.is_neg_risk,
+                            market_name: market.market_name.clone(),
+                            condition_id: market.condition_id.clone(),
+                            order_type: TimeInForce::Fak,
+                            post_only: false,
+                            ghost_mode: dc.ghost_mode,
+                        },
+                        reason: format!("price crossed the strike: {} vs {}, {} bid {bid}, {secs_to_close}s to close",
+                            snap.oracle_price.round_dp(6).normalize(), market.strike_price.unwrap_or_default().normalize(), side.label()),
+                        exit_pair: false,
+                    });
+                }
+            }
+        }
         Ok(StrategySignal::NoSignal)
     }
 
@@ -482,13 +601,12 @@ impl Strategy for SniperStrategy {
     fn venue(&self) -> &'static str { "Ultra-short" }
     fn market_role(&self) -> MarketRole { MarketRole::UltraShort }
     fn max_exposure(&self) -> Decimal { crate::config::SNIPER_MAX_EXPOSURE_USDC }
-    fn risk_model(&self) -> &'static str { "Hold to settlement (whole stake at risk)" }
+    fn risk_model(&self) -> &'static str { "Hold to settlement (whole stake at risk); optional exit on a strike cross" }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal_macros::dec;
 
     fn at(s: i64) -> DateTime<Utc> { DateTime::from_timestamp(1_800_000_000 + s, 0).unwrap() }
 
@@ -705,6 +823,115 @@ mod tests {
         assert!(!bought && why.contains("is under the 2.25 minimum"), "{why}");
         let (bought, why) = run(dec!(2.25), false, "z-cold").await;
         assert!(!bought && why.contains(WARMING_UP), "{why}");
+    }
+
+    #[test]
+    fn a_cross_sells_only_while_the_bid_is_worth_taking() {
+        let k = Some(dec!(50000));
+        let (under, over) = (dec!(49990), dec!(50010));
+        // Each side loses on its own side of the strike.
+        assert_eq!(cross_exit(Fav::Yes, under, k, dec!(0.70), 60, 90), CrossExit::Sell);
+        assert_eq!(cross_exit(Fav::No, over, k, dec!(0.70), 60, 90), CrossExit::Sell);
+        assert_eq!(cross_exit(Fav::Yes, over, k, dec!(0.70), 60, 90), CrossExit::Hold);
+        assert_eq!(cross_exit(Fav::No, under, k, dec!(0.70), 60, 90), CrossExit::Hold);
+        assert_eq!(cross_exit(Fav::Yes, dec!(50000), k, dec!(0.70), 60, 90), CrossExit::Hold, "at the strike is not across it");
+        // The bid band, inclusive at both ends.
+        assert_eq!(cross_exit(Fav::Yes, under, k, dec!(0.90), 60, 90), CrossExit::Sell);
+        assert_eq!(cross_exit(Fav::Yes, under, k, dec!(0.50), 60, 90), CrossExit::Sell);
+        for bid in [dec!(0.901), dec!(0.499), dec!(0)] {
+            assert!(matches!(cross_exit(Fav::Yes, under, k, bid, 60, 90), CrossExit::CrossedHeld(_)), "{bid}");
+        }
+        // Just bought, and the last seconds.
+        assert!(matches!(cross_exit(Fav::Yes, under, k, dec!(0.70), 4, 90), CrossExit::CrossedHeld(_)));
+        assert_eq!(cross_exit(Fav::Yes, under, k, dec!(0.70), 5, 21), CrossExit::Sell);
+        assert!(matches!(cross_exit(Fav::Yes, under, k, dec!(0.70), 60, 20), CrossExit::CrossedHeld(_)));
+        // A missing price or strike never sells.
+        assert_eq!(cross_exit(Fav::Yes, dec!(0), k, dec!(0.70), 60, 90), CrossExit::Hold);
+        assert_eq!(cross_exit(Fav::No, over, None, dec!(0.70), 60, 90), CrossExit::Hold);
+        assert_eq!(cross_exit(Fav::No, over, Some(dec!(0)), dec!(0.70), 60, 90), CrossExit::Hold);
+    }
+
+    #[test]
+    fn a_live_sale_may_fill_down_to_the_floor() {
+        assert_eq!(exit_limit(dec!(0.72), false, false), EXIT_MIN_BID);
+        assert_eq!(exit_limit(dec!(0.72), false, true), dec!(0.72), "the loop there takes its own tick off");
+        assert_eq!(exit_limit(dec!(0.72), true, false), dec!(0.72), "a simulated sale fills at its limit");
+    }
+
+    /// Through `evaluate_exit` and back through `evaluate_entry`.
+    #[tokio::test]
+    async fn the_cross_exit_sells_a_real_position_once_and_only_when_on() {
+        use crate::helpers::dynamic_config::DynamicConfig;
+        use crate::state::{MarketConfig, MarketSnapshot, Position, PositionMap};
+        use crate::venues::core::MarketId;
+        use std::sync::Arc;
+        let ctx = |tag: &str, on: bool, enabled: bool, oracle: Decimal, no_bid: Decimal, age: i64, held: bool| {
+            let now = Utc::now();
+            let mut dc = DynamicConfig::default();
+            dc.ghost_mode = false;
+            dc.sniper_enabled = enabled;
+            dc.sniper_exit_on_cross = on;
+            dc.sniper_hold_secs = 0;
+            let market = MarketConfig {
+                yes_token: MarketId::new(format!("{tag}-y")), no_token: MarketId::new(format!("{tag}-n")),
+                market_name: tag.into(), strike_price: Some(dec!(50000)), window_secs: Some(900),
+                market_close_time: Some(now + chrono::Duration::seconds(100)),
+                is_neg_risk: false, condition_id: "cid".into(), yes_fee_bps: 0, no_fee_bps: 0,
+            };
+            let zero = Decimal::ZERO;
+            let snap = MarketSnapshot {
+                yes_bid: Decimal::ONE - no_bid - dec!(0.01), yes_bid_depth: dec!(100), yes_ask: Decimal::ONE - no_bid, yes_ask_depth: dec!(100),
+                no_bid, no_bid_depth: dec!(100), no_ask: no_bid + dec!(0.01), no_ask_depth: dec!(100),
+                yes_bid_depth_total: dec!(100), yes_ask_depth_total: dec!(100),
+                no_bid_depth_total: dec!(100), no_ask_depth_total: dec!(100),
+                oracle_price: oracle,
+                velocity: zero, velocity_1s: zero, acceleration: zero, funding_rate: zero,
+                oracle_drift_60m: zero, oracle_drift_10m: zero, hist_vol: zero,
+                institutional_pulse: zero, tide_coherence: zero, tradfi_velocity: zero, macro_coherence: zero,
+                vix_proxy: zero, vix_velocity: zero, oi_delta_pct: zero, cvd_ratio: zero,
+                secs_to_expiry: 100, timestamp: now - chrono::Duration::seconds(age),
+            };
+            let mut pos = PositionMap::new();
+            if held {
+                pos.insert(PositionKey::new(tag, STRATEGY_NAME, market.no_token.clone()), Position {
+                    shares: dec!(20), avg_entry: dec!(0.98), opened_at: now - chrono::Duration::seconds(60), close_time: None,
+                    market_name: tag.into(), pair_token_id: market.yes_token.clone(), fill_confirmed_at: Some(now),
+                    paired_leg_token_id: None, entry_fee: dec!(0.03),
+                });
+            }
+            StrategyContext {
+                market_class: Some("crypto".into()), has_price_feed: true, squadron_id: tag.into(),
+                market: market.clone(), snapshot: snap.clone(),
+                positions: Arc::new(tokio::sync::Mutex::new(pos)),
+                session_pnl: dec!(0), starting_collateral: dec!(100), available_collateral: dec!(100),
+                crypto_filter: tag.into(), market_started_at: now,
+                maker_market: None, maker_snapshot: None,
+                ultra_market: Some(market), ultra_snapshot: Some(snap),
+                dynamic_config: Arc::new(dc), arb_market_lockouts: None, sports: None,
+            }
+        };
+        let s = SniperStrategy::new();
+        let sells = |c: StrategyContext| async move {
+            !matches!(SniperStrategy::new().evaluate_exit(&c).await.unwrap(), StrategySignal::NoSignal)
+        };
+        let over = dec!(50020);
+        assert!(!sells(ctx("x-off", false, true, over, dec!(0.70), 0, true)).await, "off holds to settlement");
+        assert!(!sells(ctx("x-ours", true, true, dec!(49980), dec!(0.70), 0, true)).await, "still on our side");
+        assert!(!sells(ctx("x-stale", true, true, over, dec!(0.70), 11, true)).await, "a stale book is not a cross");
+        assert!(!sells(ctx("x-flat", true, true, over, dec!(0.70), 0, false)).await, "nothing held");
+        assert!(sells(ctx("x-disabled", true, false, over, dec!(0.70), 0, true)).await, "a held position keeps its protection when the viper is switched off");
+
+        let StrategySignal::Exit { params, reason, exit_pair } = s.evaluate_exit(&ctx("x-on", true, true, over, dec!(0.70), 0, true)).await.unwrap()
+            else { panic!("expected a sale") };
+        assert_eq!((params.token_id.as_str(), params.shares, params.order_type, exit_pair), ("x-on-n", dec!(20), TimeInForce::Fak, false));
+        assert!(reason.contains("crossed the strike") && reason.contains("no bid 0.70"), "{reason}");
+        // Sold: the same market is left alone even when the favorite is back.
+        let why = |tag: &'static str| crate::helpers::viper_status::snapshot(Some(tag)).into_iter()
+            .find(|v| v.strategy == STRATEGY_NAME).and_then(|v| v.last_reason).unwrap_or_default();
+        assert!(matches!(s.evaluate_entry(&ctx("x-on", true, true, dec!(49000), dec!(0.97), 0, false)).await.unwrap(), StrategySignal::NoSignal));
+        assert!(why("x-on").contains("already sold this market"), "{}", why("x-on"));
+        assert!(matches!(s.evaluate_entry(&ctx("x-new", true, true, dec!(49000), dec!(0.97), 0, false)).await.unwrap(), StrategySignal::Entry { .. }),
+            "another market still buys: {}", why("x-new"));
     }
 
     #[test]

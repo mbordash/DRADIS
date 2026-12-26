@@ -1730,7 +1730,7 @@ pub struct DynamicConfig {
     #[serde(default = "default_anchor_exit_fair_edge")]
     pub anchor_exit_fair_edge: Decimal,
 
-    // ── [E132] Closing Sniper (15-minute crypto, hold to settlement) ──────────
+    // ── [E132] Closing Sniper (15-minute crypto, hold to settlement by default) 
     // See `vipers::sniper_impl` and `config::ENABLE_SNIPER_TRADING`.
     /// Off when a stored row predates the viper; on in a fresh install's defaults.
     #[serde(default)]
@@ -1756,6 +1756,10 @@ pub struct DynamicConfig {
     /// minutes' volatility instead of the last hour's alone.
     #[serde(default)]
     pub sniper_z_recent_vol: bool,
+    /// Sell when the oracle crosses the strike against the position; off holds
+    /// every position to settlement.
+    #[serde(default)]
+    pub sniper_exit_on_cross: bool,
 
     // ── Helm: the operator's own position ───────────────────────────────────
     /// Kill switch for the path that spends: off freezes every Helm squadron at
@@ -2208,6 +2212,7 @@ impl Default for DynamicConfig {
             sniper_window_secs: crate::venues::SNIPER_WINDOW_SECS,
             sniper_min_z: Decimal::ZERO,
             sniper_z_recent_vol: false,
+            sniper_exit_on_cross: false,
             helm_enabled: config::HELM_ENABLED,
             helm_live_enabled: config::HELM_LIVE_ENABLED,
             custom_vipers: Default::default(),
@@ -4090,7 +4095,7 @@ mod tests {
             "anchor_exit_enabled", "anchor_take_profit_pct", "anchor_exit_fair_edge",
             "sniper_enabled", "sniper_contracts", "sniper_max_exposure_usdc", "sniper_min_ask",
             "sniper_max_ask", "sniper_hold_floor", "sniper_hold_secs", "sniper_window_secs",
-            "sniper_min_z", "sniper_z_recent_vol",
+            "sniper_min_z", "sniper_z_recent_vol", "sniper_exit_on_cross",
             "helm_enabled", "helm_live_enabled", "helm_max_exposure_usdc",
             "helm_max_open_intents", "helm_entry_window_secs", "helm_min_secs_to_close",
             "helm_fee_verdict_enforce", "helm_fee_max_ratio", "helm_fee_max_notional_pct",
@@ -4127,6 +4132,7 @@ mod tests {
         assert_eq!(cfg.sniper_window_secs, crate::venues::SNIPER_WINDOW_SECS);
         assert_eq!(cfg.sniper_hold_secs, crate::venues::SNIPER_HOLD_SECS);
         assert!(cfg.sniper_min_z.is_zero() && !cfg.sniper_z_recent_vol, "an old row must not gain a floor");
+        assert!(!cfg.sniper_exit_on_cross, "an old row must not gain an exit");
         assert_eq!(cfg.momentum_resting_tp_enabled, config::MOMENTUM_RESTING_TP_ENABLED);
         assert_eq!(cfg.momentum_max_break_even_win_rate, config::MOMENTUM_MAX_BREAK_EVEN_WIN_RATE);
         assert_eq!(cfg.momentum_break_even_gate_enforce, config::MOMENTUM_BREAK_EVEN_GATE_ENFORCE);

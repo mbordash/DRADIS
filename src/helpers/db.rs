@@ -5391,10 +5391,11 @@ pub async fn close_stale_ghost_positions(pool: &SqlitePool, current_session_id: 
 }
 
 /// [E132] Simulated holds that need no manager across a restart: a viper that
-/// places no exit order only waits for its market to settle, so its row is
+/// holds to settlement only waits for its market to resolve, so its row is
 /// scored by the closed-hold sweep (`ghost_settlement::settle_closed_ghost_holds`)
 /// rather than dropped. Anchor is not here: it books its own settlements from
-/// its ledger and the sweep skips it.
+/// its ledger and the sweep skips it. The Closing Sniper's optional cross exit
+/// does not watch such a row: it is not in the running session's positions.
 pub const RESTART_SETTLED_GHOST_STRATEGIES: &[&str] = &[crate::vipers::sniper_impl::STRATEGY_NAME];
 /// A hold older than this at startup is not adopted: a 15-minute market has long
 /// resolved by then, and a row that old is more likely a leak than a hold.

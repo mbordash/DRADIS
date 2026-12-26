@@ -130,6 +130,8 @@ NON_PROFILE_FIELDS = {
     "entry_cutoff_secs", "sniper_enabled", "sniper_window_secs", "sniper_hold_secs",
     # [E135] its strike distance floor, off by default and the operator's own.
     "sniper_min_z", "sniper_z_recent_vol",
+    # Its cross exit, off by default and likewise the operator's own.
+    "sniper_exit_on_cross",
     # [E130] research recording, the operator's own choice.
     "book_tape_enabled", "book_tape_retention_days",
 }
