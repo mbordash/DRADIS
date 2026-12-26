@@ -105,7 +105,7 @@ use rust_decimal::Decimal;
 use tracing::{debug, info, warn};
 
 use crate::config;
-use crate::helpers::db::{ANCHOR_LANE_CONTROL, ANCHOR_LANE_ENTRY, ANCHOR_LANE_FAVORED, ANCHOR_LANE_FAVORED_CTRL};
+use crate::helpers::db::{ANCHOR_LANE_CONTROL, ANCHOR_LANE_ENTRY, ANCHOR_LANE_FAVORED, ANCHOR_LANE_FAVORED_CTRL, ANCHOR_LANE_SNAPSHOT};
 use crate::helpers::dynamic_config::DynamicConfig;
 use crate::helpers::volatility::norm_cdf;
 use crate::orchestrator::strategy::{Strategy, StrategyContext};
@@ -592,6 +592,17 @@ pub const FAVORED_MAX_SECS_TO_CLOSE: i64 = 1800;
 /// Whether `secs_left` is inside the favored lane's own window.
 pub fn favored_window(secs_left: i64) -> bool {
     (FAVORED_MIN_SECS_TO_CLOSE..=FAVORED_MAX_SECS_TO_CLOSE).contains(&secs_left)
+}
+
+/// [E142] The snapshot lane's window, fixed for the test it was registered for
+/// and separate from the squadron's entry window. It sits inside the favored
+/// window, so the early "outside the entry window" refusal never hides it.
+pub const SNAPSHOT_MIN_SECS_TO_CLOSE: i64 = 1200;
+pub const SNAPSHOT_MAX_SECS_TO_CLOSE: i64 = 1800;
+
+/// Whether `secs_left` is inside the snapshot lane's window.
+pub fn snapshot_window(secs_left: i64) -> bool {
+    (SNAPSHOT_MIN_SECS_TO_CLOSE..=SNAPSHOT_MAX_SECS_TO_CLOSE).contains(&secs_left)
 }
 
 /// The favored lane's candidate and its complement: `(favored, other)`, the
@@ -1234,6 +1245,11 @@ impl AnchorStrategy {
                 }).collect();
                 *peaks = rebuilt;
             }
+            // Lanes can hold rows on the same token, and one answer settles them
+            // all: read the resolutions once for the pass, and forget each at
+            // its first use (a payout still pending puts its own back).
+            let resolutions = lock(&g.shadow_resolved).clone();
+            let mut consumed: HashSet<String> = HashSet::new();
             for row in rows {
                 // A holding sold before its close (this viper's exit, a Close
                 // Now, a stand-down flatten) is scored from the trade list and
@@ -1261,7 +1277,7 @@ impl AnchorStrategy {
                     }
                 }
                 if now_s < row.close_s { continue; }
-                let resolved = lock(&g.shadow_resolved).get(&row.token_id).copied();
+                let resolved = resolutions.get(&row.token_id).copied();
                 let Some(px) = resolved else {
                     // Through the venue's installed resolver, spawned: a venue
                     // call may take seconds and the patrol tick is waiting.
@@ -1296,7 +1312,9 @@ impl AnchorStrategy {
                     }
                     continue;
                 };
-                lock(&g.shadow_resolved).remove(&row.token_id);
+                if consumed.insert(row.token_id.clone()) {
+                    lock(&g.shadow_resolved).remove(&row.token_id);
+                }
                 // Book and close in one spawned task, so the 500 ms strategy
                 // timeout cannot drop the ledger row between the two writes.
                 let (pool_c, asset_c, positions_c, class_c) = (pool.clone(), asset.clone(), ctx.positions.clone(), ctx.market_class.clone());
@@ -1311,7 +1329,10 @@ impl AnchorStrategy {
                     };
                     let pnl = per_contract * row.shares;
                     if row.lane != ANCHOR_LANE_ENTRY {
-                        if crate::helpers::db::anchor_shadow_close(&pool_c, row.id, px, "settlement", pnl).await {
+                        // A snapshot is outcome minus mid, not a return: no result line.
+                        if crate::helpers::db::anchor_shadow_close(&pool_c, row.id, px, "settlement", pnl).await
+                            && row.lane != ANCHOR_LANE_SNAPSHOT
+                        {
                             info!("⚓ Anchor {} lane settled [{}] {} at ${:.3}, resolved ${:.2}: {:+.2}c per contract (never taken)",
                                   row.lane, row.market, row.side, row.entry_price, px, per_contract * 100.0);
                         }
@@ -1387,6 +1408,9 @@ impl AnchorStrategy {
             let control = if f.closed == 0 { control } else {
                 format!("{control} | favored: {} settled, {:+.1}c vs complement ({}) {:+.1}c", f.closed, 100.0 * f.net_per_contract, fc.closed, 100.0 * fc.net_per_contract)
             };
+            // [E142] A count and no result: the lane is read once, at its size.
+            let n = crate::helpers::db::anchor_shadow_summary(&pool, &asset, ANCHOR_LANE_SNAPSHOT).await.closed;
+            let control = if n == 0 { control } else { format!("{control} | snapshots: {n} settled") };
             let mode = if ctx.dynamic_config.ghost_mode { "simulated" } else { "live" };
             let line = if s.closed == 0 {
                 format!("{mode}: {} open, none settled yet{control}", s.open)
@@ -1563,6 +1587,30 @@ impl Strategy for AnchorStrategy {
                                   market.market_name, side, p.ask, p.fair, r.z);
                         }
                     }
+                }
+            }
+        }
+
+        // [E142] The snapshot lane: the model's reading once per market, at the
+        // first tick in its window with a readable anchor and a two-sided book,
+        // whatever it says. The other lanes record only what passes their gates,
+        // so none of them can answer whether fair adds anything to the mid.
+        // Before the vol cap and the entry window, and it never trades.
+        // Marked held first and written off the tick: a slow or failing database
+        // never holds up an entry or an exit, and the sweep, which rebuilds
+        // `held` from the ledger, lets a write that failed be tried again.
+        if snapshot_window(secs_left) {
+            if let (Some(mid_yes), Some(yes_ask), Some(no_ask)) = (Self::yes_mid(&ctx.snapshot), yes.ask, no.ask) {
+                if lock(&g.held).insert(held_key(ANCHOR_LANE_SNAPSHOT, &market_key, "YES")) {
+                    let row = crate::helpers::db::AnchorSnapshot {
+                        asset: asset.clone(), squadron_id: ctx.squadron_id.clone(), market_key: market_key.clone(),
+                        condition_id: market.condition_id.clone(), yes_token: market.yes_token.as_str().to_string(),
+                        market: market.market_name.clone(), close_s, mid_yes, yes_ask, no_ask,
+                        fair_yes: r.fair_yes, anchor_basis: anchor.basis, sigma, z: r.z, secs_left, spot, strike,
+                        yes_ask_depth: yes.ask_depth, basis_spread: anchor.spread, spot_range, drift_60m, drift_10m,
+                    };
+                    let pool_c = pool.clone();
+                    tokio::spawn(async move { crate::helpers::db::anchor_snapshot_open(&pool_c, &row).await });
                 }
             }
         }
@@ -2283,6 +2331,185 @@ mod tests {
         let none = SideQuote { ask: None, ask_depth: 0.0, obi: -1.0 };
         let (_, other) = favored_side(r, 900, q(0.70, 50.0), none, fee).expect("favored without a complement");
         assert!(other.is_none());
+    }
+
+    /// The snapshot window is inside the favored one, which is what lets it past
+    /// the early entry-window refusal on any operator setting.
+    #[test]
+    fn the_snapshot_window_is_inside_the_favored_window() {
+        assert!(snapshot_window(1200) && snapshot_window(1800) && !snapshot_window(1199) && !snapshot_window(1801));
+        assert!(favored_window(SNAPSHOT_MIN_SECS_TO_CLOSE) && favored_window(SNAPSHOT_MAX_SECS_TO_CLOSE));
+    }
+
+    /// A snapshot row stores the reading as taken, settles to outcome minus mid,
+    /// and never counts as money at risk or in the entry lane's record.
+    #[tokio::test]
+    async fn a_snapshot_row_is_a_reading_and_never_a_position() {
+        use sqlx::sqlite::SqlitePoolOptions;
+        use crate::helpers::db;
+        let p = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        db::init_schema(&p).await.unwrap();
+        db::run_migrations(&p).await;
+        let s = db::AnchorSnapshot {
+            asset: "btc".into(), squadron_id: "btc-open".into(), market_key: "mk".into(), condition_id: "cid".into(), yes_token: "tok-yes".into(),
+            market: "m".into(), close_s: 99, mid_yes: 0.45, yes_ask: 0.46, no_ask: 0.56, fair_yes: 0.52,
+            anchor_basis: -4.0, sigma: 4.0e-5, z: 0.05, secs_left: 1790, spot: 49_000.0, strike: 49_010.0,
+            yes_ask_depth: 120.0, basis_spread: 3.0, spot_range: None, drift_60m: Some(-31.0), drift_10m: Some(1.5),
+        };
+        assert!(db::anchor_snapshot_open(&p, &s).await);
+        // A second squadron, or a tick canceled after its write, adds nothing.
+        assert!(db::anchor_snapshot_open(&p, &db::AnchorSnapshot { squadron_id: "btc-2".into(), mid_yes: 0.9, ..s.clone() }).await);
+        let rows = db::anchor_shadow_open_rows(&p, "btc").await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!((r.lane.as_str(), r.market_key.as_str(), r.condition_id.as_str(), r.token_id.as_str(), r.market.as_str(), r.side.as_str()),
+                   (db::ANCHOR_LANE_SNAPSHOT, "mk", "cid", "tok-yes", "m", "YES"));
+        assert_eq!((r.close_s, r.entry_price, r.shares, r.entry_fee, r.ghost), (99, 0.45, 1.0, 0.0, None));
+        // Every bound column, so a transposed pair of binds cannot pass.
+        let got: (f64, f64, f64, f64, i64, f64, f64, f64, f64) = sqlx::query_as(
+            "SELECT fair, anchor_basis, sigma, z, secs_left, spot, strike, ask_depth, basis_spread FROM anchor_shadow")
+            .fetch_one(&p).await.unwrap();
+        assert_eq!(got, (0.52, -4.0, 4.0e-5, 0.05, 1790, 49_000.0, 49_010.0, 120.0, 3.0));
+        let got: (Option<f64>, Option<f64>, Option<f64>, f64, f64) = sqlx::query_as(
+            "SELECT spot_range, drift_60m, drift_10m, yes_ask, no_ask FROM anchor_shadow").fetch_one(&p).await.unwrap();
+        assert_eq!(got, (None, Some(-31.0), Some(1.5), 0.46, 0.56));
+        assert_eq!(db::anchor_shadow_open_notional(&p, "btc").await, 0.0, "not at risk");
+        assert!(db::anchor_shadow_close(&p, r.id, 1.0, "settlement", 1.0 - r.entry_price - r.entry_fee).await);
+        assert_eq!(db::anchor_shadow_summary(&p, "btc", db::ANCHOR_LANE_ENTRY).await, db::AnchorLaneSummary::default());
+        let n = db::anchor_shadow_summary(&p, "btc", db::ANCHOR_LANE_SNAPSHOT).await;
+        assert_eq!((n.closed, n.open), (1, 0));
+        assert!((n.net_usd - 0.55).abs() < 1e-12);
+    }
+
+    /// A context on an hourly market 1500 s from its close, with a warm vol
+    /// sampler and a readable anchor for `asset`.
+    fn ready_ctx(asset: &str, secs: i64, no_ask: Decimal) -> StrategyContext {
+        use crate::state::{MarketConfig, MarketSnapshot, PositionMap};
+        use rust_decimal_macros::dec;
+        use std::sync::Arc;
+        let now = Utc::now();
+        let now_s = now.timestamp();
+        let g = globals(asset);
+        *lock(&g.sigma) = (0..=300).map(|i| (now_s - (300 - i) * 5, if i % 2 == 0 { 50_000.0 } else { 50_010.0 })).collect();
+        let sigma = sigma_from_samples(&lock(&g.sigma), SIGMA_MIN_RETURNS);
+        assert!(sigma.unwrap() * ANNUALIZE > 0.35, "a tape above the default regime cap");
+        *lock(&g.sigma_cache) = (sigma, 300);
+        let market = MarketConfig {
+            yes_token: MarketId::new(format!("{asset}-y")), no_token: MarketId::new(format!("{asset}-n")),
+            market_name: asset.into(), strike_price: Some(dec!(50000)), window_secs: Some(3600),
+            market_close_time: Some(now + chrono::Duration::seconds(secs)),
+            is_neg_risk: false, condition_id: format!("{asset}-cid"), yes_fee_bps: 0, no_fee_bps: 0,
+        };
+        let samples: VecDeque<_> = (0..60).rev().map(|i| (now_s - 60 - i * 5, 0.0)).collect();
+        let read = anchor_from(&samples, now_s, 60, 600, 20, 200);
+        assert!(read.is_some());
+        lock(&g.anchors).insert(crate::vipers::gboost_planb::market_key(&market), AnchorState {
+            samples, last_sample_at: now_s + 60, touched_at: now_s, last_read: read, last_read_at: now_s + 60,
+            announced: true, last_good_basis: Some(0.0),
+        });
+        let zero = Decimal::ZERO;
+        let snapshot = MarketSnapshot {
+            yes_bid: dec!(0.48), yes_bid_depth: dec!(100), yes_ask: dec!(0.50), yes_ask_depth: dec!(100),
+            no_bid: dec!(0.50), no_bid_depth: dec!(100), no_ask, no_ask_depth: dec!(100),
+            yes_bid_depth_total: dec!(100), yes_ask_depth_total: dec!(100),
+            no_bid_depth_total: dec!(100), no_ask_depth_total: dec!(100),
+            oracle_price: dec!(50005),
+            velocity: zero, velocity_1s: zero, acceleration: zero, funding_rate: zero,
+            oracle_drift_60m: zero, oracle_drift_10m: zero, hist_vol: zero,
+            institutional_pulse: zero, tide_coherence: zero, tradfi_velocity: zero, macro_coherence: zero,
+            vix_proxy: zero, vix_velocity: zero, oi_delta_pct: zero, cvd_ratio: zero,
+            secs_to_expiry: secs, timestamp: now,
+        };
+        let mut dc = DynamicConfig::default();
+        dc.ghost_mode = true;
+        dc.anchor_enabled = true;
+        dc.anchor_max_vol_annualized = dec!(0.35);
+        // An operator window that shuts out the whole lane.
+        dc.anchor_max_secs_to_close = 400;
+        dc.anchor_min_secs_to_close = 300;
+        StrategyContext {
+            market_class: Some("crypto".into()), has_price_feed: true, squadron_id: format!("{asset}-open"),
+            market, snapshot, positions: Arc::new(tokio::sync::Mutex::new(PositionMap::new())),
+            session_pnl: zero, starting_collateral: dec!(100), available_collateral: dec!(100),
+            crypto_filter: asset.into(), market_started_at: now, maker_market: None, maker_snapshot: None,
+            ultra_market: None, ultra_snapshot: None, dynamic_config: Arc::new(dc), arb_market_lockouts: None, sports: None,
+        }
+    }
+
+    async fn ledger_pool(asset: &str) -> sqlx::SqlitePool {
+        let p = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        crate::helpers::db::init_schema(&p).await.unwrap();
+        crate::helpers::db::run_migrations(&p).await;
+        crate::helpers::db::install_test_pool(asset, p.clone());
+        p
+    }
+
+    /// `(lane, closed)` of every ledger row, once `done` accepts them or two
+    /// seconds have passed: the writes are spawned.
+    async fn lanes_when(p: &sqlx::SqlitePool, done: impl Fn(&[(String, bool)]) -> bool) -> Vec<(String, bool)> {
+        let mut rows = Vec::new();
+        for _ in 0..100 {
+            rows = sqlx::query_as("SELECT lane, closed_at IS NOT NULL FROM anchor_shadow ORDER BY id").fetch_all(p).await.unwrap();
+            if done(&rows) { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        rows
+    }
+
+    /// Through `evaluate_entry`: one row per market over the regime cap and
+    /// outside the operator's entry window, still one after the sweep rebuilds
+    /// `held`, and none without a NO ask or outside the lane's window.
+    #[tokio::test]
+    async fn the_snapshot_lane_records_once_whatever_the_gates_say() {
+        use rust_decimal_macros::dec;
+        let v = AnchorStrategy::new();
+        let p = ledger_pool("snapa").await;
+        let c = ready_ctx("snapa", 1500, dec!(0.52));
+        for _ in 0..3 {
+            assert!(matches!(v.evaluate_entry(&c).await.unwrap(), StrategySignal::NoSignal));
+        }
+        assert_eq!(lanes_when(&p, |r| !r.is_empty()).await, vec![("snapshot".to_string(), false)]);
+        lock(&globals("snapa").held).clear();
+        v.sweep_ledger(&c).await;
+        let key = held_key(ANCHOR_LANE_SNAPSHOT, &crate::vipers::gboost_planb::market_key(&c.market), "YES");
+        assert!(lock(&globals("snapa").held).contains(&key), "the sweep restores the mark");
+        assert_eq!(*lock(&globals("snapa").open_notional), 0.0);
+
+        for (asset, secs, no_ask) in [("snapb", 1500, dec!(1)), ("snapc", 1100, dec!(0.52)), ("snapd", 1900, dec!(0.52))] {
+            let p = ledger_pool(asset).await;
+            v.evaluate_entry(&ready_ctx(asset, secs, no_ask)).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(lanes_when(&p, |_| true).await.iter().all(|(l, _)| l != "snapshot"), "{asset}");
+        }
+    }
+
+    /// One answer settles every lane's row on a token in the same sweep, with
+    /// the entry booked once, so a snapshot never makes an entry wait.
+    #[tokio::test]
+    async fn one_resolution_settles_every_lane_on_the_token() {
+        use crate::helpers::db;
+        use rust_decimal_macros::dec;
+        let p = ledger_pool("snape").await;
+        let c = ready_ctx("snape", 1500, dec!(0.52));
+        assert!(db::anchor_snapshot_open(&p, &db::AnchorSnapshot {
+            asset: "snape".into(), squadron_id: "snape-open".into(), market_key: "old".into(), condition_id: "old".into(),
+            yes_token: "old-y".into(), market: "old".into(), close_s: Utc::now().timestamp() - 5, mid_yes: 0.45, yes_ask: 0.46, no_ask: 0.56,
+            fair_yes: 0.5, anchor_basis: 0.0, sigma: 4.0e-5, z: 0.0, secs_left: 1500, spot: 1.0, strike: 1.0,
+            yes_ask_depth: 1.0, basis_spread: 0.0, spot_range: None, drift_60m: None, drift_10m: None,
+        }).await);
+        for (lane, ghost) in [(ANCHOR_LANE_CONTROL, None), (ANCHOR_LANE_ENTRY, Some(true))] {
+            assert!(db::anchor_shadow_open(
+                &p, "snape", lane, "snape-open", "old", "old", "old-y", "old", "YES", Utc::now().timestamp() - 5, 0.30, 5.0, fee(0.30),
+                0.36, 0.0, 4.0e-5, 0.5, 1500, 1.0, 1.0, 20.0, ghost, None, None, None, None,
+            ).await);
+        }
+        lock(&globals("snape").shadow_resolved).insert("old-y".into(), 1.0);
+        AnchorStrategy::new().sweep_ledger(&c).await;
+        let rows = lanes_when(&p, |r| r.iter().all(|(_, closed)| *closed)).await;
+        assert_eq!(rows, ["snapshot", "control", "entry"].map(|l| (l.to_string(), true)).to_vec());
+        let booked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trades WHERE strategy = ?").bind(STRATEGY_NAME).fetch_one(&p).await.unwrap();
+        assert_eq!(booked, 1);
+        assert!(lock(&globals("snape").shadow_resolved).is_empty(), "forgotten once used");
     }
 
     /// An empty lane summarizes to zeros without an error: SUM over no rows is

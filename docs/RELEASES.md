@@ -10,6 +10,7 @@ version's release notes field; the detail below it is the full account.
 - **Polymarket International: the 15-minute market has its strike.** Vipers on that market now see the window's opening price, taken from Polymarket's published Chainlink start price. It appears some time after the open; until then the strike reads as unknown. **If you run a script there**, check it: `ctx.strike` used to be `()` for the whole window, so a script that waited on a strike never traded, and can now start to.
 - **Polymarket International: strikes come from Chainlink again.** Polymarket's servers repeat an answer for five minutes, so asking for a window's start price just after the open kept returning "not published yet", and the engine settled for the Binance price instead for most hours. It now gets a fresh answer each time.
 - **Polymarket International: the hourly strike arrives sooner.** The engine now starts asking when the hour opens, instead of up to 90 seconds later, so vipers that need a strike can start trading earlier in the hour.
+- **Anchor: snapshot record.** Once per hourly market, between 30 and 20 minutes before the close, Anchor records its fair value for YES beside the market's own mid, with no price, edge or volatility filter. It never trades and changes nothing the viper does; it exists to show whether the model knows anything the price does not. The viper card shows how many have settled.
 
 ## 2.2.1 (unreleased)
 

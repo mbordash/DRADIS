@@ -261,6 +261,12 @@ pub fn pool_for(asset: &str) -> Option<SqlitePool> {
     pools_map().lock().ok()?.get(&target).cloned()
 }
 
+/// Register a pool under an asset name so a test can drive code that looks it up.
+#[cfg(test)]
+pub(crate) fn install_test_pool(asset: &str, pool: SqlitePool) {
+    if let Ok(mut m) = pools_map().lock() { m.insert(asset.to_lowercase(), pool); }
+}
+
 /// Resolve a pool by optional asset name.
 ///
 /// * `Some(asset)` → look up the asset-specific pool.
@@ -1384,6 +1390,9 @@ pub const ANCHOR_LANE_CONTROL: &str = "control";
 /// side of the same moment). Recorded, settled, never taken.
 pub const ANCHOR_LANE_FAVORED: &str = "favored";
 pub const ANCHOR_LANE_FAVORED_CTRL: &str = "favored_ctrl";
+/// [E142] The model's reading once per market, whatever it says: no price, z,
+/// edge or vol gate. Always the YES side at the YES mid, never a position.
+pub const ANCHOR_LANE_SNAPSHOT: &str = "snapshot";
 
 /// One Anchor ledger row (a fill or a control) that has not settled yet.
 #[derive(Debug, Clone, PartialEq)]
@@ -1469,7 +1478,56 @@ pub async fn anchor_shadow_open(
     }
 }
 
-/// Every simulated row still open on this asset, both lanes. `None` when the
+/// [E142] One snapshot row: the model's YES fair beside the market's YES mid.
+#[derive(Debug, Clone)]
+pub struct AnchorSnapshot {
+    pub asset: String,
+    pub squadron_id: String,
+    pub market_key: String,
+    pub condition_id: String,
+    pub yes_token: String,
+    pub market: String,
+    pub close_s: i64,
+    pub mid_yes: f64,
+    pub yes_ask: f64,
+    pub no_ask: f64,
+    pub fair_yes: f64,
+    pub anchor_basis: f64,
+    pub sigma: f64,
+    pub z: f64,
+    pub secs_left: i64,
+    pub spot: f64,
+    pub strike: f64,
+    pub yes_ask_depth: f64,
+    pub basis_spread: f64,
+    pub spot_range: Option<f64>,
+    pub drift_60m: Option<f64>,
+    pub drift_10m: Option<f64>,
+}
+
+/// Write a snapshot row: one contract of YES at the mid, no fee, so the settled
+/// `pnl` is simply outcome minus mid. The unique index keeps it to one row per
+/// market whoever writes, so a repeat is ignored and is not a failure.
+pub async fn anchor_snapshot_open(pool: &SqlitePool, s: &AnchorSnapshot) -> bool {
+    match sqlx::query(
+        "INSERT OR IGNORE INTO anchor_shadow
+            (asset, lane, squadron_id, market_key, condition_id, token_id, market, side, close_s, opened_at,
+             entry_price, shares, entry_fee, fair, anchor_basis, sigma, z, secs_left, spot, strike, ask_depth,
+             basis_spread, spot_range, drift_60m, drift_10m, yes_ask, no_ask)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'YES', ?, ?, ?, 1.0, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(&s.asset).bind(ANCHOR_LANE_SNAPSHOT).bind(&s.squadron_id).bind(&s.market_key).bind(&s.condition_id)
+        .bind(&s.yes_token).bind(&s.market).bind(s.close_s).bind(Utc::now().to_rfc3339())
+        .bind(s.mid_yes).bind(s.fair_yes).bind(s.anchor_basis).bind(s.sigma).bind(s.z).bind(s.secs_left)
+        .bind(s.spot).bind(s.strike).bind(s.yes_ask_depth).bind(s.basis_spread).bind(s.spot_range)
+        .bind(s.drift_60m).bind(s.drift_10m).bind(s.yes_ask).bind(s.no_ask)
+        .execute(pool).await
+    {
+        Ok(_) => true,
+        Err(e) => { error!("❌ DB anchor snapshot open failed: {}", e); false }
+    }
+}
+
+/// Every simulated row still open on this asset, every lane. `None` when the
 /// read failed: the caller keeps what it knew rather than treating a failed
 /// read as an empty ledger.
 pub async fn anchor_shadow_open_rows(pool: &SqlitePool, asset: &str) -> Option<Vec<AnchorShadow>> {
@@ -2563,6 +2621,16 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) {
     // not used to invent it. NULL on rows written before the columns existed.
     let _ = sqlx::query("ALTER TABLE anchor_shadow ADD COLUMN drift_60m REAL").execute(pool).await;
     let _ = sqlx::query("ALTER TABLE anchor_shadow ADD COLUMN drift_10m REAL").execute(pool).await;
+    // [E142] Both asks at the moment of a snapshot row, so the cost of acting on
+    // the model can be read beside its information. NULL on every other lane.
+    let _ = sqlx::query("ALTER TABLE anchor_shadow ADD COLUMN yes_ask REAL").execute(pool).await;
+    let _ = sqlx::query("ALTER TABLE anchor_shadow ADD COLUMN no_ask REAL").execute(pool).await;
+    // One snapshot per market, across squadrons and canceled ticks. The lane
+    // name is `ANCHOR_LANE_SNAPSHOT`, spelled out: an index cannot bind it.
+    let _ = sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS anchor_shadow_one_snapshot
+             ON anchor_shadow(asset, market_key) WHERE lane = 'snapshot'"
+    ).execute(pool).await;
     let _ = sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_anchor_shadow_live
              ON anchor_shadow(asset, lane, closed_at)"
