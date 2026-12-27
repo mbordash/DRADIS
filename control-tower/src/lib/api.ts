@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU Affero General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-import type { PaperTradeRow, DynamicConfig, ConfigFieldSchema, PnlSnapshotRow, PnlSpan, TradeRow, TradeStats, OpenPositionRow, LlmRecommendationRow, LlmActionRow, ViperDef, StatusResponse, PortfolioValue, CollateralPoolsResponse, VenueIncome, PositionQuote, SquadronSummary, TelemetrySnapshot, TelemetrySample, TradelogPage } from './types';
+import type { PaperMarkers, DynamicConfig, ConfigFieldSchema, PnlSnapshotRow, PnlSpan, TradeRow, TradeStats, OpenPositionRow, LlmRecommendationRow, LlmActionRow, ViperDef, StatusResponse, PortfolioValue, CollateralPoolsResponse, VenueIncome, PositionQuote, SquadronSummary, TelemetrySnapshot, TelemetrySample, TradelogPage } from './types';
 
 // In development, NEXT_PUBLIC_API_URL=http://localhost:9000 (set in .env.local)
 // hits the DRADIS API directly.
@@ -105,15 +105,12 @@ export async function getPnlSpan(): Promise<PnlSpan> {
   return res.json();
 }
 
-/** A shard's script paper trades, newest first. Its own route: never part of
- *  `/api/trades`, which feeds the money totals. [B126] `limit` is a window per
- *  script, so a quiet script is not pushed out by the busy ones; `script`
- *  narrows the answer to one script. */
-export async function getPaperTrades(limit = 200, asset?: string, script?: string): Promise<PaperTradeRow[]> {
-  const q = script ? `&script=${encodeURIComponent(script)}` : '';
-  const url = withAsset(`${BASE}/api/vipers/paper-trades?limit=${limit}${q}`, asset);
-  const res = await fetch(url, { cache: 'no-store' });
-  if (!res.ok) throw new Error(`GET /api/vipers/paper-trades → ${res.status}`);
+/** Every script's paper trades inside the Portfolio chart's window, with only
+ *  what a marker shows. `limit` is per script per coin; `truncated` says it cut
+ *  rows the window should hold. The full rows are `/api/vipers/paper-trades`. */
+export async function getPaperMarkers(hours: number, limit: number): Promise<PaperMarkers> {
+  const res = await fetch(`${BASE}/api/vipers/paper-markers?hours=${Math.max(1, Math.ceil(hours))}&limit=${limit}`, { cache: 'no-store' });
+  if (!res.ok) throw new Error(`GET /api/vipers/paper-markers → ${res.status}`);
   return res.json();
 }
 

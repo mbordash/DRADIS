@@ -519,7 +519,10 @@ async fn build_into(work: &Path, staging: &Path, stamp: &str, inputs: BackupInpu
     let sources = backup_sources(work, include_training_data)?;
     let mut estimate: u64 = sources.iter().filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum();
     for pool in &pools {
-        estimate += fs::metadata(pool.connect_options().get_filename()).map(|m| m.len()).unwrap_or(0);
+        let file = pool.connect_options().get_filename().to_path_buf();
+        // [B177] Rows not yet folded into the database file sit in its `-wal`.
+        let wal = PathBuf::from(format!("{}-wal", file.to_string_lossy()));
+        estimate += [file, wal].iter().filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum::<u64>();
     }
     // A staging copy of everything, then the archive: at most twice the data.
     ensure_free_space(staging, estimate.saturating_mul(2))?;

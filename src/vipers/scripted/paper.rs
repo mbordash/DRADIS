@@ -229,6 +229,57 @@ pub async fn recent_where(pool: &SqlitePool, script: Option<&str>, asset: Option
         .fetch_all(pool).await.unwrap_or_default().iter().map(row).collect()
 }
 
+/// [B177] One paper trade as the Portfolio chart draws it: a closed, scored row
+/// at its close, or an open row at its open. Only what the marker and its
+/// tooltip show. The chart used to load `recent_where`'s full rows (14.7 MB
+/// every half minute on production 2026-12-26) and drop most of each.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct Marker {
+    pub id: i64,
+    pub ts: String,
+    pub open: bool,
+    pub script: String,
+    pub market: String,
+    pub side: String,
+    pub entry_price: f64,
+    pub shares: f64,
+    pub pnl: Option<f64>,
+    pub reason: Option<String>,
+}
+
+/// [B177] The chart's markers since `since` (an RFC 3339 UTC instant), newest
+/// first, at most `per_window` per script per coin like the Trade Log's window
+/// (B126). The second value is true when some script had more than that inside
+/// the window, so the chart can say older ones have no marker. A row closed
+/// unscored has nothing to draw and does not use up the window. An error is
+/// returned, not read as "no paper trades".
+pub async fn markers(pool: &SqlitePool, since: &str, per_window: i64) -> Result<(Vec<Marker>, bool), sqlx::Error> {
+    let limit = per_window.clamp(1, 1000);
+    let rows = sqlx::query(
+        "WITH picked AS (
+            SELECT id, rn FROM (
+                SELECT id, ROW_NUMBER() OVER (PARTITION BY script, asset ORDER BY id DESC) AS rn
+                  FROM script_paper
+                 WHERE COALESCE(closed_at, opened_at) >= ?1 AND (closed_at IS NULL OR pnl IS NOT NULL)
+             ) WHERE rn <= ?2 + 1
+         )
+         SELECT p.id, COALESCE(p.closed_at, p.opened_at) AS ts, p.closed_at IS NULL AS open, p.script, p.market, p.side,
+                ROUND(p.entry_price, 4) AS entry_price, ROUND(p.shares, 4) AS shares, ROUND(p.pnl, 4) AS pnl,
+                p.exit_reason AS reason, picked.rn AS rn
+           FROM picked JOIN script_paper p ON p.id = picked.id
+          ORDER BY p.id DESC"
+    )
+        .bind(since).bind(limit)
+        .fetch_all(pool).await?;
+    let mut truncated = false;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in &rows {
+        if r.try_get::<i64, _>("rn")? > limit { truncated = true; continue; }
+        out.push(<Marker as sqlx::FromRow<_>>::from_row(r)?);
+    }
+    Ok((out, truncated))
+}
+
 /// [E125] Every closed paper row, oldest first, for the Trade Log's CSV export.
 /// Not windowed: the export is the whole record, the way the real-trade export
 /// is, so a quiet script's rows are never pushed out by a busy one (B126 is
@@ -602,5 +653,42 @@ mod tests {
         let btc = closed_all(&pool, Some("btc")).await;
         assert_eq!(btc.len(), 2, "one coin of the shared file");
         assert!(btc.iter().all(|(_, r)| r.closed_at.is_some()), "open rows are not exported");
+    }
+
+    /// [B177] The chart's markers: closed scored rows at their close, open rows
+    /// at their open, nothing before the window, nothing unscored, and the cut
+    /// reported only when rows inside the window were left out.
+    #[tokio::test]
+    async fn chart_markers_cover_the_window_and_say_when_cut() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        crate::helpers::db::init_schema(&pool).await.expect("schema");
+        crate::helpers::db::run_migrations(&pool).await;
+        let now = Utc::now();
+        let ago = |h: i64| (now - chrono::Duration::hours(h)).to_rfc3339();
+        let mut ids = Vec::new();
+        for (script, asset) in [("m", "btc"), ("m", "btc"), ("m", "btc"), ("m", "btc"), ("m", "eth"), ("m", "btc")] {
+            let mut r = row(0, "btc-open", Some(600), now - chrono::Duration::hours(30));
+            r.script = script.into();
+            ids.push(insert(&pool, asset, &r).await.unwrap());
+        }
+        // Three closed in the window, one before it, one unscored, one opened in it.
+        for (i, (closed, pnl)) in [(2, Some(1.0)), (3, Some(-1.0)), (40, Some(2.0)), (1, None), (4, Some(0.5))].into_iter().enumerate() {
+            sqlx::query("UPDATE script_paper SET closed_at = ?, exit_reason = 'settled', pnl = ? WHERE id = ?")
+                .bind(ago(closed)).bind(pnl).bind(ids[i]).execute(&pool).await.unwrap();
+        }
+        sqlx::query("UPDATE script_paper SET opened_at = ? WHERE id = ?").bind(ago(5)).bind(ids[5]).execute(&pool).await.unwrap();
+
+        let (all, cut) = markers(&pool, &ago(24), 3).await.unwrap();
+        assert_eq!(all.iter().map(|m| m.id).collect::<Vec<_>>(), [ids[5], ids[4], ids[1], ids[0]]);
+        assert!(!cut, "exactly a full window lost nothing");
+        assert!(all[0].open && all[0].ts == ago(5) && all[0].pnl.is_none());
+        assert!(!all[3].open && all[3].ts == ago(2) && all[3].pnl == Some(1.0) && all[3].reason.as_deref() == Some("settled"));
+
+        let (some, cut) = markers(&pool, &ago(24), 2).await.unwrap();
+        assert_eq!(some.iter().map(|m| m.id).collect::<Vec<_>>(), [ids[5], ids[4], ids[1]], "the limit is per script and coin");
+        assert!(cut);
+
+        sqlx::query("DROP TABLE script_paper").execute(&pool).await.unwrap();
+        assert!(markers(&pool, &ago(24), 2).await.is_err(), "a failed read is not an empty chart");
     }
 }

@@ -38,6 +38,7 @@ pub fn routes() -> Router<ApiState> {
     Router::new()
         .route("/api/vipers/scripts", get(list))
         .route("/api/vipers/paper-trades", get(paper_trades))
+        .route("/api/vipers/paper-markers", get(paper_markers))
         .route("/api/vipers/scripts/validate", post(validate))
         .route("/api/vipers/scripts/templates", get(templates))
         .route("/api/vipers/scripts/{name}", get(read).put(save).delete(delete))
@@ -178,6 +179,28 @@ async fn paper_trades(Query(q): Query<PaperQuery>) -> Response {
     let loops = store::running_loops();
     let out: Vec<_> = rows.into_iter().map(|r| PaperTradeOut::from_row(r, &loops)).collect();
     Json(out).into_response()
+}
+
+#[derive(Deserialize)]
+struct MarkerQuery { hours: Option<i64>, limit: Option<i64> }
+
+/// GET /api/vipers/paper-markers?hours=168&limit=500
+///
+/// [B177] Every script's paper trades inside the Portfolio chart's window, over
+/// every database, with only the fields a marker shows. `limit` is per script
+/// per coin, as on `/api/vipers/paper-trades`; `truncated` says it cut rows the
+/// window should hold.
+async fn paper_markers(Query(q): Query<MarkerQuery>) -> Response {
+    let hours = q.hours.unwrap_or(24).clamp(1, db::PNL_HISTORY_MAX_HOURS);
+    let since = (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
+    let (mut rows, mut truncated) = (Vec::new(), false);
+    for pool in db::all_pools() {
+        match paper::markers(&pool, &since, q.limit.unwrap_or(500)).await {
+            Ok((r, t)) => { rows.extend(r); truncated |= t; }
+            Err(e) => return bad(StatusCode::INTERNAL_SERVER_ERROR, vec![format!("could not read the paper trades: {e}")]),
+        }
+    }
+    Json(serde_json::json!({ "rows": rows, "truncated": truncated })).into_response()
 }
 
 /// The underlying a paper row is filed under: the coin squadron's own coin

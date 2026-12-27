@@ -41,8 +41,8 @@ import ErrorBoundary   from '@/components/ErrorBoundary';
 import Footer          from '@/components/Footer';
 import { CommunityUpdatesBanner } from '@/components/CommunityUpdatesBanner';
 import { ViperHealthStrip } from '@/components/ViperHealthStrip';
-import { paperToChartEvents, paperTruncated } from '@/lib/paperMarkers';
-import { fetchCommunityUpdates, getAssets, getConfig, getPnlHistory, getPnlSpan, getTrades, getTradeStats, getOpenPositions, getPaperTrades, getHealth, patchConfig, VIPER_DEFS, getStatus, getLlmRecommendations, getLlmActions, getPortfolioValue, getVenueIncome, getSquadrons, refusalText } from '@/lib/api';
+import { paperToChartEvents } from '@/lib/paperMarkers';
+import { fetchCommunityUpdates, getAssets, getConfig, getPnlHistory, getPnlSpan, getTrades, getTradeStats, getOpenPositions, getPaperMarkers, getHealth, patchConfig, VIPER_DEFS, getStatus, getLlmRecommendations, getLlmActions, getPortfolioValue, getVenueIncome, getSquadrons, refusalText } from '@/lib/api';
 import {
   type PnlRange, PNL_HISTORY_POINTS, PNL_RANGE_STORE_KEY, isPnlRange, availableHours, hoursForRange,
   rangeEnabled, tradeLimitForHours, windowLabel,
@@ -906,13 +906,14 @@ export default function DashboardPage() {
 
   // Script vipers' paper trades, as simulated markers beside the ledger's
   // ghost rows: the Simulated choice is shared with the Trade Log, which shows
-  // them, so the chart must have them too. No asset: every database, the
-  // limit applying per script.
+  // them, so the chart must have them too. Every database, the limit applying
+  // per script per coin. Past a day the chart's points are minutes apart, so
+  // asking every two minutes loses nothing it could draw.
   const { data: chartPaper } =
     useSWR(['paper-chart', chartTradeLimit, pnlHours], async () => {
-      const rows = await getPaperTrades(chartTradeLimit);
-      return { ...paperToChartEvents(rows), truncated: paperTruncated(rows, chartTradeLimit, pnlHours) };
-    }, { refreshInterval: 30_000, keepPreviousData: true });
+      const { rows, truncated } = await getPaperMarkers(pnlHours, chartTradeLimit);
+      return { ...paperToChartEvents(rows), truncated };
+    }, { refreshInterval: pnlHours <= 24 ? 30_000 : 120_000, keepPreviousData: true });
   const chartTrades = useMemo(
     () => [...(allTrades?.rows ?? []), ...(chartPaper?.trades ?? [])],
     [allTrades, chartPaper],

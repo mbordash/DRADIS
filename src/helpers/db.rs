@@ -35,7 +35,7 @@
 /// All other functions silently no-op if the pool is not yet initialized.
 
 use std::sync::OnceLock;
-use sqlx::{SqlitePool, sqlite::SqlitePoolOptions, Row};
+use sqlx::{SqlitePool, sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous}, Row};
 use rust_decimal::Decimal;
 use chrono::{DateTime, Utc};
 use anyhow::Result;
@@ -144,6 +144,59 @@ pub async fn init_for_asset(asset: &str, path: &str) -> Result<()> {
     init_shard(asset, path, "").await
 }
 
+/// What the `-wal` file is cut back to after a checkpoint. A long read (an
+/// instance backup) keeps the log growing until it ends; without a limit the
+/// file would stay at that size on disk for good.
+const WAL_SIZE_LIMIT_BYTES: u32 = 64 * 1024 * 1024;
+
+/// Open one database file for the engine, in write-ahead-log mode [B177].
+///
+/// In SQLite's default rollback-journal mode a commit has to wait for every
+/// read in progress and holds new reads off meanwhile, so one long read makes
+/// everything else queue: on production 2026-12-26 a one-row config lookup
+/// took 3.4 s behind the chart's paper-trade download. In WAL mode readers and
+/// the writer do not wait for each other (there is still one writer at a time).
+///
+/// `synchronous` stays FULL: every commit is on disk before it returns, as it
+/// was before. NORMAL is faster, but a power cut could lose the last commits,
+/// and those can be fills.
+///
+/// The mode is stored in the file, so an older engine opens it unchanged. It is
+/// best effort: a file another process is holding keeps its old mode for this
+/// start, with a warning, after the 5 s busy timeout. WAL needs shared memory,
+/// so the file must be on a local disk, not a network share.
+///
+/// The engine exits without closing its pools, so the last commits are often
+/// still in the `-wal` file: a copy of the `.db` file alone is not the whole
+/// record. Each start folds the log back in, while nothing else reads it.
+///
+/// A transaction that reads first and writes later can be refused at once in
+/// WAL mode when another connection wrote in between (`SQLITE_BUSY_SNAPSHOT`;
+/// the busy timeout does not apply). Every `pool.begin()` in this codebase
+/// writes first; keep it so.
+async fn open_shard_pool(path: &str) -> Result<SqlitePool> {
+    use std::str::FromStr;
+    let options = SqliteConnectOptions::from_str(&format!("sqlite://{}?mode=rwc", path))?
+        .synchronous(SqliteSynchronous::Full)
+        .pragma("journal_size_limit", WAL_SIZE_LIMIT_BYTES.to_string());
+    let pool = SqlitePoolOptions::new()
+        .max_connections(5)
+        .connect_with(options)
+        .await?;
+    match sqlx::query_scalar::<_, String>("PRAGMA journal_mode = WAL").fetch_one(&pool).await {
+        // An in-memory database (tests) has no log to write ahead to.
+        Ok(m) if m.eq_ignore_ascii_case("memory") => {}
+        Ok(m) if m.eq_ignore_ascii_case("wal") => {
+            if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(&pool).await {
+                warn!("⚠️ SQLite {path}: could not fold the write-ahead log back in this start: {e}");
+            }
+        }
+        Ok(m) => warn!("⚠️ SQLite {path}: write-ahead logging is not available here (journal mode {m}); long reads will hold up writes"),
+        Err(e) => warn!("⚠️ SQLite {path}: could not switch to write-ahead logging this start: {e}"),
+    }
+    Ok(pool)
+}
+
 /// Initialize a shard and record which venue owns it.
 ///
 /// The shard key ("asset") is a storage location, not a market attribute — it is
@@ -151,11 +204,7 @@ pub async fn init_for_asset(asset: &str, path: &str) -> Result<()> {
 /// venue here means every write path gets the venue right without threading it
 /// through, including reconciliation paths that only know the shard.
 pub async fn init_shard(shard: &str, path: &str, venue: &str) -> Result<()> {
-    let url = format!("sqlite://{}?mode=rwc", path);
-    let pool = SqlitePoolOptions::new()
-        .max_connections(5)
-        .connect(&url)
-        .await?;
+    let pool = open_shard_pool(path).await?;
     init_schema(&pool).await?;
     run_migrations(&pool).await;
     if !venue.is_empty() {
@@ -2830,6 +2879,30 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) {
         .execute(pool).await;
     let _ = sqlx::query("CREATE INDEX IF NOT EXISTS idx_trades_class_ts ON trades(market_class, ts)")
         .execute(pool).await;
+
+    // [B177] Reads that scanned a whole table (up to 23 ms on a copy of
+    // production's file, 2026-12-26, and growing with it). Additive, so an
+    // older engine on the same file is unaffected. Last, because they need
+    // columns added above.
+    for sql in [
+        // Settings history and the advisor's notes, newest first.
+        "CREATE INDEX IF NOT EXISTS idx_config_history_ts ON config_history(ts)",
+        "CREATE INDEX IF NOT EXISTS idx_llm_recommendations_ts ON llm_recommendations(ts)",
+        // The newest line per sport.
+        "CREATE INDEX IF NOT EXISTS idx_sports_line_ledger_sport ON sports_line_ledger(sport_key, ts)",
+        // One script's open paper rows. Partial: a handful of rows out of tens
+        // of thousands, so it costs next to nothing to keep.
+        "CREATE INDEX IF NOT EXISTS idx_script_paper_live ON script_paper(squadron_id, script) WHERE closed_at IS NULL",
+        // A market's or a contract's own trades and entries (settlement
+        // booking, reconciliation, the trade drill-down).
+        "CREATE INDEX IF NOT EXISTS idx_trades_market_ts ON trades(market, ts)",
+        "CREATE INDEX IF NOT EXISTS idx_trades_token ON trades(token_id)",
+        "CREATE INDEX IF NOT EXISTS idx_entries_token_ts ON entries(token_id, ts)",
+    ] {
+        if let Err(e) = sqlx::query(sql).execute(pool).await {
+            warn!("⚠️ DB index not created ({sql}): {e}");
+        }
+    }
 }
 
 /// Stamp the owning venue onto rows written before the `venue` column existed.
@@ -14343,6 +14416,131 @@ mod pnl_snapshot_index_tests {
             assert!(p.contains("idx_pnl_snapshots_ts"), "{sql}: {p}");
             assert!(!p.contains("SCAN pnl_snapshots") || p.contains("USING"), "{sql}: {p}");
         }
+    }
+
+    /// [B177] Each lookup that used to scan its table uses its index.
+    #[tokio::test]
+    async fn the_lookups_that_scanned_use_their_index() {
+        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        init_schema(&pool).await.unwrap();
+        run_migrations(&pool).await;
+        for (sql, index) in [
+            ("SELECT * FROM config_history ORDER BY ts DESC LIMIT 50", "idx_config_history_ts"),
+            ("SELECT * FROM llm_recommendations ORDER BY ts DESC LIMIT 10", "idx_llm_recommendations_ts"),
+            ("SELECT sport_key, MAX(ts) FROM sports_line_ledger GROUP BY sport_key", "idx_sports_line_ledger_sport"),
+            ("SELECT * FROM script_paper WHERE closed_at IS NULL AND squadron_id = 'a' AND script = 'b' ORDER BY id", "idx_script_paper_live"),
+            ("SELECT * FROM trades WHERE market = 'a' ORDER BY ts DESC LIMIT 50", "idx_trades_market_ts"),
+            ("SELECT 1 FROM trades WHERE token_id = 'a'", "idx_trades_token"),
+            ("SELECT side FROM entries WHERE token_id = 'a' ORDER BY ts DESC LIMIT 1", "idx_entries_token_ts"),
+        ] {
+            let plan = sqlx::query(&format!("EXPLAIN QUERY PLAN {sql}")).fetch_all(&pool).await.unwrap()
+                .iter().map(|r| r.get::<String, _>(3)).collect::<Vec<_>>().join(" / ");
+            assert!(plan.contains(index), "{sql}: {plan}");
+        }
+    }
+}
+
+/// [B177] The engine's own files are in write-ahead-log mode.
+#[cfg(test)]
+mod wal_tests {
+    use super::*;
+
+    fn temp_db(name: &str) -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("dradis-wal-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wal-dradis.db").to_str().unwrap().to_string();
+        (dir, path)
+    }
+
+    /// A read left open (the chart's download, a backup) no longer holds up a
+    /// commit, which is what the old mode did until the busy timeout; commits
+    /// are still synced to disk.
+    #[tokio::test]
+    async fn an_open_read_does_not_hold_up_a_write() {
+        let (dir, path) = temp_db("read");
+        let pool = open_shard_pool(&path).await.unwrap();
+        init_schema(&pool).await.unwrap();
+        run_migrations(&pool).await;
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode").fetch_one(&pool).await.unwrap();
+        let sync: i64 = sqlx::query_scalar("PRAGMA synchronous").fetch_one(&pool).await.unwrap();
+        assert_eq!((mode.as_str(), sync), ("wal", 2));
+
+        let mut reader = pool.acquire().await.unwrap();
+        sqlx::query("BEGIN").execute(&mut *reader).await.unwrap();
+        let _: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM config").fetch_one(&mut *reader).await.unwrap();
+        let write = sqlx::query("INSERT INTO config (key, value, updated_at) VALUES ('wal-test', '1', 'now')").execute(&pool);
+        tokio::time::timeout(std::time::Duration::from_secs(2), write).await
+            .expect("the write waited for the read").expect("the write failed");
+        sqlx::query("COMMIT").execute(&mut *reader).await.unwrap();
+        drop(reader);
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A file from an older engine is switched in place with its rows, and a
+    /// reader that opens it read-only (the config seeder, the deploy check)
+    /// still can after the engine has closed it.
+    #[tokio::test]
+    async fn an_old_file_is_switched_in_place_and_stays_readable() {
+        let (dir, path) = temp_db("old");
+        let old = SqlitePoolOptions::new().max_connections(1).connect(&format!("sqlite://{path}?mode=rwc")).await.unwrap();
+        init_schema(&old).await.unwrap();
+        sqlx::query("INSERT INTO config (key, value, updated_at) VALUES ('kept', '1', 'now')").execute(&old).await.unwrap();
+        let before: String = sqlx::query_scalar("PRAGMA journal_mode").fetch_one(&old).await.unwrap();
+        assert_eq!(before, "delete");
+        old.close().await;
+
+        open_shard_pool(&path).await.unwrap().close().await;
+        let ro = SqlitePoolOptions::new().max_connections(1).connect(&format!("sqlite://{path}?mode=ro")).await.unwrap();
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode").fetch_one(&ro).await.unwrap();
+        let kept: String = sqlx::query_scalar("SELECT value FROM config WHERE key = 'kept'").fetch_one(&ro).await.unwrap();
+        assert_eq!((mode.as_str(), kept.as_str()), ("wal", "1"));
+        ro.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The engine exits without closing its pools. What it committed is still
+    /// there at the next start, which folds the log back into the file.
+    #[tokio::test]
+    async fn commits_survive_an_exit_without_a_close() {
+        let (dir, path) = temp_db("crash");
+        let pool = open_shard_pool(&path).await.unwrap();
+        init_schema(&pool).await.unwrap();
+        sqlx::query("INSERT INTO config (key, value, updated_at) VALUES ('kept', '1', 'now')").execute(&pool).await.unwrap();
+        // The files as a killed process leaves them.
+        let after = dir.join("after-dradis.db").to_str().unwrap().to_string();
+        std::fs::copy(&path, &after).unwrap();
+        std::fs::copy(format!("{path}-wal"), format!("{after}-wal")).unwrap();
+        assert!(std::fs::metadata(format!("{after}-wal")).unwrap().len() > 0, "the commit was still in the log");
+
+        let next = open_shard_pool(&after).await.unwrap();
+        assert_eq!(std::fs::metadata(format!("{after}-wal")).unwrap().len(), 0, "the start folds the log in");
+        let kept: String = sqlx::query_scalar("SELECT value FROM config WHERE key = 'kept'").fetch_one(&next).await.unwrap();
+        assert_eq!(kept, "1");
+        next.close().await;
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Another process holding the file keeps the old mode for this start; it
+    /// must not stop the engine from opening its database.
+    #[tokio::test]
+    async fn a_held_file_still_opens() {
+        let (dir, path) = temp_db("held");
+        let other = SqlitePoolOptions::new().max_connections(1).connect(&format!("sqlite://{path}?mode=rwc")).await.unwrap();
+        init_schema(&other).await.unwrap();
+        let mut held = other.acquire().await.unwrap();
+        sqlx::query("BEGIN").execute(&mut *held).await.unwrap();
+        let _: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM config").fetch_one(&mut *held).await.unwrap();
+        let pool = open_shard_pool(&path).await.expect("opens in its old mode");
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM config").fetch_one(&pool).await.unwrap();
+        assert_eq!(n, 0);
+        sqlx::query("COMMIT").execute(&mut *held).await.unwrap();
+        drop(held);
+        pool.close().await;
+        other.close().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

@@ -1636,6 +1636,32 @@ export interface PaperTradeRow {
   leg_book_age_ms?: number | null;
 }
 
+/** One paper trade as the Portfolio chart draws it (`/api/vipers/paper-markers`):
+ *  a closed, scored row at its close or an open row at its open. */
+export interface PaperMarker {
+  id: number;
+  ts: string;
+  open: boolean;
+  script: string;
+  market: string;
+  side: string;
+  entry_price: number;
+  shares: number;
+  /** Null while open. */
+  pnl: number | null;
+  reason: string | null;
+}
+
+export interface PaperMarkers {
+  rows: PaperMarker[];
+  /** Some script had more rows in the window than the limit returned. */
+  truncated: boolean;
+}
+
+/** What the Portfolio chart reads of a trade and of an open position. */
+export type ChartTrade = Pick<TradeRow, 'ts' | 'strategy' | 'market' | 'side' | 'shares' | 'pnl' | 'reason' | 'ghost'>;
+export type ChartPosition = Pick<OpenPositionRow, 'ts' | 'strategy' | 'token_id' | 'market' | 'side' | 'entry_price' | 'shares' | 'ghost_mode'>;
+
 /** Totals over one posture's trades in a Trade Log window (`/api/tradelog`). [E112] */
 export interface TradeWindowTotals {
   count: number;

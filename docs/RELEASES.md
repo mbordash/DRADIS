@@ -4,7 +4,7 @@ Customer-facing notes, one entry per Marketplace version, newest first. The
 short form at the top of each entry is what goes in the AWS Marketplace
 version's release notes field; the detail below it is the full account.
 
-## 2.2.2 (unreleased)
+## 2.2.2 (2026-12-27)
 
 - **Closing Sniper: Min Strike Distance** (off by default). Skips a buy when the price sits too close to the strike for the time left, counted in expected moves. **Count Recent Swings** makes it stricter when the last ten minutes were choppier than the last hour. A floor above 0 needs about 40 minutes of prices after an engine restart and refuses every buy until then. No setup profile changes either setting.
 - **Closing Sniper: Sell On Strike Cross** (off by default). Sells a held position when the price crosses the strike against it while its bid is between 0.50 and 0.90, instead of holding to settlement, and does not buy that market again. It can cut a full loss to roughly half, but also sells some positions that would have won; in testing the two about canceled out, so treat it as insurance. A fast move can pass 0.50 before the sale, and then the position is held. No setup profile changes it.
@@ -18,7 +18,7 @@ version's release notes field; the detail below it is the full account.
 - **Clearer logs.** On Kalshi and Polymarket US the engine log now shows each further fill on a resting order, not only the first. On every venue, a Maker stop that fires says what the book and the price feed looked like.
 - **Anchor: snapshot record.** Once per hourly market, between 30 and 20 minutes before the close, Anchor records its fair value for YES beside the market's own mid, with no price, edge or volatility filter. It never trades and changes nothing the viper does; it exists to show whether the model knows anything the price does not. The viper card shows how many have settled.
 
-## 2.2.1 (unreleased)
+## 2.2.1 (2026-12-22)
 
 - **Polymarket International hourly and daily markets are found again.** On 2026-11-17 Polymarket renamed its hourly and daily markets, and the engine went on asking for names that no longer answered, so every hourly squadron on Polymarket International sat with no market and its vipers stayed idle. The engine now uses the new names, including XRP's hourly. It also files the new hour-long titles as hourly windows, and reads price history from the new endpoint (the old one answers 410).
 - **Polymarket International settles on Chainlink.** These markets resolve on the Chainlink BTC/USD price, not Binance. The engine takes each window's opening price from Polymarket's published start price. If that has not appeared within two minutes of the open, it falls back to the Binance USDC price for the window's first minute. Fair-value vipers now price in US dollars on this venue.
@@ -30,7 +30,7 @@ version's release notes field; the detail below it is the full account.
 - **Kalshi Ed25519 API keys.** Kalshi lets you create an Ed25519 key instead of RSA, and the engine now signs with either. The type is read from the key itself. A key pasted onto one line, or with damaged line breaks, is repaired the same way on Save and on Test.
 - Control Tower: hover boxes in tables are no longer clipped, simulated script trades show as chart markers, and the Trade Log says when its window cut the list short.
 
-## 2.2.0 (unreleased)
+## 2.2.0 (2026-12-18)
 
 - **Multi-market vipers.** A scripted viper can now read every squadron's markets, not just its own: `ctx.peers` gives each squadron's books (bids, asks, depth, imbalance, time to close, book age), and a manifest's `watch` field follows a market family the squadron does not trade, such as an hour's strike ladder, as `ctx.watch.<name>` with `ctx.watch_status.<name>` saying why it is empty. Orders still go only to markets the engine has checked. Build a Viper shows what a viper reads in a panel, and the optional book tape (Setup › Engine › Record Book Tape, off by default) records the books a viper read. A viper using these needs script API level 2, which the engine stamps on save and export; an older engine refuses to install it instead of running it wrong.
 - **Baskets.** A scripted viper can return one decision made of 2 to 4 legs on different markets. The engine prices the whole basket against the viper's cap, every leg's funding and its fees before anything is sent, holds it to settlement, and shows it in the Trade Log as one row that opens into its legs (the CSV keeps one line per leg). Baskets run on paper by default.
@@ -38,13 +38,13 @@ version's release notes field; the detail below it is the full account.
 - A simulated basket open across an engine restart or update is now scored when its markets settle, and the viper still knows it holds it; before, it was dropped unscored and the viper could send a second one at once.
 - Community viper **Late Favorite (Watched Ladder)** (`late_favorite_watch`): Late Favorite on the 15-minute market with its volatility read live from the hourly strike ladder the engine watches for it, an example of a viper that reads one set of markets and trades another with no raptor to install. Paper first; needs this release (script API level 2).
 
-## 2.1.0 (unreleased)
+## 2.1.0 (released with 2.2.0)
 
 - New built-in viper, **Closing Sniper**: near the end of each crypto squadron's 15-minute market it buys the side the market already prices near certain, once that side's bid has held high for a while, and holds it to settlement. How near the end and how long the hold are venue defaults: the last ten minutes and 30 seconds on Polymarket International, where a settled favorite is priced past the band within a minute and its ask is often gone; the last five minutes and two minutes on Kalshi. Both are settings on the viper's card (Entry Window, Hold Time) and no setup profile changes them. Its card says what it is waiting for between trades, so a new install shows a viper working within minutes. On for a fresh install (which starts in ghost mode), together with the 15-minute market it needs; an existing install keeps both off until switched on from Setup. Five contracts at 0.97 to 0.98 by default, one position per squadron, never resized by the auto-scaler, and the LLM advisor may only recommend changes to it. Kalshi and Polymarket International; Polymarket US lists no 15-minute markets and the card says so. Its wins are small and a loss costs the whole stake: it is there to watch, not as a promised edge.
 - Kalshi and Polymarket US: when two vipers hold opposite sides of one market, the venue nets the two into $1 of cash at once and neither position stays in the account. Each viper's trade is now kept until the market resolves and booked from the result, a win for one side and a loss for the other. Until now the second viper's trade could be booked as a sale at its last price, or deleted with nothing booked (2026-12-17: a 1-contract sniper win on an ETH 15-minute market). A taker buy is also recorded as confirmed the moment the venue reports its fill, rather than when the account first lists it.
 - A simulated Closing Sniper position open across an engine restart or update is now scored won or lost when its market settles; before, every simulated position from an earlier session was dropped unscored at startup.
 
-## 2.0.3 (unreleased)
+## 2.0.3 (released with 2.2.0)
 
 - GBoost trains from a debiased market price: before the model learns anything, the mid is recalibrated separately for YES and NO (on Kalshi BTC hourlies the YES mid at the money overstated the outcome by 3 to 8 points), and the model predicts only what remains. The holdout still scores it against the raw mid, and the training report shows how much of any skill the correction alone accounts for. The first cycle after the upgrade retrains at once; the new model serves in the shadow lane until it earns real money.
 

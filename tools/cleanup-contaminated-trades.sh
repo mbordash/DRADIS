@@ -15,8 +15,9 @@ echo ""
 
 # Backup databases before cleaning
 echo "📦 Creating backups..."
-cp "$DRADIS_DIR/eth-dradis.db" "$DRADIS_DIR/eth-dradis.db.backup-$(date +%Y%m%d-%H%M%S)"
-cp "$DRADIS_DIR/sol-dradis.db" "$DRADIS_DIR/sol-dradis.db.backup-$(date +%Y%m%d-%H%M%S)"
+# SQLite's own backup, never cp: recent rows can still be in the file's -wal.
+sqlite3 "$DRADIS_DIR/eth-dradis.db" ".backup '$DRADIS_DIR/eth-dradis.db.backup-$(date +%Y%m%d-%H%M%S)'"
+sqlite3 "$DRADIS_DIR/sol-dradis.db" ".backup '$DRADIS_DIR/sol-dradis.db.backup-$(date +%Y%m%d-%H%M%S)'"
 echo "✅ Backups created"
 echo ""
 
@@ -62,7 +63,7 @@ SOL_IN_BTC=$(sqlite3 "$DRADIS_DIR/btc-dradis.db" "SELECT COUNT(*) FROM trades WH
 
 if [ "$ETH_IN_BTC" -gt 0 ] || [ "$SOL_IN_BTC" -gt 0 ]; then
     echo "⚠️  Found reverse contamination - cleaning BTC database..."
-    cp "$DRADIS_DIR/btc-dradis.db" "$DRADIS_DIR/btc-dradis.db.backup-$(date +%Y%m%d-%H%M%S)"
+    sqlite3 "$DRADIS_DIR/btc-dradis.db" ".backup '$DRADIS_DIR/btc-dradis.db.backup-$(date +%Y%m%d-%H%M%S)'"
     sqlite3 "$DRADIS_DIR/btc-dradis.db" <<SQL
 DELETE FROM trades WHERE market LIKE '%Ethereum%' OR market LIKE '%ETH%';
 DELETE FROM trades WHERE market LIKE '%Solana%' OR market LIKE '%SOL%';

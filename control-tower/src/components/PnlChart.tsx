@@ -21,11 +21,12 @@ import {
   ComposedChart, Area, Line, XAxis, YAxis, CartesianGrid, Tooltip,
   ResponsiveContainer, ReferenceLine,
 } from 'recharts';
-import type { PnlSnapshotRow, PortfolioValue, TradeRow, OpenPositionRow } from '@/lib/types';
+import type { PnlSnapshotRow, PortfolioValue, ChartTrade, ChartPosition } from '@/lib/types';
 import {
   type PnlRange, rangeEnabled, availableHours, formatPointTime, formatHistoryStart,
   historyBeginsAfterWindow,
 } from '@/lib/pnlRange';
+import { nearestIndex } from '@/lib/nearestIndex';
 import RangeControl from './RangeControl';
 import { useShowSimulated } from '@/lib/simulated';
 
@@ -44,9 +45,9 @@ interface Props {
   /** Current real-time portfolio value (used for the most recent data point). */
   currentPortfolio?: PortfolioValue;
   /** Completed trade events (exits) to overlay on the chart as markers. */
-  trades?: TradeRow[];
+  trades?: ChartTrade[];
   /** Open positions (entries) to overlay on the chart as markers. */
-  openPositions?: OpenPositionRow[];
+  openPositions?: ChartPosition[];
   /** Set when the history request failed, so an empty chart is not read as "no data yet". */
   loadError?: string;
   /** Selected history window; the page owns it because the fetch key depends on it. */
@@ -61,9 +62,9 @@ interface Props {
 }
 
 /** One trade close snapped to a chart point. */
-type TradeEvent = { trade: TradeRow; pnl: number };
+type TradeEvent = { trade: ChartTrade; pnl: number };
 /** One position entry snapped to a chart point. */
-type PositionEvent = { position: OpenPositionRow };
+type PositionEvent = { position: ChartPosition };
 
 /** Amber GHOST chip shared by both tooltip headers. */
 function GhostChip({ text }: { text: string }) {
@@ -365,16 +366,13 @@ export default function PnlChart({
   // event silently vanished from the chart. Always an undercount, never a
   // spurious marker — and on a mixed ghost/live chart the dropped one could
   // be the real-money trade.
+  const pointTimes = chartData.map(p => new Date(p.ts).getTime());
   const tradeMarkerMap = new Map<string, TradeEvent[]>();
   const positionMarkerMap = new Map<string, PositionEvent[]>();
 
   tradesInRange.forEach(trade => {
     const tradeTime = new Date(trade.ts).getTime();
-    const closestPoint = chartData.reduce((closest, point) => {
-      const pointTime = new Date(point.ts).getTime();
-      const closestTime = new Date(closest.ts).getTime();
-      return Math.abs(pointTime - tradeTime) < Math.abs(closestTime - tradeTime) ? point : closest;
-    }, chartData[0]);
+    const closestPoint = chartData[nearestIndex(pointTimes, tradeTime)];
     if (closestPoint) {
       const event: TradeEvent = { pnl: parseFloat(trade.pnl), trade };
       const group = tradeMarkerMap.get(closestPoint.ts);
@@ -385,11 +383,7 @@ export default function PnlChart({
 
   positionsInRange.forEach(position => {
     const positionTime = new Date(position.ts).getTime();
-    const closestPoint = chartData.reduce((closest, point) => {
-      const pointTime = new Date(point.ts).getTime();
-      const closestTime = new Date(closest.ts).getTime();
-      return Math.abs(pointTime - positionTime) < Math.abs(closestTime - positionTime) ? point : closest;
-    }, chartData[0]);
+    const closestPoint = chartData[nearestIndex(pointTimes, positionTime)];
     if (closestPoint) {
       const group = positionMarkerMap.get(closestPoint.ts);
       if (group) group.push({ position });
