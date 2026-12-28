@@ -4,6 +4,11 @@ Customer-facing notes, one entry per Marketplace version, newest first. The
 short form at the top of each entry is what goes in the AWS Marketplace
 version's release notes field; the detail below it is the full account.
 
+## 2.2.3 (unreleased)
+
+- **Closing Sniper: a steadier Min Strike Distance.** The typical price move it measures against was read from one price a minute, so the same market could read about 14% nearer or farther depending on which second those prices fell on, and near the minimum that alone could decide a buy. It now uses every overlapping move. The minimum you set keeps its meaning.
+- **Closing Sniper: Strike Distance Hold** (10 seconds by default). With Min Strike Distance on, the distance must stay at or above the minimum this long before a buy, so a momentary price tick no longer counts. Expect fewer buys: about 3 in 10 fewer on BTC, ETH and SOL in a replay of past trades, and about 4 in 10 fewer on XRP and DOGE. It makes a loss rarer, not smaller. Set it to 0 to buy the first moment the distance clears. Nothing changes while Min Strike Distance is 0.
+
 ## 2.2.2 (2026-12-27)
 
 - **Closing Sniper: Min Strike Distance** (off by default). Skips a buy when the price sits too close to the strike for the time left, counted in expected moves. **Count Recent Swings** makes it stricter when the last ten minutes were choppier than the last hour. A floor above 0 needs about 40 minutes of prices after an engine restart and refuses every buy until then. No setup profile changes either setting.

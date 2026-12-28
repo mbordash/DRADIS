@@ -354,6 +354,8 @@ fn default_sniper_max_ask()            -> Decimal { config::SNIPER_MAX_ASK }
 fn default_sniper_hold_floor()         -> Decimal { config::SNIPER_HOLD_FLOOR }
 fn default_sniper_hold_secs()          -> i64     { crate::venues::SNIPER_HOLD_SECS }
 fn default_sniper_window_secs()        -> i64     { crate::venues::SNIPER_WINDOW_SECS }
+/// Long enough to pass over a blip in the price, short beside the entry window.
+fn default_sniper_z_hold_secs()        -> i64     { 10 }
 fn default_bookline_max_exposure_usdc() -> Decimal { config::BOOKLINE_MAX_EXPOSURE_USDC }
 fn default_helm_enabled() -> bool { config::HELM_ENABLED }
 fn default_helm_live_enabled() -> bool { config::HELM_LIVE_ENABLED }
@@ -1756,6 +1758,10 @@ pub struct DynamicConfig {
     /// minutes' volatility instead of the last hour's alone.
     #[serde(default)]
     pub sniper_z_recent_vol: bool,
+    /// Seconds the distance must have held at or above the minimum before a buy;
+    /// does nothing while the minimum is 0.
+    #[serde(default = "default_sniper_z_hold_secs")]
+    pub sniper_z_hold_secs: i64,
     /// Sell when the oracle crosses the strike against the position; off holds
     /// every position to settlement.
     #[serde(default)]
@@ -2212,6 +2218,7 @@ impl Default for DynamicConfig {
             sniper_window_secs: crate::venues::SNIPER_WINDOW_SECS,
             sniper_min_z: Decimal::ZERO,
             sniper_z_recent_vol: false,
+            sniper_z_hold_secs: default_sniper_z_hold_secs(),
             sniper_exit_on_cross: false,
             helm_enabled: config::HELM_ENABLED,
             helm_live_enabled: config::HELM_LIVE_ENABLED,
@@ -4095,7 +4102,7 @@ mod tests {
             "anchor_exit_enabled", "anchor_take_profit_pct", "anchor_exit_fair_edge",
             "sniper_enabled", "sniper_contracts", "sniper_max_exposure_usdc", "sniper_min_ask",
             "sniper_max_ask", "sniper_hold_floor", "sniper_hold_secs", "sniper_window_secs",
-            "sniper_min_z", "sniper_z_recent_vol", "sniper_exit_on_cross",
+            "sniper_min_z", "sniper_z_recent_vol", "sniper_z_hold_secs", "sniper_exit_on_cross",
             "helm_enabled", "helm_live_enabled", "helm_max_exposure_usdc",
             "helm_max_open_intents", "helm_entry_window_secs", "helm_min_secs_to_close",
             "helm_fee_verdict_enforce", "helm_fee_max_ratio", "helm_fee_max_notional_pct",
@@ -4132,6 +4139,7 @@ mod tests {
         assert_eq!(cfg.sniper_window_secs, crate::venues::SNIPER_WINDOW_SECS);
         assert_eq!(cfg.sniper_hold_secs, crate::venues::SNIPER_HOLD_SECS);
         assert!(cfg.sniper_min_z.is_zero() && !cfg.sniper_z_recent_vol, "an old row must not gain a floor");
+        assert_eq!(cfg.sniper_z_hold_secs, 10, "a floor already set gains the hold");
         assert!(!cfg.sniper_exit_on_cross, "an old row must not gain an exit");
         assert_eq!(cfg.momentum_resting_tp_enabled, config::MOMENTUM_RESTING_TP_ENABLED);
         assert_eq!(cfg.momentum_max_break_even_win_rate, config::MOMENTUM_MAX_BREAK_EVEN_WIN_RATE);

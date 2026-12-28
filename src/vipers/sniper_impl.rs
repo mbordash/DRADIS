@@ -29,7 +29,8 @@
 //!    and the ask shows enough contracts for the order.
 //! 5. With `sniper_min_z` above 0 (off by default), only while the oracle sits at
 //!    least that many expected moves past the strike on the favorite's side
-//!    ([`strike_z`]); a distance that cannot be measured refuses the entry.
+//!    ([`strike_z`]), and has for `sniper_z_hold_secs` without a break; a
+//!    distance that cannot be measured refuses the entry.
 //! 6. One position per market, inside the squadron's exposure cap; taker at the
 //!    ask; held to settlement, unless `sniper_exit_on_cross` is on (off by
 //!    default): then it sells when the oracle crosses the strike against the
@@ -69,10 +70,15 @@ pub const KIND: &str = "sniper";
 const MAX_SNAPSHOT_AGE_SECS: i64 = 10;
 /// Evaluations further apart than this break a hold run: the bid was not being
 /// watched, so it cannot be said to have held. Loose enough for a slow tick
-/// (Kalshi's dashboard pass runs inline) not to cost a run; the loops tick every
-/// 50 ms, so even the 30 s Polymarket International hold is watched hundreds of
-/// times, not two or three.
+/// (Kalshi's dashboard pass runs inline) not to cost a run; the loops tick at
+/// least twice a second (every 50 ms on Polymarket International), so even its
+/// 30 s hold is watched hundreds of times, not two or three.
 const HOLD_GAP_SECS: i64 = 15;
+/// The same for the strike distance, whose hold is only seconds long: a gap near
+/// the hold itself would let two readings pass for a run. Kalshi's inline account
+/// syncs usually take well under this; one that stalls for longer starts the hold
+/// again, so a slow venue delays a buy and never lets one through unwatched.
+const Z_GAP_SECS: i64 = 4;
 /// The venue loops' default last-minute entry cutoff on a 15-minute market.
 const ULTRA_ENTRY_CUTOFF_SECS: i64 = 60;
 /// Runs not touched for this long are dropped (markets rotate every 15 minutes).
@@ -141,20 +147,37 @@ fn run_key(squadron: &str, market_yes_token: &str) -> String {
 }
 
 /// Record this tick's observation and return how long the favorite's bid has
-/// held above the floor (0 when it does not hold now). A side change, a bid
-/// under the floor, or a gap in evaluations longer than `HOLD_GAP_SECS` starts
-/// the run again.
+/// held above the floor (0 when it does not hold now).
 fn observe(key: &str, side: Fav, bid_holds: bool, now: DateTime<Utc>) -> i64 {
+    track(key, side, bid_holds, HOLD_GAP_SECS, now)
+}
+
+/// The strike distance's own run, per rule: changing the minimum or how it is
+/// measured starts a new one, as time held under the old rule says nothing.
+fn z_run_key(key: &str, dc: &crate::helpers::dynamic_config::DynamicConfig) -> String {
+    format!("{key}|z|{}|{}", dc.sniper_min_z.normalize(), dc.sniper_z_recent_vol)
+}
+
+/// How long the strike distance has held at or above its minimum. Half the hold
+/// is the longest it may go unwatched, so a short hold still needs readings
+/// inside it.
+fn observe_z(z_key: &str, side: Fav, clears: bool, hold: i64, now: DateTime<Utc>) -> i64 {
+    track(z_key, side, clears, Z_GAP_SECS.min((hold / 2).max(1)), now)
+}
+
+/// Seconds a condition has held without a break. A side change, a tick where it
+/// does not hold, or more than `max_gap` between evaluations starts it again.
+fn track(key: &str, side: Fav, holds: bool, max_gap: i64, now: DateTime<Utc>) -> i64 {
     let mut m = runs().lock().unwrap_or_else(|p| p.into_inner());
     if m.len() > 256 {
         m.retain(|_, r| (now - r.last).num_seconds() <= RUN_PRUNE_SECS);
     }
-    if !bid_holds {
+    if !holds {
         m.remove(key);
         return 0;
     }
     let r = m.entry(key.to_string()).or_insert(Run { side, since: now, last: now });
-    if r.side != side || (now - r.last).num_seconds() > HOLD_GAP_SECS {
+    if r.side != side || (now - r.last).num_seconds() > max_gap {
         *r = Run { side, since: now, last: now };
     }
     r.last = now;
@@ -162,22 +185,29 @@ fn observe(key: &str, side: Fav, bid_holds: bool, now: DateTime<Utc>) -> i64 {
 }
 
 // ── [E135/E140] Strike distance ──────────────────────────────────────────────
-// The same arithmetic, sampling and minimums as the paper scripts the floor was
-// tested with (sniper_zfloor: 60-minute volatility; sniper_zfloor_v2: the larger
-// of the 60- and 10-minute ones), so a floor set here means what it meant there.
+// One-minute moves over the last hour and ten-second moves over the last ten
+// minutes, as in the paper scripts the floor was tested with (sniper_zfloor,
+// sniper_zfloor_v2), but overlapping: a move is taken from every sample, not
+// from one a minute. With one a minute the reading depended on which second the
+// samples happened to land on, by about 14%, and near the floor that alone
+// decided four entries in ten (2026-12-28 study, after a loss that passed at
+// 2.29 on a reading the steadier one puts at 2.11).
 
-/// Minute samples kept for the 60-minute volatility.
-const SLOW_STEP_SECS: i64 = 60;
-const SLOW_KEEP: usize = 61;
-/// A return across a longer gap is not one step of the walk, and is skipped.
+/// Prices kept for the last hour's volatility, and the move they are read over.
+const SLOW_STEP_SECS: i64 = 10;
+const SLOW_LAG_SECS: i64 = 60;
+const SLOW_KEEP: usize = 361;
+/// A move across a longer gap is not one step of the walk, and is skipped.
 const SLOW_MAX_GAP_SECS: i64 = 180;
-/// Ten-second samples kept for the 10-minute volatility.
-const FAST_STEP_SECS: i64 = 10;
-const FAST_KEEP: usize = 126;
+/// Less than this watched and the volatility is unknown.
+const SLOW_MIN_COVER_SECS: i64 = 2_400;
+/// The same for the last ten minutes'.
+const FAST_STEP_SECS: i64 = 1;
+const FAST_LAG_SECS: i64 = 10;
+const FAST_KEEP: usize = 601;
 const FAST_MAX_GAP_SECS: i64 = 30;
+const FAST_MIN_COVER_SECS: i64 = 400;
 const FAST_WINDOW_SECS: i64 = 600;
-/// Fewer returns than this and a volatility is unknown.
-const MIN_RETURNS: usize = 40;
 /// The settlement averages the index over the last minute, so about half of it
 /// does not add to the distance the price can still travel.
 const SETTLE_AVG_SECS: i64 = 30;
@@ -199,22 +229,25 @@ impl OraclePath {
     }
 }
 
-/// Variance of the log return per second, or `None` with too few returns.
-fn variance_per_sec(samples: impl Iterator<Item = (i64, f64)>, max_gap: i64) -> Option<f64> {
-    let (mut sum, mut secs, mut n) = (0.0, 0i64, 0usize);
-    let mut prev: Option<(i64, f64)> = None;
-    for (t, p) in samples {
-        if let Some((t0, p0)) = prev {
-            let dt = t - t0;
-            if dt > 0 && dt <= max_gap {
-                sum += (p / p0).ln().powi(2);
-                secs += dt;
-                n += 1;
-            }
+/// Variance of the log return per second from overlapping moves: each sample
+/// against the latest one at least `lag` seconds before it. Matched by time, not
+/// by position, so a slow tick stretches one move instead of skewing them all.
+/// `None` with under `min_cover` seconds watched.
+fn variance_per_sec(samples: impl Iterator<Item = (i64, f64)>, lag: i64, max_gap: i64, min_cover: i64) -> Option<f64> {
+    let s: Vec<(i64, f64)> = samples.collect();
+    let (mut sum, mut secs, mut cover, mut j) = (0.0, 0i64, 0i64, 0usize);
+    for i in 1..s.len() {
+        let (t, p) = s[i];
+        let step = t - s[i - 1].0;
+        if step <= max_gap { cover += step; }
+        while s[j + 1].0 <= t - lag { j += 1; }
+        let dt = t - s[j].0;
+        if dt >= lag && dt <= max_gap {
+            sum += (p / s[j].1).ln().powi(2);
+            secs += dt;
         }
-        prev = Some((t, p));
     }
-    (n >= MIN_RETURNS && secs > 0).then(|| sum / secs as f64)
+    (cover >= min_cover && secs > 0).then(|| sum / secs as f64)
 }
 
 /// How far past the strike the oracle sits on the favorite's side, in expected
@@ -232,6 +265,7 @@ struct StrikeZ {
 type Unknown = &'static str;
 const NO_STRIKE: Unknown = "the market's strike price is not known yet";
 const NO_ORACLE: Unknown = "no oracle price";
+const NOT_YET: Unknown = "the entry window is not open yet";
 const WARMING_UP: Unknown = "still collecting prices, about 40 minutes after an engine start";
 const FLAT: Unknown = "the price has not moved in the last hour";
 const NO_RECENT: Unknown = "too few prices in the last ten minutes";
@@ -239,12 +273,12 @@ const NO_RECENT: Unknown = "too few prices in the last ten minutes";
 fn strike_z(path: &OraclePath, side: Fav, oracle: f64, strike: f64, now: i64, secs_to_close: i64) -> std::result::Result<StrikeZ, Unknown> {
     if !(strike.is_finite() && strike > 0.0) { return Err(NO_STRIKE); }
     if !(oracle.is_finite() && oracle > 0.0) { return Err(NO_ORACLE); }
-    let v60 = variance_per_sec(path.slow.iter().copied(), SLOW_MAX_GAP_SECS).ok_or(WARMING_UP)?;
+    let v60 = variance_per_sec(path.slow.iter().copied(), SLOW_LAG_SECS, SLOW_MAX_GAP_SECS, SLOW_MIN_COVER_SECS).ok_or(WARMING_UP)?;
     // A price that never moved gives no volatility to measure against.
     if v60 <= 0.0 { return Err(FLAT); }
     let v10 = variance_per_sec(
-        path.fast.iter().copied().filter(|(t, _)| *t >= now - FAST_WINDOW_SECS).chain(std::iter::once((now, oracle))),
-        FAST_MAX_GAP_SECS);
+        path.fast.iter().copied().filter(|(t, _)| *t >= now - FAST_WINDOW_SECS && *t < now).chain(std::iter::once((now, oracle))),
+        FAST_LAG_SECS, FAST_MAX_GAP_SECS, FAST_MIN_COVER_SECS);
     let tau = (secs_to_close - SETTLE_AVG_SECS).max(MIN_TAU_SECS) as f64;
     let gap = match side { Fav::Yes => (oracle / strike).ln(), Fav::No => (strike / oracle).ln() };
     let z = |v: f64| gap / (v * tau).sqrt();
@@ -428,6 +462,8 @@ impl Strategy for SniperStrategy {
         // favorite that settled early is ready the moment the window opens. A
         // quiet book (an old snapshot) does not break it: nothing has changed.
         let Some(side) = favorite(snap.yes_bid, snap.yes_ask, snap.yes_ask_depth, snap.no_bid, snap.no_ask, snap.no_ask_depth) else {
+            // Nothing to measure a distance for: its hold is broken.
+            runs().lock().unwrap_or_else(|p| p.into_inner()).remove(&z_run_key(&key, dc));
             idle("no clear favorite (no bid leads and no ask on either side)");
             return Ok(StrategySignal::NoSignal);
         };
@@ -436,6 +472,22 @@ impl Strategy for SniperStrategy {
             Fav::No => (market.no_token.clone(), snap.no_bid, snap.no_ask, snap.no_ask_depth, market.no_fee_bps),
         };
         let held = observe(&key, side, bid > Decimal::ZERO && bid >= dc.sniper_hold_floor, now);
+
+        // Measured from just before the window opens, whatever the checks below
+        // say, so the distance's own hold runs alongside them and not after.
+        // Measured with the floor off too, for the entry's logged reason.
+        let z = if t > dc.sniper_window_secs + dc.sniper_z_hold_secs.max(0) { Err(NOT_YET) } else {
+            match (market.strike_price.and_then(|k| k.to_f64()), snap.oracle_price.to_f64().filter(|_| ctx.has_price_feed)) {
+                (None, _) => Err(NO_STRIKE),
+                (_, None) => Err(NO_ORACLE),
+                (Some(strike), Some(oracle)) => paths().lock().unwrap_or_else(|e| e.into_inner())
+                    .get(&ctx.squadron_id).ok_or(NO_ORACLE)
+                    .and_then(|p| strike_z(p, side, oracle, strike, now.timestamp(), t)),
+            }
+        };
+        let floor_on = dc.sniper_min_z > Decimal::ZERO;
+        let cleared = z_floor(dc.sniper_min_z, dc.sniper_z_recent_vol, z);
+        let z_held = if floor_on { observe_z(&z_run_key(&key, dc), side, cleared.is_ok(), dc.sniper_z_hold_secs, now) } else { 0 };
 
         if t <= 0 {
             idle("market closed");
@@ -464,16 +516,13 @@ impl Strategy for SniperStrategy {
             idle("order book is stale");
             return Ok(StrategySignal::NoSignal);
         }
-        // Measured with the floor off too, for the entry's logged reason.
-        let z = match (market.strike_price.and_then(|k| k.to_f64()), snap.oracle_price.to_f64().filter(|_| ctx.has_price_feed)) {
-            (None, _) => Err(NO_STRIKE),
-            (_, None) => Err(NO_ORACLE),
-            (Some(strike), Some(oracle)) => paths().lock().unwrap_or_else(|e| e.into_inner())
-                .get(&ctx.squadron_id).ok_or(NO_ORACLE)
-                .and_then(|p| strike_z(p, side, oracle, strike, now.timestamp(), t)),
-        };
-        if let Err(why) = z_floor(dc.sniper_min_z, dc.sniper_z_recent_vol, z) {
+        if let Err(why) = cleared {
             idle(&why);
+            return Ok(StrategySignal::NoSignal);
+        }
+        if floor_on && z_held < dc.sniper_z_hold_secs {
+            idle(&format!("strike distance has held at or above the {} minimum for {}s of {}s",
+                dc.sniper_min_z, z_held, dc.sniper_z_hold_secs));
             return Ok(StrategySignal::NoSignal);
         }
         // The loop would drop the entry in these cases; say so here instead of
@@ -513,8 +562,9 @@ impl Strategy for SniperStrategy {
             return Ok(StrategySignal::NoSignal);
         }
 
-        let distance = z.ok().map(|z| format!(", z {:.2}{}", z.hour,
-            z.recent.map(|r| format!(", recent z {r:.2}")).unwrap_or_default())).unwrap_or_default();
+        let distance = z.ok().map(|z| format!(", z {:.2}{}{}", z.hour,
+            z.recent.map(|r| format!(", recent z {r:.2}")).unwrap_or_default(),
+            if floor_on { format!(", cleared for {z_held}s") } else { String::new() })).unwrap_or_default();
         let why = format!("{} favorite at {}, bid held at or above {} for {}s, {}s to close{}",
             side.label(), ask, dc.sniper_hold_floor, held, t, distance);
         // Debug only: the dispatcher logs the fill, and the loop may still
@@ -706,6 +756,80 @@ mod tests {
         assert!(strike_z(&p, Fav::Yes, up, k, 0, 5).unwrap().hour.is_finite());
     }
 
+    /// A repeatable random walk of `n` seconds, one price a second.
+    fn walk(n: i64) -> Vec<f64> {
+        let (mut x, mut seed, mut out) = (0.0f64, 12_345u64, Vec::new());
+        for _ in 0..n {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            x += ((seed >> 40) as f64 / (1u64 << 24) as f64 - 0.5) * 2.0e-4;
+            out.push(50_000.0 * x.exp());
+        }
+        out
+    }
+
+    #[test]
+    fn the_reading_does_not_depend_on_which_second_sampling_began() {
+        let px = walk(5_000);
+        let (now, last) = (4_999i64, px[4_999]);
+        let read = |start: i64| {
+            let mut p = OraclePath::default();
+            for t in start..=now { p.push(t, px[t as usize]); }
+            strike_z(&p, Fav::Yes, last, last * 0.998, now, 200).unwrap()
+        };
+        let all: Vec<StrikeZ> = (0..60).map(read).collect();
+        let spread = |f: &dyn Fn(&StrikeZ) -> f64| {
+            let v: Vec<f64> = all.iter().map(f).collect();
+            let (lo, hi) = (v.iter().cloned().fold(f64::MAX, f64::min), v.iter().cloned().fold(f64::MIN, f64::max));
+            (hi - lo) / lo
+        };
+        assert!(spread(&|z| z.hour) < 0.03, "{}", spread(&|z| z.hour));
+        assert!(spread(&|z| z.recent.unwrap()) < 0.03, "{}", spread(&|z| z.recent.unwrap()));
+        // One price a minute, as it used to be read, moves far more.
+        let old: Vec<f64> = (0..60).map(|q| (0..60).map(|k| {
+            let t = (now - q - 60 * k) as usize;
+            (px[t] / px[t - 60]).ln().powi(2)
+        }).sum::<f64>().sqrt()).collect();
+        let (lo, hi) = (old.iter().cloned().fold(f64::MAX, f64::min), old.iter().cloned().fold(f64::MIN, f64::max));
+        assert!((hi - lo) / lo > 0.10, "{}", (hi - lo) / lo);
+    }
+
+    #[test]
+    fn a_move_is_matched_by_time_and_a_gap_is_not_one() {
+        let v = |s: &[(i64, f64)], cover| variance_per_sec(s.iter().copied(), 10, 30, cover);
+        // One 1% step seen by every sample within ten seconds after it, over 20 s.
+        let steady: Vec<(i64, f64)> = (0..=20).map(|t| (t, if t < 5 { 100.0 } else { 101.0 })).collect();
+        let step = (101.0f64 / 100.0).ln().powi(2);
+        assert!((v(&steady, 20).unwrap() - 5.0 * step / 110.0).abs() < 1e-12);
+        // Samples 3 s apart: each move spans 12 s and is counted as 12 s.
+        let slow: Vec<(i64, f64)> = (0..=8).map(|i| (i * 3, 100.0 * (i as f64 * 0.001).exp())).collect();
+        assert!((v(&slow, 20).unwrap() - 0.004f64.powi(2) / 12.0).abs() < 1e-12);
+        // A 100 s hole is neither a move nor time watched.
+        let mut hole: Vec<(i64, f64)> = (0..=20).map(|t| (t, 100.0)).collect();
+        hole.extend((120..=140).map(|t| (t, 200.0)));
+        assert_eq!(v(&hole, 40), Some(0.0));
+        assert_eq!(v(&hole, 41), None);
+        assert_eq!(v(&[], 0), None);
+        assert_eq!(v(&[(0, 100.0)], 0), None);
+    }
+
+    #[test]
+    fn the_distance_hold_starts_again_on_a_dip_a_flip_or_a_gap() {
+        let k = "sq|z-run-1";
+        assert_eq!(observe_z(k, Fav::No, true, 10, at(0)), 0);
+        assert_eq!(observe_z(k, Fav::No, true, 10, at(4)), 4);
+        assert_eq!(observe_z(k, Fav::No, false, 10, at(5)), 0);
+        assert_eq!(observe_z(k, Fav::No, true, 10, at(6)), 0);
+        assert_eq!(observe_z(k, Fav::No, true, 10, at(9)), 3);
+        assert_eq!(observe_z(k, Fav::Yes, true, 10, at(10)), 0);
+        assert_eq!(observe_z(k, Fav::Yes, true, 10, at(15)), 0, "5 s unwatched");
+        // Another run started meanwhile leaves this one alone.
+        assert_eq!(observe("sq|z-run-bid", Fav::Yes, true, at(16)), 0);
+        assert_eq!(observe_z(k, Fav::Yes, true, 10, at(17)), 2);
+        // A short hold needs readings inside it: 3 s unwatched is not 3 s held.
+        assert_eq!(observe_z("sq|z-run-2", Fav::Yes, true, 3, at(0)), 0);
+        assert_eq!(observe_z("sq|z-run-2", Fav::Yes, true, 3, at(3)), 0);
+    }
+
     #[test]
     fn a_choppy_last_ten_minutes_lowers_only_the_recent_z() {
         // Alternating ticks cancel on the minute, so the slow samples are set.
@@ -727,8 +851,10 @@ mod tests {
         let mut p = minute_path(6.0);
         assert_eq!(strike_z(&p, Fav::Yes, 0.0, 50_000.0, 0, 200), Err(NO_ORACLE));
         assert_eq!(strike_z(&p, Fav::Yes, 50_000.0, 0.0, 0, 200), Err(NO_STRIKE));
-        while p.slow.len() > MIN_RETURNS { p.slow.pop_front(); }
-        assert_eq!(strike_z(&p, Fav::Yes, 50_100.0, 50_000.0, 0, 200), Err(WARMING_UP), "39 returns");
+        while p.slow.len() > 41 { p.slow.pop_front(); }
+        assert!(strike_z(&p, Fav::Yes, 50_100.0, 50_000.0, 0, 200).is_ok(), "40 minutes");
+        p.slow.pop_front();
+        assert_eq!(strike_z(&p, Fav::Yes, 50_100.0, 50_000.0, 0, 200), Err(WARMING_UP), "39 minutes");
         assert_eq!(strike_z(&minute_path(0.0), Fav::Yes, 50_100.0, 50_000.0, 0, 200), Err(FLAT));
     }
 
@@ -765,7 +891,7 @@ mod tests {
         use crate::helpers::dynamic_config::DynamicConfig;
         use crate::state::{MarketConfig, MarketSnapshot, PositionMap};
         use std::sync::Arc;
-        let run = |min_z: Decimal, primed: bool, tag: &'static str| async move {
+        let run_at = |secs: i64, min_z: Decimal, primed: bool, hold: i64, tag: &'static str| async move {
             let now = Utc::now();
             let mut dc = DynamicConfig::default();
             dc.ghost_mode = true;
@@ -776,14 +902,15 @@ mod tests {
             dc.sniper_contracts = dec!(5);
             dc.sniper_max_exposure_usdc = dec!(5);
             dc.sniper_min_z = min_z;
+            dc.sniper_z_hold_secs = hold;
             let market = MarketConfig {
                 yes_token: crate::venues::core::MarketId::new(format!("{tag}-y")),
                 no_token: crate::venues::core::MarketId::new(format!("{tag}-n")),
                 market_name: tag.into(), strike_price: Some(dec!(50000)), window_secs: Some(900),
-                market_close_time: Some(now + chrono::Duration::seconds(200)),
+                market_close_time: Some(now + chrono::Duration::seconds(secs)),
                 is_neg_risk: false, condition_id: "cid".into(), yes_fee_bps: 0, no_fee_bps: 0,
             };
-            // 9 bp over the strike with 200 s left: z ~0.9 at 6 bp a minute.
+            // 9 bp over the strike; with 200 s left that is z ~0.9 at 6 bp a minute.
             let zero = Decimal::ZERO;
             let snap = MarketSnapshot {
                 yes_bid: dec!(0.97), yes_bid_depth: dec!(100), yes_ask: dec!(0.975), yes_ask_depth: dec!(100),
@@ -817,11 +944,30 @@ mod tests {
                 .find(|v| v.strategy == STRATEGY_NAME).and_then(|v| v.last_reason).unwrap_or_default();
             (matches!(sig, StrategySignal::Entry { .. }), reason)
         };
-        assert!(run(dec!(0), false, "z-off").await.0, "off: buys with nothing measured");
-        assert!(run(dec!(0.5), true, "z-clear").await.0, "cleared");
-        let (bought, why) = run(dec!(2.25), true, "z-under").await;
+        let run = |min_z, primed, hold, tag| run_at(200, min_z, primed, hold, tag);
+        assert!(run(dec!(0), false, 10, "z-off").await.0, "off: buys with nothing measured");
+        assert!(run(dec!(0.5), true, 0, "z-clear").await.0, "cleared");
+        // Cleared, but only just: it waits, and buys once the run is long enough.
+        let (bought, why) = run(dec!(0.5), true, 10, "z-hold").await;
+        assert!(!bought && why.contains("for 0s of 10s"), "{why}");
+        let began = Utc::now() - chrono::Duration::seconds(12);
+        runs().lock().unwrap().insert(format!("{}|z|0.5|false", run_key("z-hold", "z-hold-y")),
+            Run { side: Fav::Yes, since: began, last: Utc::now() });
+        assert!(run(dec!(0.5), true, 10, "z-hold").await.0, "held long enough");
+        // Time held at 0.5 does not count toward a minimum raised to 0.6.
+        let (bought, why) = run(dec!(0.6), true, 10, "z-hold").await;
+        assert!(!bought && why.contains("for 0s of 10s"), "{why}");
+        // The hold starts its own length before the window, while the entry is
+        // still refused for being early, and not sooner.
+        let begun = |tag: &str| runs().lock().unwrap().contains_key(&format!("{}|z|0.3|false", run_key(tag, &format!("{tag}-y"))));
+        let window = DynamicConfig::default().sniper_window_secs;
+        let (bought, why) = run_at(window + 6, dec!(0.3), true, 10, "z-pre").await;
+        assert!(!bought && why.contains("outside the last") && begun("z-pre"), "{why}");
+        run_at(window + 20, dec!(0.3), true, 10, "z-early").await;
+        assert!(!begun("z-early"));
+        let (bought, why) = run(dec!(2.25), true, 0, "z-under").await;
         assert!(!bought && why.contains("is under the 2.25 minimum"), "{why}");
-        let (bought, why) = run(dec!(2.25), false, "z-cold").await;
+        let (bought, why) = run(dec!(2.25), false, 0, "z-cold").await;
         assert!(!bought && why.contains(WARMING_UP), "{why}");
     }
 

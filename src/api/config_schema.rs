@@ -1451,13 +1451,18 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
             v.push(F::new(g, e, "sniper_min_z", "Min Strike Distance", "decimal", false,
                 "Skip a buy unless the price is at least this many expected moves past the strike on the favorite's \
                  side. An expected move is how far the price typically travels in the time left. 0 (the default) \
-                 turns this off. 2.25 is the level under test; it refuses about two thirds of the buys, and has not \
-                 been shown to improve results. Needs about 40 minutes of prices after an engine restart: until then \
+                 turns this off. 2.25 is the level under test; it refuses most buys, and has not been shown to improve \
+                 results. It makes a loss rarer, not smaller: a position held to settlement still loses its whole cost. Needs about 40 minutes of prices after an engine restart: until then \
                  a floor above 0 refuses every buy.").range(0.0, 6.0).step(0.05).classes(&["crypto"]));
             v.push(F::new(g, e, "sniper_z_recent_vol", "Count Recent Swings", "bool", false,
                 "For Min Strike Distance: size the expected move by the last ten minutes when they were choppier than \
                  the last hour, which makes the floor stricter in a sudden swing. Off uses the last hour alone. Does \
                  nothing while Min Strike Distance is 0.").classes(&["crypto"]));
+            v.push(F::new(g, e, "sniper_z_hold_secs", "Strike Distance Hold", "secs", false,
+                "For Min Strike Distance: how long the distance must have stayed at or above the minimum, without a \
+                 break, before a buy, so a momentary price tick does not count (default 10 s). A longer hold refuses \
+                 more buys. 0 buys the first moment it clears. Does nothing while Min Strike Distance is 0.")
+                .range(0.0, 120.0).step(1.0).classes(&["crypto"]));
             v.push(F::new(g, e, "sniper_exit_on_cross", "Sell On Strike Cross", "bool", false,
                 "Sell a held position when the price crosses the strike against it while its bid is between 0.50 and \
                  0.90, instead of holding to settlement. It can cut a full loss to roughly half, but it also sells \

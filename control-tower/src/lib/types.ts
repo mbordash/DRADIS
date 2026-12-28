@@ -329,6 +329,8 @@ export interface DynamicConfig {
   sniper_min_z?: string;
   /** [E140] Measure it by the choppier of the last hour and the last ten minutes. */
   sniper_z_recent_vol?: boolean;
+  /** Seconds the distance must have held at or above the minimum before a buy. */
+  sniper_z_hold_secs?: number;
   /** Sell when the price crosses the strike against the position; off holds to settlement. */
   sniper_exit_on_cross?: boolean;
 
