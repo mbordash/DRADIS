@@ -112,6 +112,10 @@ pub enum PlacementFault {
 /// the venue ever rewords the message. Matching a bare "425" would be unsafe:
 /// token ids and share amounts appear in these strings.
 pub fn classify_placement_error(e: &anyhow::Error) -> PlacementFault {
+    // Never sent, and no fault of the viper's.
+    if crate::venues::journal::not_recorded(e) {
+        return PlacementFault::VenueUnavailable;
+    }
     let es = e.to_string().to_lowercase();
     if es.contains("order manager not ready") || es.contains("error(425") {
         return PlacementFault::VenueUnavailable;
@@ -306,6 +310,59 @@ pub async fn place_limit_order_filled(
     // Every Polymarket International order passes through here or the batch
     // below, so this is where a retired instance stops trading (E64).
     crate::helpers::migration::refuse_if_retired()?;
+    // [B184] On disk before it is sent.
+    let intent = journal_intent(token_id, side, quantity, limit_price, _fee_rate_bps, order_type, post_only);
+    let entry = crate::venues::journal::begin(&intent, "").await?;
+    let sent = send_limit_order(
+        client, nonce_manager, signer, safe_address, eoa_address, verifying_contract,
+        token_id, side, quantity, limit_price, order_type, post_only, expiration_secs, http,
+    ).await;
+    let lost = sent.as_ref().is_err_and(placement_outcome_unknown);
+    if lost && matches!(side, Side::Buy) { hold_lost_repair(&intent); }
+    let (making, taking) = sent.as_ref().map(|(_, m, t)| (*m, *t)).unwrap_or_default();
+    let result = sent.map(|(id, ..)| crate::venues::core::Fill {
+        order_id: crate::venues::core::OrderId(id), market: token_id.clone(),
+        filled: if matches!(side, Side::Buy) { taking } else { making }, price: limit_price, fee: Decimal::ZERO,
+    });
+    entry.finish(&result, lost).await;
+    result.map(|f| (f.order_id.0, making, taking))
+}
+
+fn journal_intent(token: &MarketId, side: Side, quantity: Decimal, price: Decimal, fee_bps: u16, tif: TimeInForce, post_only: bool) -> crate::venues::core::OrderIntent {
+    use crate::venues::core::Side as S;
+    crate::venues::core::OrderIntent {
+        market: token.clone(), side: if matches!(side, Side::Buy) { S::Buy } else { S::Sell }, quantity, price, tif,
+        post_only, expiration_secs: 0, is_neg_risk: false, fee_bps,
+    }
+}
+
+/// A repair buy (its owner says so) whose answer was lost: held here, since the
+/// repair paths have no hold of their own.
+fn hold_lost_repair(intent: &crate::venues::core::OrderIntent) {
+    let o = crate::venues::journal::owner();
+    if o.kind == crate::venues::journal::Kind::Pair {
+        let u = crate::venues::unknown::UnknownOutcome { reference: String::new(), sent_at: chrono::Utc::now(), leg: intent.market.clone() };
+        crate::venues::unknown::hold_repair(&o.squadron, &o.strategy, intent, &o.market_name, &u);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_limit_order(
+    client: &Arc<ClobClient<Authenticated<Normal>>>,
+    nonce_manager: &Arc<AtomicU64>,
+    signer: &LocalSigner<alloy::signers::k256::ecdsa::SigningKey>,
+    safe_address: Address,
+    eoa_address: Address,
+    verifying_contract: Address,
+    token_id: &MarketId,
+    side: Side,
+    quantity: Decimal,
+    limit_price: Decimal,
+    order_type: TimeInForce,
+    post_only: bool,
+    expiration_secs: u64,
+    http: &reqwest::Client,
+) -> Result<(String, Decimal, Decimal)> {
     // Convert the neutral key to the on-chain id at the venue boundary (slice 2b).
     let token_id = u256_from_market_id(token_id)?;
     // Map the neutral TIF onto the SDK enum once, at the venue boundary.
@@ -469,6 +526,58 @@ pub async fn place_limit_orders_atomic(
     expiration_b: u64,
     http: &reqwest::Client,
 ) -> Result<(String, String)> {
+    crate::helpers::migration::refuse_if_retired()?;
+    // [B184] Both on disk before the batch is sent.
+    let entry_a = crate::venues::journal::begin(&journal_intent(token_id_a, side_a, quantity_a, price_a, 0, order_type_a, post_only_a), "").await?;
+    let entry_b = match crate::venues::journal::begin(&journal_intent(token_id_b, side_b, quantity_b, price_b, 0, order_type_b, post_only_b), "").await {
+        Ok(b) => b,
+        Err(e) => { entry_a.unsent().await; return Err(e); }
+    };
+    let sent = send_limit_orders_atomic(
+        client, nonce_manager, signer, safe_address, eoa_address,
+        vc_a, token_id_a, side_a, quantity_a, price_a, order_type_a, post_only_a, expiration_a,
+        vc_b, token_id_b, side_b, quantity_b, price_b, order_type_b, post_only_b, expiration_b, http,
+    ).await;
+    let lost = sent.as_ref().is_err_and(placement_outcome_unknown);
+    // A batch answers with order ids only, so no fill is recorded.
+    let row = |id: Option<&String>, leg: &MarketId, price: Decimal| match (id, &sent) {
+        (Some(id), _) => Ok(crate::venues::core::Fill { order_id: crate::venues::core::OrderId(id.clone()), market: leg.clone(), filled: Decimal::ZERO, price, fee: Decimal::ZERO }),
+        (None, Err(e)) => Err(anyhow::anyhow!("{e:#}")),
+        (None, Ok(_)) => Err(anyhow::anyhow!("no order id")),
+    };
+    let ids = sent.as_ref().ok();
+    entry_a.finish(&row(ids.map(|x| &x.0), token_id_a, price_a), lost).await;
+    entry_b.finish(&row(ids.map(|x| &x.1), token_id_b, price_b), lost).await;
+    sent
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_limit_orders_atomic(
+    client: &Arc<ClobClient<Authenticated<Normal>>>,
+    nonce_manager: &Arc<AtomicU64>,
+    signer: &LocalSigner<alloy::signers::k256::ecdsa::SigningKey>,
+    safe_address: Address,
+    eoa_address: Address,
+    // ── Leg A ──
+    vc_a: Address,
+    token_id_a: &MarketId,
+    side_a: Side,
+    quantity_a: Decimal,
+    price_a: Decimal,
+    order_type_a: TimeInForce,
+    post_only_a: bool,
+    expiration_a: u64,
+    // ── Leg B ──
+    vc_b: Address,
+    token_id_b: &MarketId,
+    side_b: Side,
+    quantity_b: Decimal,
+    price_b: Decimal,
+    order_type_b: TimeInForce,
+    post_only_b: bool,
+    expiration_b: u64,
+    http: &reqwest::Client,
+) -> Result<(String, String)> {
     // Convert the neutral keys to on-chain ids at the venue boundary (slice 2b).
     let token_id_a = u256_from_market_id(token_id_a)?;
     let token_id_b = u256_from_market_id(token_id_b)?;
@@ -487,7 +596,6 @@ pub async fn place_limit_orders_atomic(
             ));
         }
     }
-    crate::helpers::migration::refuse_if_retired()?;
     // Map the neutral TIFs onto the SDK enum once, past the batch-eligibility guard.
     let order_type_a = to_clob(order_type_a);
     let order_type_b = to_clob(order_type_b);

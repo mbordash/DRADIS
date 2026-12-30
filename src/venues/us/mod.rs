@@ -817,12 +817,19 @@ impl UsRetailVenue {
     async fn submit_order(&self, intent: &OrderIntent) -> Result<Fill> {
         // Built first: an order the builder refuses was never sent.
         let body = Self::build_order(intent)?;
+        // [B184] On disk before it is sent.
+        let entry = crate::venues::journal::begin(intent, "").await?;
         let sent_at = chrono::Utc::now();
-        let id = match self.create_order(&body).await {
-            Err(e) if !post_refused(&e) => self.resolve_lost(&intent.market, &body, sent_at, e).await?,
-            answered => answered?,
+        let sent = match self.create_order(&body).await {
+            Err(e) if !post_refused(&e) => self.resolve_lost(&intent.market, &body, sent_at, e).await,
+            answered => answered,
         };
-        Ok(self.confirmed_fill(id, intent).await)
+        let result = match sent {
+            Ok(id) => Ok(self.confirmed_fill(id, intent).await),
+            Err(e) => Err(e),
+        };
+        entry.finish(&result, result.as_ref().is_err_and(|e| crate::venues::unknown::outcome_of(e).is_some())).await;
+        result
     }
 
     /// [B183] The order POST failed without a refusal, so the order may stand.
@@ -958,10 +965,27 @@ impl Execution for UsRetailVenue {
         // Both bodies first: a leg the builder refuses never leaves the other
         // on the book alone.
         let (body_a, body_b) = (Self::build_order(&a)?, Self::build_order(&b)?);
+        // [B184] Both on disk before either is sent, so a failing database
+        // cannot leave one leg alone; and both open until the pair is done.
+        let entry_a = crate::venues::journal::begin(&a, "").await?;
+        let entry_b = match crate::venues::journal::begin(&b, "").await {
+            Ok(x) => x,
+            Err(e) => { entry_a.unsent().await; return Err(e); }
+        };
         let first_sent_at = chrono::Utc::now();
-        let first_id = match self.create_order(&body_a).await {
-            Err(e) if !post_refused(&e) => self.resolve_lost(&a.market, &body_a, first_sent_at, e).await?,
-            answered => answered?,
+        let first = match self.create_order(&body_a).await {
+            Err(e) if !post_refused(&e) => self.resolve_lost(&a.market, &body_a, first_sent_at, e).await,
+            answered => answered,
+        };
+        let first_id = match first {
+            Ok(id) => id,
+            Err(e) => {
+                entry_b.unsent().await;
+                let lost = crate::venues::unknown::outcome_of(&e).is_some();
+                let failed: Result<Fill> = Err(e);
+                entry_a.finish(&failed, lost).await;
+                return failed.map(|f| [f.clone(), f]);
+            }
         };
         let second_sent_at = chrono::Utc::now();
         // [B183] The second leg's fate could not be learned.
@@ -996,7 +1020,10 @@ impl Execution for UsRetailVenue {
             Ok(second_id) => {
                 let first = self.confirmed_fill(first_id, &a).await;
                 let second = self.confirmed_fill(second_id, &b).await;
-                Ok([first, second])
+                let (first, second) = (Ok(first), Ok(second));
+                entry_a.finish(&first, false).await;
+                entry_b.finish(&second, false).await;
+                Ok([first?, second?])
             }
             Err(e) => {
                 let slug = markets::bare_symbol(a.market.as_str()).to_string();
@@ -1020,7 +1047,11 @@ impl Execution for UsRetailVenue {
                         None
                     }
                 };
-                let first = fill_of(first_id, &a, order.as_ref());
+                // After the cancel: a slow write must not leave the leg working.
+                let first = Ok(fill_of(first_id, &a, order.as_ref()));
+                entry_a.finish(&first, false).await;
+                entry_b.finish(&Err(anyhow::anyhow!("{e:#}")), second_unknown).await;
+                let first = first?;
                 if first.filled > Decimal::ZERO || may_still_work {
                     return Err(anyhow::Error::new(crate::venues::core::FirstLegOnly {
                         first,

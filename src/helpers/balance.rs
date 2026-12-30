@@ -1271,12 +1271,12 @@ pub async fn arb_pair_fill_monitor(
         warn!(" ARB ARBITER [{}]: Placing FAK taker buy re-hedge — token={} qty={} limit={:.4} (ask={:.4}, breakeven_ceil={:.4}, filled_entry={:.4})",
               strategy_name, missing_token, fak_qty, rehedge_price, ask_price, dynamic_ceiling, filled_avg_entry);
 
-        match place_limit_order_filled(
+        match crate::venues::journal::owned(crate::venues::journal::Owner::new(squadron_id, &strategy_name, "", crate::venues::journal::Kind::Pair), place_limit_order_filled(
             &client, &nonce_manager, &signer,
             safe_address, eoa_address, missing_vc,
             &missing_market, Side::Buy, fak_qty, rehedge_price,
             0, crate::venues::core::TimeInForce::Fak, false, 0, &*http,
-        ).await {
+        )).await {
             Ok((order_id, making, taking)) => {
                 let fill = rehedge_fill(making, taking, fak_qty, rehedge_price,
                     crate::venues::intl::live_taker_fee_rate());
@@ -1400,12 +1400,12 @@ pub async fn arb_pair_fill_monitor(
     warn!(" ARB ARBITER [{}]: Flattening naked leg {} — FAK SELL {} @ {:.4} (bid={:.4}, entry={:.4})",
           strategy_name, filled_token, filled_shares, sell_price, bid_price, filled_avg_entry);
 
-    match place_limit_order_filled(
+    match crate::venues::journal::owned(crate::venues::journal::Owner::new(squadron_id, &strategy_name, "", crate::venues::journal::Kind::Pair), place_limit_order_filled(
         &client, &nonce_manager, &signer,
         safe_address, eoa_address, filled_vc,
         &filled_market, Side::Sell, filled_shares, sell_price,
         0, crate::venues::core::TimeInForce::Fak, false, 0, &*http,
-    ).await {
+    )).await {
         Ok((order_id, making_amount, taking_amount)) => {
             // Book the ACTUAL average fill price from the CLOB match, not the
             // intended `sell_price` limit. For a SELL the matched proceeds/size
@@ -1513,12 +1513,12 @@ pub async fn arb_pair_fill_monitor(
             };
             let late_sell = (late_bid - dec!(0.01)).max(dec!(0.01));
 
-            match place_limit_order_filled(
+            match crate::venues::journal::owned(crate::venues::journal::Owner::new(squadron_id, &strategy_name, "", crate::venues::journal::Kind::Pair), place_limit_order_filled(
                 &client, &nonce_manager, &signer,
                 safe_address, eoa_address, missing_vc,
                 &missing_market, Side::Sell, late_shares, late_sell,
                 0, crate::venues::core::TimeInForce::Fak, false, 0, &*http,
-            ).await {
+            )).await {
                 Ok((order_id, making_amount, taking_amount)) => {
                     let exit_price = if making_amount > dec!(0) && taking_amount > dec!(0) {
                         let p = taking_amount / making_amount;

@@ -746,6 +746,7 @@ pub mod pause;
 /// venue says what became of them. Used by all three trade loops; Polymarket
 /// International has no lookup by order, so part of it is unused there.
 #[cfg_attr(feature = "intl_clob", allow(dead_code))]
+pub mod journal;
 pub mod unknown;
 
 /// [B79] Rebuilds a squadron's in-memory positions from its open rows. Used by

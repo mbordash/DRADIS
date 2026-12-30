@@ -174,7 +174,7 @@ const WAL_SIZE_LIMIT_BYTES: u32 = 64 * 1024 * 1024;
 /// WAL mode when another connection wrote in between (`SQLITE_BUSY_SNAPSHOT`;
 /// the busy timeout does not apply). Every `pool.begin()` in this codebase
 /// writes first; keep it so.
-async fn open_shard_pool(path: &str) -> Result<SqlitePool> {
+pub(crate) async fn open_shard_pool(path: &str) -> Result<SqlitePool> {
     use std::str::FromStr;
     let options = SqliteConnectOptions::from_str(&format!("sqlite://{}?mode=rwc", path))?
         .synchronous(SqliteSynchronous::Full)
@@ -2533,6 +2533,7 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) {
             PRIMARY KEY (basket_id, leg_index)
         )"
     ).execute(pool).await;
+    crate::venues::journal::create_table(pool).await;
     // [E123] Requests each scripted raptor, and each host, has spent per UTC
     // day, so a restart does not hand a raptor a fresh budget. One row per
     // scope (`raptor:<name>` or `host:<host>`) per day; a week is kept.

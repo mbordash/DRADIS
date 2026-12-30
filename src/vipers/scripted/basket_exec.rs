@@ -247,7 +247,8 @@ impl LiveVenue {
             post_only: false, expiration_secs: 0, is_neg_risk,
             fee_bps: u16::try_from(leg.quote.fee_bps).unwrap_or(u16::MAX),
         };
-        match self.venue.place_order(intent).await {
+        let owner = crate::venues::journal::Owner::new("", &format!("{}{}", super::store::NAME_PREFIX, self.script), &leg.quote.market_name, crate::venues::journal::Kind::Basket);
+        match crate::venues::journal::owned(owner, self.venue.place_order(intent)).await {
             Ok(f) if f.filled > Decimal::ZERO => Ok(f),
             // A venue that could not state a fill answers zero too: one read
             // of the account says whether it traded.

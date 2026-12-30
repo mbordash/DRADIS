@@ -2244,7 +2244,7 @@ impl Squadron {
                                 // response. `None` only when placement returned Err.
                                 let mut exit_filled_shares: Option<Decimal> = None;
                                 if !ghosting {
-                                    if let Err(e) = place_limit_order_filled(&trading_client, &nonce_manager, &signer, safe_address, eoa_address, vc, &tid, Side::Sell, shares, (params.price - config::SELL_PRICE_OFFSET).max(config::MIN_SELL_LIMIT_PRICE), target_yes_fee_bps as u16, params.order_type, params.post_only, 0, &shared_http).await
+                                    if let Err(e) = crate::venues::journal::owned(crate::venues::journal::Owner::new(&sq_key, &sn, &params.market_name, crate::venues::journal::Kind::Single), place_limit_order_filled(&trading_client, &nonce_manager, &signer, safe_address, eoa_address, vc, &tid, Side::Sell, shares, (params.price - config::SELL_PRICE_OFFSET).max(config::MIN_SELL_LIMIT_PRICE), target_yes_fee_bps as u16, params.order_type, params.post_only, 0, &shared_http)).await
                                         .map(|(_oid, making, taking)| {
                                             // SELL orientation: making = shares given, taking = USDC received.
                                             // Ratio is unit-invariant. Clamp to a valid binary price; anything
@@ -2634,7 +2634,7 @@ impl Squadron {
                                                 // In simulation the exit IS the fill, at the limit.
                                                 (Some(s), None)
                                             } else {
-                                                match place_limit_order_filled(&trading_client, &nonce_manager, &signer, safe_address, eoa_address, other_vc, &other_tid, Side::Sell, s, other_limit, other_fee_bps, crate::venues::core::TimeInForce::Fak, false, 0, &shared_http).await {
+                                                match crate::venues::journal::owned(crate::venues::journal::Owner::new(&sq_key, &sn, "", crate::venues::journal::Kind::Pair), place_limit_order_filled(&trading_client, &nonce_manager, &signer, safe_address, eoa_address, other_vc, &other_tid, Side::Sell, s, other_limit, other_fee_bps, crate::venues::core::TimeInForce::Fak, false, 0, &shared_http)).await {
                                                     Ok((_oid, making, taking)) => fak_exit::sell_fill(making, taking),
                                                     Err(e) => {
                                                         warn!("⚠️ PAIRED EXIT [{}]: sell of the other leg ({:.4} shares @ ${:.4}) failed: \"{}\"", sn, s, other_limit, e.to_string().chars().take(120).collect::<String>());
@@ -3135,15 +3135,16 @@ impl Squadron {
                                             continue;
                                         }
 
-                                        match place_limit_orders_atomic(
+                                        match crate::venues::journal::owned(crate::venues::journal::Owner::of(&sq_key, &sn, &params, crate::venues::journal::Kind::Pair).holding(primary_baseline.max(pair_baseline)), place_limit_orders_atomic(
                                             &trading_client, &nonce_manager, &signer,
                                             safe_address, eoa_address,
                                             vc, &params.token_id, Side::Buy, params.shares, actual_entry_price, params.order_type.clone(), params.post_only, 0,
                                             vc_p, &pp.token_id, Side::Buy, pp.shares, actual_pair_entry_price, pp.order_type.clone(), pp.post_only, 0,
                                             &shared_http,
-                                        ).await {
+                                        )).await {
                                             Err(e) => {
                                                 warn!("⚠️ Arb batch entry FAILED [{}]: {}", sn, e);
+                                                if crate::venues::journal::not_recorded(&e) { crate::helpers::viper_status::report_buy_refused(&crypto_filter, &sn, crate::venues::journal::CARD_REASON); }
                                                 // [B183] Unless the answer was lost: then either leg may stand.
                                                 if crate::helpers::orders::placement_outcome_unknown(&e) {
                                                     let u = crate::venues::unknown::UnknownOutcome { reference: String::new(), sent_at: Utc::now(), leg: params.token_id.clone() };
@@ -3346,9 +3347,10 @@ impl Squadron {
                                         //
                                         // Mirror of the exit-side fix above, and of the fix already
                                         // living in `IntlClobVenue::place_order`.
-                                        let (leg_a_order_id, entry_fill_price) = match place_limit_order_filled(&trading_client, &nonce_manager, &signer, safe_address, eoa_address, vc, &params.token_id, Side::Buy, params.shares, actual_entry_price, target_yes_fee_bps as u16, params.order_type, params.post_only, 0, &shared_http).await {
+                                        let (leg_a_order_id, entry_fill_price) = match crate::venues::journal::owned(crate::venues::journal::Owner::of(&sq_key, &sn, &params, crate::venues::journal::Kind::Single).holding(primary_baseline), place_limit_order_filled(&trading_client, &nonce_manager, &signer, safe_address, eoa_address, vc, &params.token_id, Side::Buy, params.shares, actual_entry_price, target_yes_fee_bps as u16, params.order_type, params.post_only, 0, &shared_http)).await {
                                             Err(e) => {
                                                 warn!("⚠️ ENTRY order failed [{}]: {}", sn, e);
+                                                if crate::venues::journal::not_recorded(&e) { crate::helpers::viper_status::report_buy_refused(&crypto_filter, &sn, crate::venues::journal::CARD_REASON); }
                                                 // [B183] The order may stand: hold further buys on the token.
                                                 if crate::helpers::orders::placement_outcome_unknown(&e) {
                                                     crate::venues::unknown::hold(&sq_key, &sn, &params, &crate::venues::unknown::UnknownOutcome { reference: String::new(), sent_at: Utc::now(), leg: params.token_id.clone() }, false, primary_baseline);
@@ -3518,7 +3520,8 @@ impl Squadron {
                                             { pending_orders.lock().await.insert(pk.clone(), Instant::now() + Duration::from_secs(3)); }
                                             let _ = tokio::time::timeout(Duration::from_secs(10), crate::helpers::balance::quick_confirm_fill(&squadron_id, &trading_client, &sn, &p.token_id, &positions, &p.condition_id, p.order_type.clone())).await;
                                             let vc = if p.is_neg_risk { EXCHANGE_NEG_RISK } else { EXCHANGE_NORMAL };
-                                            if let Err(e) = place_limit_order(&trading_client, &nonce_manager, &signer, safe_address, eoa_address, vc, &p.token_id, Side::Buy, p.shares, p.price, target_yes_fee_bps as u16, p.order_type, true, 0, &shared_http).await {
+                                            if let Err(e) = crate::venues::journal::owned(crate::venues::journal::Owner::of(&sq_key, &sn, &p, crate::venues::journal::Kind::Single).holding(config::MIN_ORDER_SHARES - dec!(0.01)), place_limit_order(&trading_client, &nonce_manager, &signer, safe_address, eoa_address, vc, &p.token_id, Side::Buy, p.shares, p.price, target_yes_fee_bps as u16, p.order_type, true, 0, &shared_http)).await {
+                                                if crate::venues::journal::not_recorded(&e) { crate::helpers::viper_status::report_buy_refused(&crypto_filter, &sn, crate::venues::journal::CARD_REASON); }
                                                 // [B183] The quote may rest. No baseline was read for it; what
                                                 // is under the venue's minimum cannot be this quote filled.
                                                 if crate::helpers::orders::placement_outcome_unknown(&e) {
@@ -3907,12 +3910,12 @@ impl Squadron {
                                 }
 
                                 let vc = if params.is_neg_risk { EXCHANGE_NEG_RISK } else { EXCHANGE_NORMAL };
-                                match place_limit_order(
+                                match crate::venues::journal::owned(crate::venues::journal::Owner::of(&sq_key, &sn, &params, crate::venues::journal::Kind::Single), place_limit_order(
                                     &trading_client, &nonce_manager, &signer,
                                     safe_address, eoa_address, vc, &tok, Side::Sell,
                                     live_shares, params.price, params.fee_bps,
                                     params.order_type, params.post_only, 0, &shared_http,
-                                ).await {
+                                )).await {
                                     Ok(_order_id) => {
                                         maker_resting_exits.insert(pk.clone(), MakerRestingExit {
                                             price: params.price, shares: live_shares, avg_entry, entry_fee,

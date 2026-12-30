@@ -311,6 +311,11 @@ impl IntlClobVenue {
 
 }
 
+/// [B183] Say so when an order's error leaves its fate unknown.
+fn lost_answer(e: anyhow::Error, leg: &MarketId) -> anyhow::Error {
+    if orders::placement_outcome_unknown(&e) { crate::venues::unknown::unknown(e, leg, "", chrono::Utc::now()) } else { e }
+}
+
 #[async_trait]
 impl Execution for IntlClobVenue {
     async fn place_order(&self, intent: OrderIntent) -> Result<Fill> {
@@ -333,7 +338,8 @@ impl Execution for IntlClobVenue {
             intent.expiration_secs,
             &self.http,
         )
-        .await?;
+        .await
+        .map_err(|e| lost_answer(e, &intent.market))?;
 
         // Derive the REAL average fill price from the matched amounts rather than
         // echoing the limit. A marketable FAK/FOK (e.g. a naked-leg flatten with a
@@ -402,7 +408,8 @@ impl Execution for IntlClobVenue {
             b.expiration_secs,
             &self.http,
         )
-        .await?;
+        .await
+        .map_err(|e| lost_answer(e, &a.market))?;
 
         Ok([
             Fill { order_id: OrderId(id_a), market: a.market, filled: a.quantity, price: a.price, fee: Decimal::ZERO},

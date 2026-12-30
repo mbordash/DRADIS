@@ -850,6 +850,8 @@ pub async fn run_kalshi_trader(
     }
 
     crate::venues::cancel_leftover_orders_at_startup(venue.as_ref(), crate::helpers::dynamic_config::ghosting_now()).await;
+    // [B184] Before anything trades.
+    crate::venues::journal::load().await;
 
     // Venue-lifetime private fill feed (event-precise fill confirmation).
     venue.start_fill_feed(cancel.clone());
@@ -3401,7 +3403,10 @@ async fn dispatch_signal(
                 order_params_to_intent(params, Side::Buy),
                 order_params_to_intent(pp, Side::Buy),
             ];
-            match venue.place_atomic(legs).await {
+            match crate::venues::journal::owned(
+                crate::venues::journal::Owner::of(squadron_id, strategy_name, params, crate::venues::journal::Kind::Pair),
+                venue.place_atomic(legs),
+            ).await {
                 Ok([a, b]) => {
                     info!("✅ [{strategy_name}] entry pair: {} @ {:.4} | {} @ {:.4}",
                         a.order_id, a.price, b.order_id, b.price);
@@ -3483,6 +3488,9 @@ async fn dispatch_signal(
                     }
                     if !noted {
                         warn!("[{strategy_name}] atomic entry failed: {e:#}");
+                    }
+                    if crate::venues::journal::not_recorded(&e) {
+                        crate::helpers::viper_status::report_buy_refused(status_scope, strategy_name, crate::venues::journal::CARD_REASON);
                     }
                     // [B183] A leg may stand: no new entry here until it is settled.
                     if let Some(u) = crate::venues::unknown::outcome_of(&e) {
@@ -4019,7 +4027,10 @@ async fn dispatch_single(
     }
     let answer = match late {
         Some(f) => Ok(f),
-        None => venue.place_order(order_params_to_intent(params, side)).await,
+        None => crate::venues::journal::owned(
+            crate::venues::journal::Owner::of(squadron_id, strategy_name, params, crate::venues::journal::Kind::Single),
+            venue.place_order(order_params_to_intent(params, side)),
+        ).await,
     };
     match answer {
         Ok(f) => {
@@ -4100,6 +4111,9 @@ async fn dispatch_single(
         Err(e) => {
             if !note_unfunded_rejection(venue, &e, strategy_name, status_scope, &params.token_id).await {
                 warn!("[{strategy_name}] {side:?} order failed: {e:#}");
+            }
+            if crate::venues::journal::not_recorded(&e) {
+                crate::helpers::viper_status::report_buy_refused(status_scope, strategy_name, crate::venues::journal::CARD_REASON);
             }
             // [B183] The order may stand: hold further buys on this market.
             if crate::venues::unknown::record(&e, squadron_id, strategy_name, params, side) && matches!(side, Side::Buy) {

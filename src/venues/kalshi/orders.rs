@@ -134,11 +134,22 @@ impl KalshiVenue {
 
     async fn place_one(&self, intent: &OrderIntent) -> Result<Fill> {
         let id = uuid_v4();
+        // [B184] On disk before it is sent.
+        let entry = crate::venues::journal::begin(intent, &id).await?;
+        let (result, lost) = self.place_one_recorded(intent, &id).await;
+        entry.finish(&result, lost).await;
+        result
+    }
+
+    /// The answer, and whether it leaves the order's fate unknown.
+    async fn place_one_recorded(&self, intent: &OrderIntent, id: &str) -> (Result<Fill>, bool) {
         let sent_at = chrono::Utc::now();
-        match self.place_one_as(intent, &id).await {
-            Err(e) if !super::post_refused(&e) => self.resolve_lost(intent, &id, sent_at, e).await,
+        let result = match self.place_one_as(intent, id).await {
+            Err(e) if !super::post_refused(&e) => self.resolve_lost(intent, id, sent_at, e).await,
             answered => answered,
-        }
+        };
+        let lost = result.as_ref().is_err_and(|e| crate::venues::unknown::outcome_of(e).is_some());
+        (result, lost)
     }
 
     /// [B183] The order POST failed without a refusal, so the order may stand.
@@ -355,8 +366,24 @@ impl Execution for KalshiVenue {
         crate::helpers::migration::refuse_if_retired()?;
         // Kalshi has no atomic two-leg endpoint; place sequentially
         // (network-atomic best effort, same contract as the US venue).
-        let a = self.place_one(&legs[0]).await?;
-        let second_id = uuid_v4();
+        // [B184] Both on disk before either is sent, so a failing database
+        // cannot leave one leg alone; and both open until the pair is done.
+        let (first_id, second_id) = (uuid_v4(), uuid_v4());
+        let entry_a = crate::venues::journal::begin(&legs[0], &first_id).await?;
+        let entry_b = match crate::venues::journal::begin(&legs[1], &second_id).await {
+            Ok(b) => b,
+            Err(e) => { entry_a.unsent().await; return Err(e); }
+        };
+        let (first, first_lost) = self.place_one_recorded(&legs[0], &first_id).await;
+        let a = match first {
+            Ok(a) => a,
+            Err(e) => {
+                entry_b.unsent().await;
+                let first = Err(e);
+                entry_a.finish(&first, first_lost).await;
+                return first.map(|a: Fill| [a.clone(), a]);
+            }
+        };
         let second_sent_at = chrono::Utc::now();
         // [B183] The second leg's fate could not be learned.
         let mut second_unknown = false;
@@ -391,7 +418,12 @@ impl Execution for KalshiVenue {
             }
         }
         let b = match second {
-            Ok(f) => f,
+            Ok(f) => {
+                let (first, second) = (Ok(a.clone()), Ok(f.clone()));
+                entry_a.finish(&first, false).await;
+                entry_b.finish(&second, false).await;
+                f
+            }
             Err(e) => {
                 // Second leg failed: cancel the first so it trades no further,
                 // then read what it traded. A traded first leg is returned so
@@ -415,6 +447,10 @@ impl Execution for KalshiVenue {
                     }
                 };
                 let filled = stated.max(a.filled);
+                // After the cancel: a slow write must not leave the leg working.
+                let (first, second) = (Ok(Fill { filled, ..a.clone() }), Err(anyhow::anyhow!("{e:#}")));
+                entry_a.finish(&first, false).await;
+                entry_b.finish(&second, second_unknown).await;
                 if filled > Decimal::ZERO || may_still_work {
                     return Err(anyhow::Error::new(crate::venues::core::FirstLegOnly {
                         first: Fill { filled, ..a },
@@ -1015,6 +1051,20 @@ mod lost_answer_tests {
         assert_eq!((f.order_id.0.as_str(), f.filled, f.price), ("o9", dec!(20), dec!(0.98)));
         assert_eq!(f.fee, crate::venues::taker_fee_per_share(dec!(0.98)) * dec!(20), "the list states no fee: the schedule's");
         assert_eq!(posted.lock().unwrap().len(), 1, "never resent");
+    }
+
+    /// [B184] A buy that cannot be recorded never reaches Kalshi.
+    #[tokio::test]
+    async fn an_order_that_cannot_be_recorded_is_not_sent() {
+        let (base, posted) = server(503, None).await;
+        let v = venue(&base);
+        crate::venues::journal::with_broken_store(async {
+            assert!(crate::venues::journal::not_recorded(&v.place_one(&buy()).await.unwrap_err()));
+            assert!(crate::venues::journal::not_recorded(&v.place_atomic([buy(), buy()]).await.unwrap_err()));
+            assert!(posted.lock().unwrap().is_empty());
+            let _ = v.place_one(&OrderIntent { side: Side::Sell, ..buy() }).await;
+            assert_eq!(posted.lock().unwrap().len(), 1, "an exit goes out all the same");
+        }).await;
     }
 
     #[tokio::test]

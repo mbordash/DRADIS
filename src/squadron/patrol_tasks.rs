@@ -882,12 +882,12 @@ pub fn spawn_cleanup_task(
                                         paired_ask_ticked, orphan.original_entry, rehedge_cost,
                                     );
 
-                                    match place_limit_order(
+                                    match crate::venues::journal::owned(crate::venues::journal::Owner::new(&squadron_id, "ArbitrageStrategy", "", crate::venues::journal::Kind::Pair), place_limit_order(
                                         &trading_client, &nonce_manager, &signer,
                                         safe_address, eoa_address,
                                         vc, &paired_id, Side::Buy, orphan.shares,
                                         buy_price, 0, crate::venues::core::TimeInForce::Fak, false, 0, &shared_http,
-                                    ).await {
+                                    )).await {
                                                         Ok(order_id) => {
                                                             rehedged = true;
                                                             info!(
@@ -1033,12 +1033,12 @@ pub fn spawn_cleanup_task(
                                     orphan.shares, orphan.token_id, sell_price, orphan_bid,
                                 );
 
-                                match place_limit_order_filled(
+                                match crate::venues::journal::owned(crate::venues::journal::Owner::new(&squadron_id, &orphan.strategy_name, "", crate::venues::journal::Kind::Single), place_limit_order_filled(
                                     &trading_client, &nonce_manager, &signer,
                                     safe_address, eoa_address,
                                     vc, &orphan.token_id, Side::Sell, orphan.shares,
                                     sell_price, 0, crate::venues::core::TimeInForce::Fak, false, 0, &shared_http,
-                                ).await {
+                                )).await {
                                     Ok((order_id, making, taking)) => {
                                         info!("✅ ORPHAN EXIT: FAK sell submitted (order {})", order_id);
                                         // Book what sold. This sale used to write no trade row and no

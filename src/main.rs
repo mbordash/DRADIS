@@ -1053,6 +1053,9 @@ async fn run() -> Result<()> {
         }
     }
 
+    // [B184] Orders the last run left unsettled, before anything trades.
+    dradis::venues::journal::load().await;
+
     // ── Graceful shutdown ────────────────────────────────────────────────────
     // Registered here because this is where the venue client is known good, and
     // because `Execution` has no cancel-all — the bulk cancel is an SDK call.

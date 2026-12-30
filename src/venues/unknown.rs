@@ -28,8 +28,8 @@
 //! and booked, or it ended with nothing filled, or it is still not listed after
 //! [`RELEASE_AFTER_SECS`] and the account holds none of the leg.
 //!
-//! In memory only: a restart forgets a hold, and the account sweep adopts
-//! whatever the order bought.
+//! The holds are in memory; [`journal`](super::journal) has every order on
+//! disk, so a restart holds the unsettled ones again.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -114,6 +114,12 @@ pub struct Hold {
     canceled: bool,
     /// The account sweep had filed its contracts when it was found.
     swept: bool,
+    /// Read back after a restart. What it bought may have been booked, and even
+    /// closed, before: only what the account still shows is taken from it.
+    restored: bool,
+    /// Other unsettled orders of the viper on this market, held next in turn
+    /// (both legs of a pair a restart cut short).
+    then: Vec<Hold>,
 }
 
 type Key = (String, String, String);
@@ -127,8 +133,11 @@ fn holds() -> &'static Mutex<HashMap<Key, Hold>> {
 /// `{ticker}#yes` / `{ticker}#no`; Polymarket International's token ids carry
 /// no market, so there a hold covers the one token.
 fn key(squadron: &str, strategy: &str, token: &MarketId) -> Key {
-    let market = token.as_str().split('#').next().unwrap_or_default();
-    (squadron.to_string(), strategy.to_string(), market.to_string())
+    (squadron.to_string(), strategy.to_string(), market_key(token).to_string())
+}
+
+pub(crate) fn market_key(token: &MarketId) -> &str {
+    token.as_str().split('#').next().unwrap_or_default()
 }
 
 /// Hold `strategy`'s buys on this market until the order is accounted for.
@@ -136,10 +145,52 @@ pub fn hold(squadron: &str, strategy: &str, params: &OrderParams, unknown: &Unkn
     let now = Instant::now();
     let mut m = holds().lock().unwrap_or_else(|p| p.into_inner());
     m.retain(|_, h| h.checked.elapsed() < Duration::from_secs(FORGET_AFTER_SECS));
-    m.insert(key(squadron, strategy, &params.token_id), Hold {
+    let k = key(squadron, strategy, &params.token_id);
+    // The same order reported twice is one hold; another order waits its turn.
+    let mut then = Vec::new();
+    if let Some(mut old) = m.remove(&k) {
+        then.append(&mut old.then);
+        let same = old.params.token_id == params.token_id && old.reference == unknown.reference
+            && (!old.reference.is_empty() || (old.sent_at - unknown.sent_at).num_seconds().abs() < 5);
+        if !same { then.insert(0, old); }
+    }
+    m.insert(k, Hold {
         params: params.clone(), reference: unknown.reference.clone(), sent_at: unknown.sent_at,
-        since: now, pair, baseline, checked: now, canceled: false, swept: false,
+        since: now, pair, baseline, checked: now, canceled: false, swept: false, restored: false, then,
     });
+}
+
+/// [`hold`] for an order a previous run left unsettled. Asked about on the
+/// first buy, and aged from when it was sent.
+pub(crate) fn hold_again(squadron: &str, strategy: &str, params: &OrderParams, unknown: &UnknownOutcome, pair: bool, baseline: Decimal) {
+    hold(squadron, strategy, params, unknown, pair, baseline);
+    let sent = (Utc::now() - unknown.sent_at).to_std().unwrap_or_default();
+    mark(squadron, strategy, &params.token_id, |h| {
+        h.restored = true;
+        // `None`: the host itself started later than that.
+        h.since = h.since.checked_sub(sent).unwrap_or(h.since);
+        h.checked = h.checked.checked_sub(Duration::from_secs(RECHECK_SECS)).unwrap_or(h.checked);
+    });
+}
+
+pub(crate) fn is_held(squadron: &str, strategy: &str, token: &MarketId) -> bool {
+    holds().lock().unwrap_or_else(|p| p.into_inner()).contains_key(&key(squadron, strategy, token))
+}
+
+/// Is an order for exactly this leg, from before a restart, unsettled?
+pub(crate) fn restored_leg(squadron: &str, strategy: &str, leg: &MarketId) -> bool {
+    holds().lock().unwrap_or_else(|p| p.into_inner()).get(&key(squadron, strategy, leg))
+        .is_some_and(|h| std::iter::once(h).chain(&h.then).any(|h| h.restored && &h.params.token_id == leg))
+}
+
+/// After a release: clear, unless another order waits its turn.
+fn after_release(squadron: &str, strategy: &str, token: &MarketId) -> Settled {
+    if is_held(squadron, strategy, token) { Settled::Waiting } else { Settled::Clear }
+}
+
+#[cfg(test)]
+pub(crate) fn held_order(squadron: &str, strategy: &str, token: &MarketId) -> Option<Hold> {
+    holds().lock().unwrap_or_else(|p| p.into_inner()).get(&key(squadron, strategy, token)).cloned()
 }
 
 /// Hold the leg of a pair whose answer was lost.
@@ -178,7 +229,18 @@ pub fn gate(squadron: &str, strategy: &str, token: &MarketId) -> Gate {
 }
 
 pub fn release(squadron: &str, strategy: &str, token: &MarketId) {
-    holds().lock().unwrap_or_else(|p| p.into_inner()).remove(&key(squadron, strategy, token));
+    let gone = {
+        let mut m = holds().lock().unwrap_or_else(|p| p.into_inner());
+        let k = key(squadron, strategy, token);
+        let gone = m.remove(&k);
+        if let Some(mut h) = gone.clone().filter(|h| !h.then.is_empty()) {
+            let mut next = h.then.remove(0);
+            next.then = h.then;
+            m.insert(k, next);
+        }
+        gone
+    };
+    if let Some(h) = gone { crate::venues::journal::settled(squadron, strategy, &h.params.token_id, h.sent_at); }
 }
 
 /// Where a viper's buy on a market stands.
@@ -197,12 +259,13 @@ pub enum Settled {
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What the account holds of the market: both legs where one market names
-/// them, else the one token. `None` when it could not be read.
-async fn held_on<V: Execution + ?Sized>(venue: &V, token: &MarketId) -> Option<Decimal> {
+/// them (`leg_only`: just this one), else the one token. `None` when it could
+/// not be read.
+async fn held_on<V: Execution + ?Sized>(venue: &V, token: &MarketId, leg_only: bool) -> Option<Decimal> {
     let read = async {
         match token.as_str().split_once('#') {
             Some((market, _)) => Ok(venue.positions().await?.iter()
-                .filter(|p| p.market.as_str().split('#').next() == Some(market)).map(|p| p.shares.abs()).sum()),
+                .filter(|p| if leg_only { &p.market == token } else { p.market.as_str().split('#').next() == Some(market) }).map(|p| p.shares.abs()).sum()),
             None => venue.token_balance(token).await,
         }
     };
@@ -268,7 +331,7 @@ where
     let age = h.since.elapsed();
     let old = age >= Duration::from_secs(RELEASE_AFTER_SECS);
     // Together, so a slow venue costs the tick one timeout and not two.
-    let ((seen, answered), held) = tokio::join!(ask(venue, strategy, &h), async { if old { held_on(venue, &leg).await } else { None } });
+    let ((seen, answered), held) = tokio::join!(ask(venue, strategy, &h), async { if old { held_on(venue, &leg, h.restored).await } else { None } });
     // The pace runs from the answer: a slow venue must not be asked every tick,
     // since exits wait behind the question.
     restamp(squadron, strategy, token);
@@ -279,20 +342,26 @@ where
         Verdict::Release => {
             tracing::info!("[{strategy}] lost order on {leg}: not placed, or ended unfilled — buys resume");
             release(squadron, strategy, token);
-            Settled::Clear
+            after_release(squadron, strategy, token)
         }
         // Filed by the sweep (or one leg of a pair), and gone from the account
         // since. A fill the sweep never filed is still booked below: on a venue
         // that nets, the account can be empty because another viper's opposite
         // leg took it, and its cost belongs on this viper's record.
-        Verdict::Book(f) if f.filled > Decimal::ZERO && empty && (h.swept || h.pair) => {
+        Verdict::Book(f) if f.filled > Decimal::ZERO && empty && (h.swept || h.pair || h.restored) => {
             tracing::warn!("[{strategy}] lost order {} on {leg} had filled {} and the account no longer holds it — not booked to the viper, buys resume", f.order_id, f.filled);
             release(squadron, strategy, token);
-            Settled::Clear
+            after_release(squadron, strategy, token)
         }
-        Verdict::Book(f) if can_book && !h.pair && (f.filled <= Decimal::ZERO || !adopted(leg.clone()).await) => {
+        // Unread, the account cannot say whether it was booked and closed before.
+        Verdict::Book(f) if f.filled > Decimal::ZERO && h.restored && held.is_none() => Settled::Waiting,
+        Verdict::Book(f) if can_book && !h.pair && ((f.filled <= Decimal::ZERO && !h.restored) || !adopted(leg.clone()).await) => {
             tracing::warn!("[{strategy}] lost order on {leg} found as order {} ({} filled) — booked now", f.order_id, f.filled);
             release(squadron, strategy, token);
+            let f = match held.filter(|x| h.restored && *x < f.filled) {
+                Some(x) => Fill { fee: f.fee * x / f.filled, filled: x, ..f },
+                None => f,
+            };
             Settled::Late(Box::new((h.params, f)))
         }
         // One leg of a pair, contracts the account sweep already filed, or a
@@ -315,8 +384,9 @@ pub enum Partner {
     /// An order for it is not accounted for: neither buy it again nor sell the
     /// leg it may complete.
     Wait,
-    /// The lost order had bought this much of it.
-    Filled(Fill),
+    /// The lost order had bought this much of it. `restored`: a run before this
+    /// one sent it, and may have booked it.
+    Filled { fill: Fill, restored: bool },
 }
 
 /// A naked leg waits at most this long for its partner's lost order. Past it,
@@ -324,10 +394,20 @@ pub enum Partner {
 /// the repair, which goes by what the account holds.
 const REPAIR_WAIT_MAX_SECS: u64 = 300;
 
-/// Is there a lost order for exactly this leg?
+/// Is there a lost order for exactly this leg? One waiting its turn behind
+/// another is moved to the front, so it is the one asked about.
 fn lost_leg(squadron: &str, strategy: &str, leg: &MarketId) -> Option<Hold> {
-    holds().lock().unwrap_or_else(|p| p.into_inner())
-        .get(&key(squadron, strategy, leg)).filter(|h| &h.params.token_id == leg).cloned()
+    let mut m = holds().lock().unwrap_or_else(|p| p.into_inner());
+    let first = m.get_mut(&key(squadron, strategy, leg))?;
+    if &first.params.token_id != leg {
+        let i = first.then.iter().position(|h| &h.params.token_id == leg)?;
+        let mut wanted = first.then.remove(i);
+        let mut rest = std::mem::take(&mut first.then);
+        std::mem::swap(first, &mut wanted);
+        rest.insert(0, wanted);
+        first.then = rest;
+    }
+    Some(first.clone())
 }
 
 /// Before a naked leg is repaired: what became of a lost order for its partner.
@@ -344,7 +424,7 @@ pub async fn partner<V: Execution + ?Sized>(venue: &V, squadron: &str, strategy:
             }
             if f.filled <= Decimal::ZERO { return Partner::Wait; }
             release(squadron, strategy, leg);
-            Partner::Filled(f)
+            Partner::Filled { fill: f, restored: h.restored }
         }
         Seen::EndedUnfilled => { release(squadron, strategy, leg); Partner::Missing }
         Seen::NotYet if answered && age >= Duration::from_secs(RELEASE_AFTER_SECS) => { release(squadron, strategy, leg); Partner::Missing }
@@ -472,7 +552,7 @@ mod tests {
     }
 
     /// A venue that says `seen` of the lost order and holds `held` contracts.
-    struct Fake { seen: Option<Seen>, held: Decimal, canceled: Mutex<u32> }
+    struct Fake { seen: Option<Seen>, held: Decimal, canceled: Mutex<u32>, leg: &'static str }
     #[async_trait::async_trait]
     impl Execution for Fake {
         async fn place_order(&self, _: OrderIntent) -> anyhow::Result<Fill> { unreachable!("settling never places an order") }
@@ -480,7 +560,7 @@ mod tests {
         async fn cancel(&self, _: OrderId) -> anyhow::Result<()> { *self.canceled.lock().unwrap() += 1; Ok(()) }
         async fn collateral(&self) -> anyhow::Result<Decimal> { Ok(Decimal::ZERO) }
         async fn positions(&self) -> anyhow::Result<Vec<crate::venues::core::Position>> {
-            Ok(vec![crate::venues::core::Position { market: MarketId::new("SET#no"), shares: self.held, avg_price: Decimal::ZERO }])
+            Ok(vec![crate::venues::core::Position { market: MarketId::new(self.leg), shares: self.held, avg_price: Decimal::ZERO }])
         }
         async fn best_bid(&self, _: &MarketId) -> anyhow::Result<Option<Decimal>> { Ok(None) }
         async fn market_facts(&self, _: &MarketId) -> anyhow::Result<Option<crate::venues::core::MarketFacts>> { Ok(None) }
@@ -489,7 +569,7 @@ mod tests {
 
     /// Settle a hold `age` seconds old that is due a question.
     async fn run(sq: &str, seen: Seen, held: Decimal, age: u64, pair: bool, adopted: bool, tif: TimeInForce) -> (Settled, u32, bool) {
-        let (t, v) = (MarketId::new("SET#yes"), Fake { seen: Some(seen), held, canceled: Mutex::new(0) });
+        let (t, v) = (MarketId::new("SET#yes"), Fake { seen: Some(seen), held, canceled: Mutex::new(0), leg: "SET#no" });
         let mut p = params("SET#yes");
         p.order_type = tif;
         hold(sq, "S", &p, &UnknownOutcome { reference: "c".into(), sent_at: Utc::now(), leg: t.clone() }, pair, Decimal::ZERO);
@@ -514,7 +594,7 @@ mod tests {
         assert!(matches!(s, Settled::Waiting) && still, "adopted already: not booked twice, not bought again");
         let (s, _, still) = run("set-3", placed(), Decimal::ZERO, 90, false, true, TimeInForce::Fak).await;
         assert!(matches!(s, Settled::Waiting) && still, "first seen: noted as the sweep's");
-        let v = Fake { seen: Some(placed()), held: Decimal::ZERO, canceled: Mutex::new(0) };
+        let v = Fake { seen: Some(placed()), held: Decimal::ZERO, canceled: Mutex::new(0), leg: "SET#no" };
         let t = MarketId::new("SET#yes");
         holds().lock().unwrap().get_mut(&key("set-3", "S", &t)).unwrap().checked = Instant::now() - Duration::from_secs(RECHECK_SECS);
         assert!(matches!(settle(&v, "set-3", "S", &t, |_| async { false }).await, Settled::Clear), "filed by the sweep and gone since: not booked again");
@@ -553,7 +633,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_lookup_never_releases_and_is_paced_from_the_answer() {
-        let v = Fake { seen: None, held: Decimal::ZERO, canceled: Mutex::new(0) };
+        let v = Fake { seen: None, held: Decimal::ZERO, canceled: Mutex::new(0), leg: "SET#no" };
         let t = aged("set-8", "SET#yes", 900, TimeInForce::Gtc);
         assert!(matches!(settle(&v, "set-8", "S", &t, |_| async { false }).await, Settled::Waiting));
         assert!(matches!(gate("set-8", "S", &t), Gate::Waiting), "still held, and not asked again at once");
@@ -562,7 +642,7 @@ mod tests {
     #[tokio::test]
     async fn a_caller_that_cannot_book_leaves_the_order_to_one_that_can() {
         let resting = Fill { filled: Decimal::ZERO, ..fill() };
-        let v = Fake { seen: Some(Seen::Placed(resting)), held: Decimal::ZERO, canceled: Mutex::new(0) };
+        let v = Fake { seen: Some(Seen::Placed(resting)), held: Decimal::ZERO, canceled: Mutex::new(0), leg: "SET#no" };
         let t = aged("set-9", "SET#yes", 90, TimeInForce::Gtc);
         assert!(matches!(gate_pair(&v, "set-9", "S", &t).await, Settled::Waiting));
         assert_eq!(*v.canceled.lock().unwrap(), 0, "not the pair's to cancel");
@@ -572,7 +652,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_naked_leg_waits_for_its_lost_partner() {
-        let with = |seen| Fake { seen, held: Decimal::ZERO, canceled: Mutex::new(0) };
+        let with = |seen| Fake { seen, held: Decimal::ZERO, canceled: Mutex::new(0), leg: "SET#no" };
         let leg = aged("set-10", "SET#no", 5, TimeInForce::Gtc);
         assert!(matches!(partner(&with(Some(Seen::NotYet)), "set-10", "S", &MarketId::new("SET#yes")).await, Partner::Missing), "another leg's order");
         assert!(matches!(partner(&with(Some(Seen::NotYet)), "set-10", "S", &leg).await, Partner::Wait));
@@ -580,12 +660,47 @@ mod tests {
         let resting = with(Some(Seen::Placed(Fill { filled: dec!(5), ..fill() })));
         assert!(matches!(partner(&resting, "set-10", "S", &leg).await, Partner::Wait), "canceled first, its fill read after");
         assert_eq!(*resting.canceled.lock().unwrap(), 1);
-        assert!(matches!(partner(&resting, "set-10", "S", &leg).await, Partner::Filled(f) if f.filled == dec!(5)));
+        assert!(matches!(partner(&resting, "set-10", "S", &leg).await, Partner::Filled { fill, restored: false } if fill.filled == dec!(5)));
         assert!(matches!(partner(&resting, "set-10", "S", &leg).await, Partner::Missing), "counted once");
         let leg = aged("set-11", "SET#no", 61, TimeInForce::Gtc);
         assert!(matches!(partner(&with(None), "set-11", "S", &leg).await, Partner::Wait), "a failed lookup is not an answer");
         assert!(matches!(partner(&with(Some(Seen::NotYet)), "set-11", "S", &leg).await, Partner::Missing));
         let leg = aged("set-13", "SET#no", REPAIR_WAIT_MAX_SECS, TimeInForce::Gtc);
         assert!(matches!(partner(&with(None), "set-13", "S", &leg).await, Partner::Missing), "never naked for good");
+    }
+
+    #[tokio::test]
+    async fn an_order_from_before_a_restart_books_only_what_the_account_shows() {
+        let again = |sq: &str| {
+            let t = MarketId::new("SET#yes");
+            hold_again(sq, "S", &params("SET#yes"), &UnknownOutcome { reference: "c".into(), sent_at: Utc::now() - chrono::Duration::seconds(90), leg: t.clone() }, false, Decimal::ZERO);
+            t
+        };
+        let with = |held| Fake { seen: Some(Seen::Placed(fill())), held, canceled: Mutex::new(0), leg: "SET#yes" };
+        let t = again("rst-1");
+        assert!(matches!(settle(&with(Decimal::ZERO), "rst-1", "S", &t, |_| async { false }).await, Settled::Clear), "booked and closed before the restart");
+        let t = again("rst-2");
+        assert!(matches!(settle(&with(dec!(5)), "rst-2", "S", &t, |_| async { false }).await, Settled::Late(b) if b.1.filled == dec!(5)));
+        let t = again("rst-3");
+        assert!(matches!(settle(&with(dec!(20)), "rst-3", "S", &t, |_| async { true }).await, Settled::Waiting), "a row has it already");
+        assert!(is_held("rst-3", "S", &t));
+        let t = again("rst-4");
+        let other = Fake { leg: "SET#no", ..with(dec!(20)) };
+        assert!(matches!(settle(&other, "rst-4", "S", &t, |_| async { false }).await, Settled::Clear), "another viper's opposite leg is not this order's fill");
+    }
+
+    #[tokio::test]
+    async fn a_lost_partner_queued_behind_another_order_is_still_found() {
+        let v = Fake { seen: Some(Seen::NotYet), held: Decimal::ZERO, canceled: Mutex::new(0), leg: "SET#no" };
+        let (yes, no) = (MarketId::new("SET#yes"), MarketId::new("SET#no"));
+        for leg in [&no, &yes] {
+            hold("queue-1", "S", &params(leg.as_str()), &UnknownOutcome { reference: leg.to_string(), sent_at: Utc::now(), leg: leg.clone() }, true, Decimal::ZERO);
+        }
+        assert_eq!(held_order("queue-1", "S", &no).unwrap().params.token_id, yes, "the partner waits its turn");
+        assert!(matches!(partner(&v, "queue-1", "S", &no).await, Partner::Wait));
+        release("queue-1", "S", &no);
+        assert_eq!(held_order("queue-1", "S", &yes).expect("the other is kept").params.token_id, yes);
+        release("queue-1", "S", &yes);
+        assert!(!is_held("queue-1", "S", &yes));
     }
 }

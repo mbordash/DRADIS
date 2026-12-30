@@ -1121,10 +1121,10 @@ impl OrderLifecycle {
             match crate::venues::unknown::partner(venue, &self.squadron_id, &strategy, &partner).await {
                 Partner::Missing => {}
                 Partner::Wait => { unsettled.insert((strategy, token.as_str().to_string())); }
-                Partner::Filled(f) => {
+                Partner::Filled { fill: f, restored } => {
                     // The account sweep may have filed the contracts already: any
                     // row on a leg this viper has no guard for, else an adopted one.
-                    let filed = if guarded {
+                    let filed = if guarded && !restored {
                         crate::helpers::db::adopted_row_on_token(partner.as_str()).await
                     } else {
                         crate::helpers::db::open_row_claims_token(partner.as_str()).await
@@ -1219,7 +1219,10 @@ impl OrderLifecycle {
                         is_neg_risk: self.cfg.flatten_is_neg_risk,
                         fee_bps: 0,
                     };
-                    match venue.place_order(intent.clone()).await {
+                    match crate::venues::journal::owned(
+                        crate::venues::journal::Owner::new(&self.squadron_id, &strategy, &market_name, crate::venues::journal::Kind::Pair),
+                        venue.place_order(intent.clone()),
+                    ).await {
                         Ok(f) if f.filled > Decimal::ZERO => {
                             let entry = if f.price > Decimal::ZERO { f.price } else { limit };
                             info!(
@@ -1265,7 +1268,10 @@ impl OrderLifecycle {
                 is_neg_risk: self.cfg.flatten_is_neg_risk,
                 fee_bps: 0,
             };
-            match venue.place_order(intent).await {
+            match crate::venues::journal::owned(
+                crate::venues::journal::Owner::new(&self.squadron_id, &strategy, &market_name, crate::venues::journal::Kind::Pair),
+                venue.place_order(intent),
+            ).await {
                 Ok(f) => {
                     // Record the ACTUAL fill price/qty from the venue, not the
                     // flatten *limit*. Booking the 0.01 limit overstated losses:
