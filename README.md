@@ -23,7 +23,7 @@ Public Demo Site: https://demo.dradis.live/
 ## Two ways to run it
 
 **From source — this repository**
-Clone, pick a risk profile, run it with Docker. The full engine, all 12 strategies and the Control Tower are here; nothing is held back for the AMI but this repo is behind the AMI build by a week or more. **AGPL v3** — see [LICENSE](LICENSE).
+Clone, pick a risk profile, run it with Docker. The full engine, all 13 strategies and the Control Tower are here; nothing is held back for the AMI but this repo is behind the AMI build by a week or more. **AGPL v3** — see [LICENSE](LICENSE).
 
 **Prebuilt AMI — [AWS Marketplace](https://aws.amazon.com/marketplace/pp/prodview-dv5dats2bmm5q)**
 Launches a configured instance in your own AWS account. All three venues ship in the image, the Control Tower comes with it, and your API keys stay on your infrastructure. Marketplace subscribers receive a **commercial license**, not the AGPL, so the copyleft obligations below do not apply to that deployment. Install and upgrade guides: <https://dradis.live/docs>
@@ -46,6 +46,16 @@ The system is organized around four BSG-inspired tactical layers:
 | **CAG**      | `src/cag/`      | Commander Air Group — async dispatch, session state, multi-asset orchestration |
 
 Details: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Use it as your execution layer
+
+Already have your own strategy? From version 2.3.0, your software can decide what to trade and DRADIS handles the order. Send it to one API and DRADIS checks it against your limits, records it, sends it to the venue, and tracks the fill, the position and the settled result in the Control Tower. The API is the same on Kalshi, Polymarket US and Polymarket International.
+
+- **Alone or alongside vipers.** Run execution only, or both on one account. A market belongs to a viper or to your software, never both.
+- **Safe to retry.** Sending the same order id again returns the first order instead of buying twice.
+- **Your own key and dollar limits**, with ghost mode to rehearse against the live order book.
+
+Orders are limit orders that fill at once or cancel; orders that rest on the book are not supported yet. Your software decides when to sell: DRADIS adds no automatic stop. It is off by default. Rules and API: [External Orders](docs/EXTERNAL_ORDERS.md).
 
 ## Read this first
 
@@ -91,6 +101,7 @@ DRADIS compiles for **exactly one** venue, chosen at build time:
 | [Build a Raptor](docs/SCRIPTED_RAPTORS.md) | Writing your own signal sources as scripts |
 | [Control Tower](docs/CONTROL_TOWER.md) | The dashboard: live config, Setup, Squadron Builder, authentication |
 | [LLM Advisor](docs/LLM_ADVISOR.md) | Providers and the autonomy tiers for AI-authored config changes |
+| [External Orders](docs/EXTERNAL_ORDERS.md) | Sending orders from your own software: limits, the API, and the rules for sharing an account with vipers |
 | [REST API and integrations](docs/API.md) | Endpoints, OpenClaw, MCP server |
 | [Troubleshooting and FAQ](docs/TROUBLESHOOTING.md) | Diagnosing a stall, common questions |
 | [Upgrading](docs/UPGRADING.md) · [Performance tuning](docs/PERFORMANCE_TUNING.md) · [Custom strategies in Rust](docs/CUSTOM_STRATEGY.md) | |
