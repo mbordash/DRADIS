@@ -1,8 +1,8 @@
 # Vipers: the trading strategies
 
-Every strategy DRADIS ships, what it trades and how it is gated. To write your own, see [SCRIPTED_VIPERS.md](SCRIPTED_VIPERS.md). How vipers fit into the engine is in [ARCHITECTURE.md](../ARCHITECTURE.md).
+Every strategy DRADIS ships, what it trades and how it is gated. To write your own, see [SCRIPTED_VIPERS.md](SCRIPTED_VIPERS.md). How vipers fit into the engine is in the [architecture guide](../ARCHITECTURE.md).
 
-## Viper Wing (`src/vipers/`)
+## Viper Wing
 
 Thirteen specialized Viper strategy classes. Each Viper is an autonomous tactical unit with its own capital budget, position book, and entry/exit logic.
 

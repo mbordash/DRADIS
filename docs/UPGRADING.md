@@ -130,9 +130,10 @@ Your wallet private key travels in the backup and in the config bundle, so after
 a restore or an import **both instances control the same wallet**. Two DRADIS
 engines on one wallet interfere with each other in ways that lose money:
 
-- Each engine cancels every open order on the wallet at startup, because from
-  its point of view those are leftovers from a previous session. The new
-  instance will cancel the old instance's live resting quotes while the old
+- Each engine cancels leftover orders at startup. Before 2.3.0 that is every
+  open order on the wallet. From 2.3.0 it is the orders it recognizes as
+  DRADIS's own, and a restored backup tells it which those are. Either way the
+  new instance can cancel the old instance's live resting quotes while the old
   instance still believes they are working.
 - Each engine reconciles the wallet's on-chain holdings against its own
   database and adopts anything it does not recognize. Both will therefore claim

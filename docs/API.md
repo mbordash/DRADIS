@@ -1,6 +1,6 @@
 # REST API and integrations
 
-The engine serves a REST API on `:9000`; the Control Tower, OpenClaw and the MCP server all use it.
+The engine serves a REST API on `:9000`; the Control Tower, OpenClaw and the MCP server all use it. On the Marketplace image that port answers only on the instance itself.
 
 ## REST API endpoints
 
@@ -56,7 +56,7 @@ All data endpoints accept `?asset=btc` query param to scope to a specific asset 
 
 ## External Orders
 
-Your own software can send orders through DRADIS under `/api/external/`, with its own key and limits. Off by default, and not in a released version yet. The endpoints, and the rules for running it alongside vipers, are in [External Orders](EXTERNAL_ORDERS.md).
+Your own software can send orders through DRADIS under `/api/external/`, with its own key and limits. Off by default. Available from version 2.3.0. The endpoints, and the rules for running it alongside vipers, are in [External Orders](EXTERNAL_ORDERS.md).
 
 ## Integrations
 

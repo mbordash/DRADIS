@@ -152,6 +152,12 @@ pub struct KalshiMarket {
 }
 
 impl KalshiMarket {
+    /// The market as DRADIS names it everywhere: the title plus what YES means.
+    /// The title alone is shared by every strike of an event.
+    pub fn question(&self) -> String {
+        if self.yes_sub_title.is_empty() { self.title.clone() } else { format!("{} — {}", self.title, self.yes_sub_title) }
+    }
+
     /// Market open time, parsed; `None` when the venue did not publish one.
     pub fn open_time_utc(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         self.open_time

@@ -250,11 +250,7 @@ fn window_of(m: &KalshiMarket) -> Option<i64> {
 
 fn pair_from_market(m: &KalshiMarket) -> Option<KalshiPair> {
     let underlying = detect_underlying(&m.ticker)?;
-    let question = if m.yes_sub_title.is_empty() {
-        m.title.clone()
-    } else {
-        format!("{} — {}", m.title, m.yes_sub_title)
-    };
+    let question = m.question();
     // [B125] A crypto ladder listed `custom` with no strike fields (Dogecoin
     // hourly) still spells its threshold in the ticker. Crypto only: an
     // operator-deployed market keeps the listing's own reading.
@@ -284,11 +280,7 @@ fn pair_from_market(m: &KalshiMarket) -> Option<KalshiPair> {
 /// rotation loop, which only ever trades the configured crypto series, but it
 /// also meant an operator-deployed market could not be represented at all.
 fn pair_from_market_untethered(m: &KalshiMarket) -> KalshiPair {
-    let question = if m.yes_sub_title.is_empty() {
-        m.title.clone()
-    } else {
-        format!("{} — {}", m.title, m.yes_sub_title)
-    };
+    let question = m.question();
     KalshiPair {
         long: MarketId::new(leg_id(&m.ticker, true)),
         short: MarketId::new(leg_id(&m.ticker, false)),

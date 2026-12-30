@@ -757,9 +757,9 @@ impl Execution for KalshiVenue {
         };
         Ok(Some(MarketFacts {
             market_id: market.clone(),
-            question: m.title,
-            // Kalshi's record carries no free-text criteria field; the title is the
-            // whole statement of the question on this venue.
+            question: m.question(),
+            // Kalshi's record carries no free-text criteria field; the title and
+            // YES label are the whole statement of the question on this venue.
             criteria: String::new(),
             yes_token: MarketId::new(crate::venues::kalshi::leg_id(&ticker, true)),
             no_token: MarketId::new(crate::venues::kalshi::leg_id(&ticker, false)),
@@ -1087,6 +1087,22 @@ mod lost_answer_tests {
             "remaining_count_fp": "0.00", "fill_count_fp": "0.00"}))).await;
         let e = venue(&base).place_one(&buy()).await.unwrap_err();
         assert!(crate::venues::unknown::outcome_of(&e).is_none(), "{e:#}");
+    }
+
+    /// Every strike of an event shares its title, so facts that carry the title
+    /// alone put two different markets in the Trade Log under one name.
+    #[tokio::test]
+    async fn market_facts_name_the_strike() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            let _ = c.read(&mut [0u8; 4096]).await;
+            let out = r#"{"market":{"ticker":"KXBTCD-27JAN0117-T49999.99","title":"Bitcoin price on Jan 1, 2027?","yes_sub_title":"$50,000 or above","status":"active"}}"#;
+            let _ = c.write_all(format!("HTTP/1.1 200 X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{out}", out.len()).as_bytes()).await;
+        });
+        let f = venue(&base).market_facts(&MarketId::new("KXBTCD-27JAN0117-T49999.99#yes")).await.unwrap().unwrap();
+        assert_eq!(f.question, "Bitcoin price on Jan 1, 2027? — $50,000 or above");
     }
 
     #[tokio::test]

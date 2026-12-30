@@ -1,6 +1,6 @@
 # External Orders
 
-> **Not in a released version yet.** This page describes the next release.
+> Available from version 2.3.0.
 
 External Orders lets your own software send orders through DRADIS. Your software decides what to trade. DRADIS checks the order, records it, sends it to the venue and shows it in the Control Tower. It works on Kalshi, Polymarket US and Polymarket International.
 

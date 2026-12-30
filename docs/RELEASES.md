@@ -1,18 +1,22 @@
 # DRADIS releases
 
-Customer-facing notes, one entry per Marketplace version, newest first. The
-short form at the top of each entry is what goes in the AWS Marketplace
+What changed in each Marketplace version, newest first.
+
+<!-- site:skip -->
+
+The short form at the top of each entry is what goes in the AWS Marketplace
 version's release notes field; the detail below it is the full account.
 
-## Next (unreleased)
+<!-- /site:skip -->
+
+## 2.3.0 (unreleased)
+
+Includes the changes made as 2.2.3, which had no Marketplace version of its own.
 
 - **External Orders** (off by default). Your own software can send orders through DRADIS, alone or next to your vipers, on all three venues. It gets its own key and its own dollar limits, and ghost mode covers it. A market belongs to a viper or to your software, never both: your order is refused while a viper is in the market, and no viper enters or touches a market your software is in. Your software decides when to get out: DRADIS never sells its positions, except when you use Close Now. Its losses count toward the vipers' daily loss limit, which never stops your software itself. Set it up under Setup, Risk & Engine. The rules and the API are in [External Orders](EXTERNAL_ORDERS.md).
 - **DRADIS cancels only its own orders.** Orders you or another program place on the same account are left alone when the engine starts, stops, changes market or stands a squadron down. Before, a live start canceled every resting order on the account, and on Polymarket International so did every market change. The Control Tower shows how many a start left alone, and on which markets. **On the first start after this update**, orders placed by an older version are recognized by the engine's position records. That is a guess: an old order without a record is left on the book, and an order of yours on a contract a viper holds or is quoting can be canceled. Check your open orders once after that start.
 - **Shares you bought by hand stay yours (Polymarket International).** If you held shares in a market a squadron trades, a viper could take them over and sell them. The Maker could also mistake them for its own quote filling. Both now go by the exchange's count for the engine's own orders. After a restart or a market change, a viper now takes back only what its own confirmed records, or the exchange's count for its own orders, show it bought. A holding none of them explains is listed as `ChainAdopted`, which no viper touches. Shares you hold on top of a viper's own position are left alone too, but are not listed separately. **Update while your vipers are flat if you can**: a quote that fills during this update, or a position an older version took back from the wallet, may have no such record, and is then left to settle with no viper managing it.
 - **Kalshi and Polymarket US:** after a restart, a quote that had not filled is no longer mistaken for a position because you hold the same contracts yourself.
-
-## 2.2.3 (unreleased)
-
 - **Closing Sniper: a steadier Min Strike Distance.** The typical price move it measures against was read from one price a minute, so the same market could read about 14% nearer or farther depending on which second those prices fell on, and near the minimum that alone could decide a buy. It now uses every overlapping move. The minimum you set keeps its meaning.
 - **Closing Sniper: Strike Distance Hold** (10 seconds by default). With Min Strike Distance on, the distance must stay at or above the minimum this long before a buy, so a momentary price tick no longer counts. Expect fewer buys: about 3 in 10 fewer on BTC, ETH and SOL in a replay of past trades, and about 4 in 10 fewer on XRP and DOGE. It makes a loss rarer, not smaller. Set it to 0 to buy the first moment the distance clears. Nothing changes while Min Strike Distance is 0.
 - **An order whose reply is lost no longer risks a second buy.** If an order timed out or the exchange answered with a server error after accepting it, the engine treated it as failed and a viper could buy the same contracts again. It now asks the exchange what became of the order and never sends it twice. Until the exchange or your account settles it, that viper opens nothing more on that market, and its card says why. Exits are not held; the one exception is a second sale when the first sale's reply was lost and the account cannot be read. On Kalshi an order request is also given up on after 8 seconds, so a hung one no longer blocks the squadron.

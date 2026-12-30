@@ -37,7 +37,7 @@ The **Markets** page answers "what does DRADIS think of this market, and why is 
 
 Every parameter in the Viper cards maps directly to the runtime `DynamicConfig`. Editing a value sends `PATCH /api/config` — **no restart required**. Changes take effect on the next 50ms tick.
 
-> **Hot-Enable Design** — All twelve Vipers are always instantiated at startup. The `DynamicConfig` enable flags are the sole runtime gate. Toggle any Viper on or off during a live session with immediate effect.
+> **Hot-Enable Design** — All built-in Vipers are always instantiated at startup. The `DynamicConfig` enable flags are the sole runtime gate. Toggle any Viper on or off during a live session with immediate effect.
 
 ### Setup Tab — No-Shell Credential Management
 
@@ -98,6 +98,8 @@ squadrons on the same underlying competing for the same capital. Politics and
 sports have no such loop, which is why they need one. The two switches live in
 Control Tower under Auto-Deploy Politics / Auto-Deploy Sports.
 
+<!-- site:skip -->
+
 **Deployment flow:**
 ```
 User → "+ Deploy" → Modal → POST /api/squadrons/deploy
@@ -118,9 +120,13 @@ id and trade it. A deployment interrupted by a restart is requeued rather than
 lost, so restarting the engine for a config change does not silently drop the
 squadrons you deployed.
 
+<!-- /site:skip -->
+
 Staged squadrons appear in the CAG Registry. The auto-discovery loops for crypto assets (BTC/ETH/SOL) adopt staged deployments on their next market rotation.
 
 ### Authentication
+
+<!-- site:skip -->
 
 ```bash
 # .env (production — self-hosted)
@@ -128,8 +134,9 @@ CT_USERNAME=starbuck
 CT_PASSWORD=your-strong-password
 ```
 
-**On the AWS Marketplace AMI these are set for you at first boot**
-(`deploy/ami/dradis-firstboot.sh`): the username is `admin` and the password is
+<!-- /site:skip -->
+
+**On the AWS Marketplace AMI the login is set for you at first boot**: the username is `admin` and the password is
 the **EC2 instance ID**, fetched via IMDSv2. So the first login on a fresh
 instance is `admin` / `i-0abc123…`.
 

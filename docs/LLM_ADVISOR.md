@@ -2,6 +2,10 @@
 
 Optional background task. Every `LLM_ADVISOR_INTERVAL_SECS` (default: 30 min) it fetches recent trades from SQLite, analyzes them with an LLM, and posts plain-English optimization recommendations to Telegram. Defaults to a local Ollama model; remote providers are supported via env vars.
 
+On a Marketplace instance, choose the provider and enter its key under **Setup → AI & Alerts**, then restart the engine.
+
+<!-- site:skip -->
+
 ```rust
 // src/config.rs
 pub const ENABLE_LLM_ADVISOR: bool = true;
@@ -28,6 +32,8 @@ LLM_PROVIDER=anthropic
 LLM_API_KEY=sk-ant-...
 LLM_MODEL=claude-haiku-4-5
 ```
+
+<!-- /site:skip -->
 
 ### AI-Authored Config Patches (Autonomy Tiers)
 
@@ -61,6 +67,8 @@ Guardrails at every tier:
 All tiers run identically in LIVE and GHOST mode (each action is stamped with
 the mode), so you can audition tier 2/3 behavior risk-free in ghost first.
 
+<!-- site:skip -->
+
 ```bash
 # Autonomy knobs (.env — all optional, shown with defaults)
 LLM_AUTONOMY_TIER=1              # 1 recommend / 2 limited / 3 autonomous
@@ -71,3 +79,5 @@ LLM_BREAKER_DRAWDOWN_USDC=25.0   # P&L drawdown that trips the breaker
 LLM_BREAKER_WINDOW_SECS=14400    # how far back applied changes are watched
 LLM_OUTCOME_HORIZON_SECS=7200    # when applied changes get outcome-scored
 ```
+
+<!-- /site:skip -->
