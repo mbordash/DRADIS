@@ -510,6 +510,10 @@ pub struct FirstLegOnly {
     /// The caller tracks it as a working quote at the size placed, and the
     /// lifecycle sizes it by order id as the venue reports it.
     pub may_still_work: bool,
+    /// [B183] The second leg's answer was lost, so it may stand after all. The
+    /// caller holds it, and the repair asks the venue before it buys the leg
+    /// again or sells the first.
+    pub second_unknown: Option<crate::venues::unknown::UnknownOutcome>,
 }
 
 impl std::fmt::Display for FirstLegOnly {
@@ -542,6 +546,14 @@ pub trait Execution: Send + Sync {
     /// A venue that places them one after the other cancels the first when the
     /// second is refused, and returns [`FirstLegOnly`] if it had already traded.
     async fn place_atomic(&self, legs: [OrderIntent; 2]) -> Result<[Fill; 2]>;
+
+    /// [B183] What became of an order whose answer was lost. `reference` and
+    /// `sent_at` are what the failed `place_order` returned in its
+    /// [`UnknownOutcome`](crate::venues::unknown::UnknownOutcome). A venue that
+    /// cannot look an order up says `NotYet`, and the account decides.
+    async fn find_lost_order(&self, _intent: &OrderIntent, _reference: &str, _sent_at: chrono::DateTime<chrono::Utc>) -> Result<crate::venues::unknown::Seen> {
+        Ok(crate::venues::unknown::Seen::NotYet)
+    }
 
     /// Cancel a resting order by id.
     async fn cancel(&self, id: OrderId) -> Result<()>;

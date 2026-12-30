@@ -473,6 +473,18 @@ impl Execution for IntlClobVenue {
         Ok(raw / dec!(1_000_000))
     }
 
+    /// [B183] The CLOB takes no client id, so a lost order cannot be told from
+    /// another on the token. One still resting there, or a list that cannot be
+    /// read, settles nothing; with none resting, the wallet decides.
+    async fn find_lost_order(&self, intent: &OrderIntent, _reference: &str, _sent_at: chrono::DateTime<chrono::Utc>) -> Result<crate::venues::unknown::Seen> {
+        let req = OrdersRequest::builder().asset_id(u256_from_market_id(&intent.market)?).build();
+        let page = self.clob.orders(&req, None).await.map_err(|e| anyhow::anyhow!("open orders read failed: {e}"))?;
+        if !page.data.is_empty() {
+            anyhow::bail!("{} order(s) still rest on the token", page.data.len());
+        }
+        Ok(crate::venues::unknown::Seen::NotYet)
+    }
+
     async fn open_orders(&self) -> Result<Vec<OpenOrder>> {
         // The CLOB `orders()` endpoint returns only resting/working orders for the
         // given token. Every item returned is by definition still resting, so we

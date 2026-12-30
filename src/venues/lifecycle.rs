@@ -806,6 +806,52 @@ impl OrderLifecycle {
         std::mem::take(&mut *self.confirmed.lock().await)
     }
 
+    /// Take up a missing partner that has been bought, `f` at `entry`: guard it
+    /// against `token` and leave the caller its row to write.
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_pair(&self, positions: &Arc<Mutex<PositionMap>>, strategy: &str, token: &MarketId, partner: &MarketId, market_name: &str, entry: Decimal, f: &Fill) {
+        // Guard the new leg so the pair is tracked and the
+        // strategy can't double-enter; already venue-held,
+        // so mark it fill-confirmed.
+        // Added to a partner guard the pair already has (a
+        // partner that filled in part, or an earlier partial
+        // re-hedge), never written over it.
+        let total = {
+            let mut map = positions.lock().await;
+            let key = PositionKey::new(&self.squadron_id, strategy.to_string(), partner.clone());
+            let g = map.entry(key).or_insert_with(|| crate::state::Position {
+                shares: Decimal::ZERO,
+                avg_entry: entry,
+                opened_at: Utc::now(),
+                close_time: None,
+                market_name: market_name.to_string(),
+                pair_token_id: partner.clone(),
+                fill_confirmed_at: Some(Utc::now()),
+                paired_leg_token_id: Some(token.clone()),
+                entry_fee: Decimal::ZERO,
+            });
+            let shares_total = g.shares + f.filled;
+            if shares_total > Decimal::ZERO {
+                g.avg_entry = (g.avg_entry * g.shares + entry * f.filled) / shares_total;
+            }
+            g.shares = shares_total;
+            g.entry_fee += f.fee;
+            g.fill_confirmed_at.get_or_insert_with(Utc::now);
+            g.paired_leg_token_id.get_or_insert_with(|| token.clone());
+            (g.shares, g.avg_entry, g.entry_fee)
+        };
+        self.rehedged.lock().await.push(RehedgedLeg {
+            strategy: strategy.to_string(),
+            market_name: market_name.to_string(),
+            token_id: partner.clone(),
+            shares: total.0,
+            price: total.1,
+            fee: total.2,
+            bought: f.filled,
+            bought_price: entry,
+        });
+    }
+
     /// Partner legs bought by naked-leg re-hedges since the last call: the
     /// caller writes each one's row.
     pub async fn take_rehedged(&self) -> Vec<RehedgedLeg> {
@@ -1058,6 +1104,34 @@ impl OrderLifecycle {
         // pair locks the arb payout — otherwise flatten the exposed leg.
         // (strategy, leg, size to repair, market, avg entry, partner, guard
         // shares, guard fee).
+        //
+        // [B183] First, a partner whose own order lost its answer: it may have
+        // been bought already. Found, the pair is complete; not accounted for,
+        // the leg is neither re-hedged nor flattened on this pass.
+        let mut unsettled: std::collections::HashSet<(String, String)> = Default::default();
+        let paired: Vec<(String, MarketId, MarketId, String, bool)> = {
+            let map = positions.lock().await;
+            map.iter().filter(|(k, _)| k.squadron == self.squadron_id)
+                .filter_map(|(k, p)| p.paired_leg_token_id.as_ref().map(|q| (k.strategy.clone(), k.market.clone(), q.clone(), p.market_name.clone(),
+                    map.contains_key(&PositionKey::new(&self.squadron_id, k.strategy.clone(), q.clone())))))
+                .collect()
+        };
+        for (strategy, token, partner, market_name, guarded) in paired {
+            use crate::venues::unknown::Partner;
+            match crate::venues::unknown::partner(venue, &self.squadron_id, &strategy, &partner).await {
+                Partner::Missing => {}
+                Partner::Wait => { unsettled.insert((strategy, token.as_str().to_string())); }
+                Partner::Filled(f) => {
+                    // With no guard of its own, a row on the leg is the account
+                    // sweep's: it has the contracts already.
+                    if guarded || !crate::helpers::db::open_row_claims_token(partner.as_str()).await.unwrap_or(true) {
+                        warn!("[{strategy}] the lost order for {partner} had bought {} @ {:.4} — the pair stands", f.filled, f.price);
+                        self.complete_pair(positions, &strategy, &token, &partner, &market_name, f.price, &f).await;
+                    }
+                    unsettled.insert((strategy, token.as_str().to_string()));
+                }
+            }
+        }
         let recent = self.recent_flattens.lock().await.clone();
         #[allow(clippy::type_complexity)]
         let orphans: Vec<(String, MarketId, Decimal, String, Decimal, MarketId, Decimal, Decimal)> = {
@@ -1073,6 +1147,7 @@ impl OrderLifecycle {
                     // it — a flatten here at the 0.01 limit would be the 2026-10-01
                     // taker loss again, by another route.
                     if crate::state::lone_leg_policy(s) == crate::state::LoneLegPolicy::HoldAndManage { return None; }
+                    if unsettled.contains(&(s.clone(), t.as_str().to_string())) { return None; }
                     let i_held          = held.get(t.as_str()).copied().unwrap_or_default() > Decimal::ZERO;
                     let partner_held    = held.get(partner.as_str()).copied().unwrap_or_default() > Decimal::ZERO;
                     let partner_resting = resting_tokens.contains(partner.as_str());
@@ -1139,7 +1214,7 @@ impl OrderLifecycle {
                         is_neg_risk: self.cfg.flatten_is_neg_risk,
                         fee_bps: 0,
                     };
-                    match venue.place_order(intent).await {
+                    match venue.place_order(intent.clone()).await {
                         Ok(f) if f.filled > Decimal::ZERO => {
                             let entry = if f.price > Decimal::ZERO { f.price } else { limit };
                             info!(
@@ -1150,49 +1225,19 @@ impl OrderLifecycle {
                             if f.filled < shares {
                                 warn!("[{strategy}] re-hedge partial: {}/{shares} — residual exposure rides to next reconcile", f.filled);
                             }
-                            // Guard the new leg so the pair is tracked and the
-                            // strategy can't double-enter; already venue-held,
-                            // so mark it fill-confirmed.
-                            // Added to a partner guard the pair already has (a
-                            // partner that filled in part, or an earlier partial
-                            // re-hedge), never written over it.
-                            let total = {
-                                let mut map = positions.lock().await;
-                                let key = PositionKey::new(&self.squadron_id, strategy.clone(), partner.clone());
-                                let g = map.entry(key).or_insert_with(|| crate::state::Position {
-                                    shares: Decimal::ZERO,
-                                    avg_entry: entry,
-                                    opened_at: Utc::now(),
-                                    close_time: None,
-                                    market_name: market_name.clone(),
-                                    pair_token_id: partner.clone(),
-                                    fill_confirmed_at: Some(Utc::now()),
-                                    paired_leg_token_id: Some(token.clone()),
-                                    entry_fee: Decimal::ZERO,
-                                });
-                                let shares_total = g.shares + f.filled;
-                                if shares_total > Decimal::ZERO {
-                                    g.avg_entry = (g.avg_entry * g.shares + entry * f.filled) / shares_total;
-                                }
-                                g.shares = shares_total;
-                                g.entry_fee += f.fee;
-                                g.fill_confirmed_at.get_or_insert_with(Utc::now);
-                                g.paired_leg_token_id.get_or_insert_with(|| token.clone());
-                                (g.shares, g.avg_entry, g.entry_fee)
-                            };
-                            self.rehedged.lock().await.push(RehedgedLeg {
-                                strategy: strategy.clone(),
-                                market_name: market_name.clone(),
-                                token_id: partner.clone(),
-                                shares: total.0,
-                                price: total.1,
-                                fee: total.2,
-                                bought: f.filled,
-                                bought_price: entry,
-                            });
+                            self.complete_pair(positions, &strategy, &token, &partner, &market_name, entry, &f).await;
                             continue; // pair completed — no flatten
                         }
                         Ok(_)  => warn!("[{strategy}] re-hedge FAK missed for {partner} — falling back to flatten"),
+                        // [B183] It may have been bought: flattening now would leave
+                        // the partner naked instead. Settled on a later pass.
+                        Err(e) if crate::venues::unknown::outcome_of(&e).is_some() => {
+                            warn!("[{strategy}] re-hedge for {partner} got no answer ({e:#}) — waiting for the venue before repairing");
+                            if let Some(u) = crate::venues::unknown::outcome_of(&e) {
+                                crate::venues::unknown::hold_repair(&self.squadron_id, &strategy, &intent, &market_name, u);
+                            }
+                            continue;
+                        }
                         Err(e) => warn!("[{strategy}] re-hedge failed for {partner}: {e} — falling back to flatten"),
                     }
                 } else {
@@ -1714,6 +1759,27 @@ mod resting_quote_tests {
         lc.recent_flattens.lock().await.clear(); // the settle window has passed
         lc.reconcile(&venue, &map).await;
         assert_eq!(venue.sent.lock().unwrap().len(), 2, "retried once the window has passed");
+    }
+
+    /// [B183] A partner whose order lost its answer is neither bought again nor
+    /// left naked by selling the leg it may complete.
+    #[tokio::test]
+    async fn a_naked_leg_is_not_repaired_while_its_partner_is_unaccounted_for() {
+        const S: &str = "lost-partner-sq";
+        let (map, held) = half_netted_pair();
+        let moved: PositionMap = map.lock().await.drain().map(|(k, p)| (PositionKey::new(S, k.strategy, k.market), p)).collect();
+        *map.lock().await = moved;
+        let lost = OrderIntent { market: MarketId::new("M#no"), side: Side::Buy, quantity: dec!(6), price: dec!(0.50), tif: TimeInForce::Fak,
+            post_only: false, expiration_secs: 0, is_neg_risk: false, fee_bps: 0 };
+        crate::venues::unknown::hold_repair(S, "ArbitrageStrategy", &lost, "m", &crate::venues::unknown::UnknownOutcome {
+            reference: "c".into(), sent_at: Utc::now(), leg: lost.market.clone() });
+        let venue = RepairVenue { held, partner_ask: Some(dec!(0.50)), sent: StdMutex::new(Vec::new()), fail: false };
+        let lc = OrderLifecycle::new(LifecycleConfig::us(), S);
+        assert!(lc.reconcile(&venue, &map).await.is_empty());
+        assert!(venue.sent.lock().unwrap().is_empty(), "neither re-hedged nor flattened");
+        crate::venues::unknown::release(S, "ArbitrageStrategy", &lost.market);
+        lc.reconcile(&venue, &map).await;
+        assert_eq!(venue.sent.lock().unwrap().len(), 1, "repaired once the order is accounted for");
     }
 
     /// A re-hedge buys only the unhedged part and adds it to the partner's

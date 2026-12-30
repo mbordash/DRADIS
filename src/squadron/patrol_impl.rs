@@ -2897,6 +2897,25 @@ impl Squadron {
                                     }
                                 }
 
+                                // [B183] An earlier order on one of these tokens got no answer:
+                                // nothing more is bought there until the wallet says what
+                                // became of it.
+                                if !ghosting {
+                                    let mut outstanding = false;
+                                    for t in std::iter::once(&params.token_id).chain(pair_params.iter().map(|p| &p.token_id)) {
+                                        if !matches!(crate::venues::unknown::gate_pair(patrol_venue.as_ref(), &sq_key, &sn, t).await, crate::venues::unknown::Settled::Clear) {
+                                            outstanding = true;
+                                        }
+                                    }
+                                    if outstanding {
+                                        crate::helpers::viper_status::report_buy_refused(&crypto_filter, &sn, &crate::venues::unknown::reason());
+                                        for t in std::iter::once(&params.token_id).chain(pair_params.iter().map(|p| &p.token_id)) {
+                                            crate::vipers::scripted::adapter::release_reservation(&sn, &squadron_id, t.as_str());
+                                        }
+                                        continue;
+                                    }
+                                }
+
                                 let pos_key = PositionKey::new(sq_key.clone(), sn.clone(), token_m.clone());
 
                                 {
@@ -3124,10 +3143,16 @@ impl Squadron {
                                             &shared_http,
                                         ).await {
                                             Err(e) => {
-                                                warn!("⚠️ Arb batch entry FAILED [{}]: {} — no orders placed", sn, e);
+                                                warn!("⚠️ Arb batch entry FAILED [{}]: {}", sn, e);
+                                                // [B183] Unless the answer was lost: then either leg may stand.
+                                                if crate::helpers::orders::placement_outcome_unknown(&e) {
+                                                    let u = crate::venues::unknown::UnknownOutcome { reference: String::new(), sent_at: Utc::now(), leg: params.token_id.clone() };
+                                                    crate::venues::unknown::hold(&sq_key, &sn, &params, &u, true, primary_baseline);
+                                                    crate::venues::unknown::hold(&sq_key, &sn, &pp, &u, true, pair_baseline);
+                                                }
                                                 positions.lock().await.remove(&pos_key);
                                                 pending_orders.lock().await.remove(&pos_key);
-                                                // Release both token claims — order was never sent.
+                                                // Release both token claims: nothing is known to be held.
                                                 {
                                                     let mut own = token_ownership.lock().await;
                                                     own.remove(&token_m);
@@ -3324,6 +3349,10 @@ impl Squadron {
                                         let (leg_a_order_id, entry_fill_price) = match place_limit_order_filled(&trading_client, &nonce_manager, &signer, safe_address, eoa_address, vc, &params.token_id, Side::Buy, params.shares, actual_entry_price, target_yes_fee_bps as u16, params.order_type, params.post_only, 0, &shared_http).await {
                                             Err(e) => {
                                                 warn!("⚠️ ENTRY order failed [{}]: {}", sn, e);
+                                                // [B183] The order may stand: hold further buys on the token.
+                                                if crate::helpers::orders::placement_outcome_unknown(&e) {
+                                                    crate::venues::unknown::hold(&sq_key, &sn, &params, &crate::venues::unknown::UnknownOutcome { reference: String::new(), sent_at: Utc::now(), leg: params.token_id.clone() }, false, primary_baseline);
+                                                }
                                                 positions.lock().await.remove(&pos_key);
                                                 pending_orders.lock().await.remove(&pos_key);
                                                 token_ownership.lock().await.remove(&token_m);
@@ -3477,6 +3506,11 @@ impl Squadron {
                                         info!("👻 GHOST_MODE MakerQuote [{}]: {} | shares={:.2}, bid=${:.4} — resting until ask crosses (simulated)", sn, p.market_name, p.shares, p.price);
                                         placed = true;
                                     } else {
+                                        // [B183] The last quote here got no answer: wait for the wallet.
+                                        if !matches!(crate::venues::unknown::gate_pair(patrol_venue.as_ref(), &sq_key, &sn, &p.token_id).await, crate::venues::unknown::Settled::Clear) {
+                                            crate::helpers::viper_status::report_buy_refused(&crypto_filter, &sn, &crate::venues::unknown::reason());
+                                            continue;
+                                        }
                                         if !positions.lock().await.contains_key(&pk) && !basket_leg(p.token_id.to_string()).await {
                                             info!("📝 MakerQuote [{}]: {} | shares={:.2}, bid=${:.4}", sn, p.market_name, p.shares, p.price);
                                             positions.lock().await.insert(pk.clone(), Position { shares: p.shares, avg_entry: p.price, opened_at: Utc::now(), close_time: None, market_name: p.market_name.clone(), pair_token_id: p_token_m.clone(), fill_confirmed_at: None, paired_leg_token_id: None, entry_fee: Decimal::ZERO });
@@ -3485,6 +3519,11 @@ impl Squadron {
                                             let _ = tokio::time::timeout(Duration::from_secs(10), crate::helpers::balance::quick_confirm_fill(&squadron_id, &trading_client, &sn, &p.token_id, &positions, &p.condition_id, p.order_type.clone())).await;
                                             let vc = if p.is_neg_risk { EXCHANGE_NEG_RISK } else { EXCHANGE_NORMAL };
                                             if let Err(e) = place_limit_order(&trading_client, &nonce_manager, &signer, safe_address, eoa_address, vc, &p.token_id, Side::Buy, p.shares, p.price, target_yes_fee_bps as u16, p.order_type, true, 0, &shared_http).await {
+                                                // [B183] The quote may rest. No baseline was read for it; what
+                                                // is under the venue's minimum cannot be this quote filled.
+                                                if crate::helpers::orders::placement_outcome_unknown(&e) {
+                                                    crate::venues::unknown::hold(&sq_key, &sn, &p, &crate::venues::unknown::UnknownOutcome { reference: String::new(), sent_at: Utc::now(), leg: p.token_id.clone() }, false, config::MIN_ORDER_SHARES - dec!(0.01));
+                                                }
                                                 positions.lock().await.remove(&pk);
                                                 // Release token claim — order placement failed.
                                                 token_ownership.lock().await.remove(&p_token_m);

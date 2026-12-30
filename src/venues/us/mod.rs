@@ -808,16 +808,39 @@ impl UsRetailVenue {
     }
 
     /// POST a single prepared order, returning the venue's order id.
-    async fn create_order(&self, intent: &OrderIntent) -> Result<String> {
-        let body = Self::build_order(intent)?;
-        let ack = self.client.orders().create(&body).await.context("order POST failed")?;
+    async fn create_order(&self, body: &types::PlaceOrderRequest) -> Result<String> {
+        let ack = self.client.orders().create(body).await.context("order POST failed")?;
         Ok(ack.id)
     }
 
     /// POST a single prepared order and book what the venue says it filled.
     async fn submit_order(&self, intent: &OrderIntent) -> Result<Fill> {
-        let id = self.create_order(intent).await?;
+        // Built first: an order the builder refuses was never sent.
+        let body = Self::build_order(intent)?;
+        let sent_at = chrono::Utc::now();
+        let id = match self.create_order(&body).await {
+            Err(e) if !post_refused(&e) => self.resolve_lost(&intent.market, &body, sent_at, e).await?,
+            answered => answered?,
+        };
         Ok(self.confirmed_fill(id, intent).await)
+    }
+
+    /// [B183] The order POST failed without a refusal, so the order may stand.
+    /// The venue takes no client id: a live order matching this one is it. An
+    /// immediate order that traded at once is not listed, so the error then
+    /// says the outcome is unknown and the account settles it.
+    async fn resolve_lost(&self, leg: &MarketId, body: &types::PlaceOrderRequest, sent_at: chrono::DateTime<chrono::Utc>, e: anyhow::Error) -> Result<String> {
+        match tokio::time::timeout(LOST_LOOKUP_TIMEOUT, self.find_open_twin(body, sent_at)).await {
+            Ok(Ok(Some(id))) => {
+                warn!("US retail: order on {} answered with an error ({e:#}) but stands as order {id}", body.market_slug);
+                return Ok(id);
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(le)) => warn!("US retail: looking for a lost order on {} failed: {le:#}", body.market_slug),
+            Err(_) => warn!("US retail: looking for a lost order on {} timed out", body.market_slug),
+        }
+        tracing::error!("🛑 US retail: order on {} failed ({e:#}) and no matching open order stands — outcome unknown", body.market_slug);
+        Err(crate::venues::unknown::unknown(e, leg, "", sent_at))
     }
 
     /// What the venue says an order just placed has filled, at what price and
@@ -910,6 +933,9 @@ impl UsRetailVenue {
     }
 }
 
+/// Bound on looking for a lost order right after its POST failed [B183].
+const LOST_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[async_trait]
 impl Execution for UsRetailVenue {
     async fn place_order(&self, intent: OrderIntent) -> Result<Fill> {
@@ -932,8 +958,14 @@ impl Execution for UsRetailVenue {
         // Both bodies first: a leg the builder refuses never leaves the other
         // on the book alone.
         let (body_a, body_b) = (Self::build_order(&a)?, Self::build_order(&b)?);
-        let first_id = self.client.orders().create(&body_a).await.context("order POST failed")?.id;
+        let first_sent_at = chrono::Utc::now();
+        let first_id = match self.create_order(&body_a).await {
+            Err(e) if !post_refused(&e) => self.resolve_lost(&a.market, &body_a, first_sent_at, e).await?,
+            answered => answered?,
+        };
         let second_sent_at = chrono::Utc::now();
+        // [B183] The second leg's fate could not be learned.
+        let mut second_unknown = false;
         let mut second_ack = self.client.orders().create(&body_b).await.context("order POST failed").map(|r| r.id);
         // [B154] A second POST that failed without a refusal (a timeout, a
         // 5xx, an unreadable answer) may have placed the order. The venue takes
@@ -949,8 +981,14 @@ impl Execution for UsRetailVenue {
                         warn!("US retail: second leg {} answered with an error ({e:#}) but rests as order {id} — keeping the pair", body_b.market_slug);
                         second_ack = Ok(id);
                     }
-                    Ok(None) => warn!("US retail: second leg {} failed ({e:#}) and no matching open order rests — treated as not placed", body_b.market_slug),
-                    Err(le) => tracing::error!("🛑 US retail: second leg {} failed ({e:#}) and the open-orders check failed too ({le:#}) — if it rests, the order sweep finds it", body_b.market_slug),
+                    Ok(None) => {
+                        second_unknown = true;
+                        warn!("US retail: second leg {} failed ({e:#}) and no matching open order rests — treated as not placed", body_b.market_slug);
+                    }
+                    Err(le) => {
+                        second_unknown = true;
+                        tracing::error!("🛑 US retail: second leg {} failed ({e:#}) and the open-orders check failed too ({le:#}) — if it rests, the order sweep finds it", body_b.market_slug);
+                    }
                 }
             }
         }
@@ -988,11 +1026,21 @@ impl Execution for UsRetailVenue {
                         first,
                         second_error: format!("{e:#}"),
                         may_still_work,
+                        second_unknown: second_unknown.then(|| crate::venues::unknown::UnknownOutcome { reference: String::new(), sent_at: second_sent_at, leg: b.market.clone() }),
                     }));
                 }
-                Err(e)
+                Err(if second_unknown { crate::venues::unknown::unknown(e, &b.market, "", second_sent_at) } else { e })
             }
         }
+    }
+
+    async fn find_lost_order(&self, intent: &OrderIntent, _reference: &str, sent_at: chrono::DateTime<chrono::Utc>) -> Result<crate::venues::unknown::Seen> {
+        use crate::venues::unknown::Seen;
+        let body = Self::build_order(intent)?;
+        Ok(match self.find_open_twin(&body, sent_at).await? {
+            Some(id) => Seen::Placed(self.confirmed_fill(id, intent).await),
+            None => Seen::NotYet,
+        })
     }
 
     /// Resting orders as the VENUE reports them.
@@ -1829,6 +1877,8 @@ fn post_refused(e: &anyhow::Error) -> bool {
     match e.downcast_ref::<E>() {
         Some(E::BadRequest(_) | E::Authentication(_) | E::NotFound(_) | E::RateLimited { .. } | E::MissingAuth(_) | E::InvalidCredentials(_)) => true,
         Some(E::Api { status, .. }) => (400..500).contains(status),
+        // Never connected: nothing was sent [B183].
+        Some(E::Transport(t)) => t.is_connect(),
         _ => false,
     }
 }

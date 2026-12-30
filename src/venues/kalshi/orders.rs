@@ -38,7 +38,14 @@ use crate::venues::core::{
     TimeInForce,
 };
 
+use crate::venues::unknown::Seen;
+
 use super::{split_market_id, types, KalshiVenue};
+
+/// An order POST is given up on after this long, and its fate looked up [B183].
+const ORDER_POST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+/// Bound on one read of the orders list while looking for a lost order.
+const ORDER_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Largest gap tolerated between a reported average fill price and the order's
 /// limit price before we distrust the reported value. Taker fills sit at or
@@ -126,7 +133,65 @@ impl KalshiVenue {
     }
 
     async fn place_one(&self, intent: &OrderIntent) -> Result<Fill> {
-        self.place_one_as(intent, &uuid_v4()).await
+        let id = uuid_v4();
+        let sent_at = chrono::Utc::now();
+        match self.place_one_as(intent, &id).await {
+            Err(e) if !super::post_refused(&e) => self.resolve_lost(intent, &id, sent_at, e).await,
+            answered => answered,
+        }
+    }
+
+    /// [B183] The order POST failed without a refusal, so the order may stand.
+    /// It is looked up by its client id: found, it is booked from what Kalshi
+    /// lists. Not found, the error says the outcome is unknown and the caller
+    /// buys nothing more on the market until it is.
+    async fn resolve_lost(&self, intent: &OrderIntent, client_order_id: &str, sent_at: chrono::DateTime<chrono::Utc>, e: anyhow::Error) -> Result<Fill> {
+        let what = format!("{:?} {}", intent.side, intent.market.as_str());
+        // Whatever it did to the balance is not in the last reading.
+        self.invalidate_balance().await;
+        // An exit retries against the account, so it waits less here.
+        let waits: &[u64] = if matches!(intent.side, Side::Sell) { &[0, 750] } else { &[0, 750, 1_500] };
+        for &wait_ms in waits {
+            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+            match self.find_lost(intent, client_order_id).await {
+                Ok(Seen::Placed(f)) => {
+                    tracing::warn!("Kalshi: {what} answered with an error ({e:#}) but was placed as order {} — booked from the orders list", f.order_id);
+                    return Ok(f);
+                }
+                Ok(Seen::EndedUnfilled) => return Err(e.context("the order was placed but ended with nothing filled")),
+                Ok(Seen::NotYet) => {}
+                Err(le) => tracing::warn!("Kalshi: looking up {what} by client id failed: {le:#}"),
+            }
+        }
+        tracing::error!("🛑 Kalshi: {what} failed ({e:#}) and is not listed under client id {client_order_id} — outcome unknown");
+        Err(crate::venues::unknown::unknown(e, &intent.market, client_order_id, sent_at))
+    }
+
+    /// One look for a lost order under its client id.
+    pub(crate) async fn find_lost(&self, intent: &OrderIntent, client_order_id: &str) -> Result<Seen> {
+        let (ticker, _) = split_market_id(intent.market.as_str());
+        let Some(o) = self.list_by_client_id(&ticker, client_order_id).await? else { return Ok(Seen::NotYet) };
+        Ok(match listed_outcome(&o, intent.tif) {
+            ListedOutcome::Unsaid => Seen::NotYet,
+            ListedOutcome::EndedUnfilled => Seen::EndedUnfilled,
+            ListedOutcome::Placed => {
+                let mut f = self.book_order(intent, &ticker, intent.quantity.round_dp(2), o, "(listed order)", true).await;
+                // The list does not state the fee; a taker paid the schedule's.
+                if f.fee.is_zero() && matches!(intent.tif, TimeInForce::Fak | TimeInForce::Fok) {
+                    f.fee = crate::venues::taker_fee_per_share(f.price) * f.filled;
+                }
+                Seen::Placed(f)
+            }
+        })
+    }
+
+    /// One read of the market's orders for a client id, newest first, bounded:
+    /// it runs inside the tick.
+    async fn list_by_client_id(&self, ticker: &str, client_order_id: &str) -> Result<Option<types::KalshiOrder>> {
+        let path = format!("/portfolio/orders?ticker={ticker}&limit=200");
+        let resp: types::OrdersResponse = tokio::time::timeout(ORDER_LOOKUP_TIMEOUT, self.get_json(&path)).await
+            .map_err(|_| anyhow::anyhow!("orders list timed out after {}s", ORDER_LOOKUP_TIMEOUT.as_secs()))??;
+        Ok(resp.orders.into_iter().find(|o| o.client_order_id == client_order_id))
     }
 
     /// The order this account placed under `client_order_id` on `ticker`, if
@@ -137,8 +202,7 @@ impl KalshiVenue {
             if attempt > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(750)).await;
             }
-            let resp: types::OrdersResponse = self.get_json(&format!("/portfolio/orders?ticker={ticker}&limit=200")).await?;
-            if let Some(o) = resp.orders.into_iter().find(|o| o.client_order_id == client_order_id) {
+            if let Some(o) = self.list_by_client_id(ticker, client_order_id).await? {
                 return Ok(Some(o));
             }
         }
@@ -171,7 +235,7 @@ impl KalshiVenue {
         // `types::order_from_response`. Deserialize in two steps so an
         // unexpected shape can still be shown in full.
         let raw: serde_json::Value = self
-            .post_json("/portfolio/events/orders", &body)
+            .post_json_within("/portfolio/events/orders", &body, Some(ORDER_POST_TIMEOUT))
             .await?;
         let o = types::order_from_response(&raw);
         Ok(self.book_order(intent, &ticker, submitted, o, &raw.to_string(), false).await)
@@ -293,6 +357,9 @@ impl Execution for KalshiVenue {
         // (network-atomic best effort, same contract as the US venue).
         let a = self.place_one(&legs[0]).await?;
         let second_id = uuid_v4();
+        let second_sent_at = chrono::Utc::now();
+        // [B183] The second leg's fate could not be learned.
+        let mut second_unknown = false;
         let mut second = self.place_one_as(&legs[1], &second_id).await;
         // [B154] A second POST that failed without a refusal (a timeout, a
         // 5xx, an answer that could not be read) may have placed the order.
@@ -312,8 +379,14 @@ impl Execution for KalshiVenue {
                         second = Ok(self.book_order(&legs[1], &ticker, submitted, o, "(listed order)", true).await);
                     }
                     Ok(Some(o)) => tracing::warn!("Kalshi: second leg {} failed ({e:#}); it was placed as order {} but ended ({}) with no stated fill — treated as not placed", legs[1].market.as_str(), o.order_id, o.status),
-                    Ok(None) => tracing::warn!("Kalshi: second leg {} failed ({e:#}) and is not listed under its client id — treated as not placed", legs[1].market.as_str()),
-                    Err(le) => tracing::error!("🛑 Kalshi: second leg {} failed ({e:#}) and the lookup by client id failed too ({le:#}) — if it was placed, the account sweep adopts it", legs[1].market.as_str()),
+                    Ok(None) => {
+                        second_unknown = true;
+                        tracing::warn!("Kalshi: second leg {} failed ({e:#}) and is not listed under its client id — treated as not placed", legs[1].market.as_str());
+                    }
+                    Err(le) => {
+                        second_unknown = true;
+                        tracing::error!("🛑 Kalshi: second leg {} failed ({e:#}) and the lookup by client id failed too ({le:#}) — if it was placed, the account sweep adopts it", legs[1].market.as_str());
+                    }
                 }
             }
         }
@@ -347,12 +420,18 @@ impl Execution for KalshiVenue {
                         first: Fill { filled, ..a },
                         second_error: format!("{e:#}"),
                         may_still_work,
+                        second_unknown: second_unknown.then(|| crate::venues::unknown::UnknownOutcome { reference: second_id.clone(), sent_at: second_sent_at, leg: legs[1].market.clone() }),
                     }));
                 }
-                return Err(e);
+                return Err(if second_unknown { crate::venues::unknown::unknown(e, &legs[1].market, &second_id, second_sent_at) } else { e });
             }
         };
         Ok([a, b])
+    }
+
+    async fn find_lost_order(&self, intent: &OrderIntent, reference: &str, _sent_at: chrono::DateTime<chrono::Utc>) -> Result<Seen> {
+        if reference.is_empty() { return Ok(Seen::NotYet); }
+        self.find_lost(intent, reference).await
     }
 
     async fn cancel(&self, id: OrderId) -> Result<()> {
@@ -705,6 +784,25 @@ fn listed_fill_count(o: &types::KalshiOrder) -> Option<Decimal> {
     o.explicit_fill_count().or_else(|| if o.is_resting() == Some(true) { o.filled_count() } else { None })
 }
 
+/// What a listed order says about one whose POST answer was lost [B183].
+#[derive(Debug, PartialEq)]
+enum ListedOutcome { Placed, EndedUnfilled, Unsaid }
+
+fn listed_outcome(o: &types::KalshiOrder, tif: TimeInForce) -> ListedOutcome {
+    let resting = o.is_resting();
+    // An immediate order still working has not finished filling.
+    if resting == Some(true) && matches!(tif, TimeInForce::Fak | TimeInForce::Fok) {
+        return ListedOutcome::Unsaid;
+    }
+    match (listed_fill_count(o), resting) {
+        (Some(f), _) if f > Decimal::ZERO => ListedOutcome::Placed,
+        (_, Some(true)) => ListedOutcome::Placed,
+        // "executed" with no fill contradicts itself: the count is late.
+        (Some(_), Some(false)) if o.status != "executed" => ListedOutcome::EndedUnfilled,
+        _ => ListedOutcome::Unsaid,
+    }
+}
+
 /// Random v4-style UUID for client_order_id idempotency, from two OS-random
 /// u64s (`getrandom`, already in the tree under `rsa`).
 fn uuid_v4() -> String {
@@ -774,6 +872,24 @@ mod tests {
         assert_eq!(cancel_path("abc-1", None), "/portfolio/events/orders/abc-1");
     }
 
+    /// [B183] A lost order is booked only on what Kalshi states.
+    #[test]
+    fn a_listed_order_settles_a_lost_answer_only_when_it_says_so() {
+        let o = |status: &str, fill: &str| -> types::KalshiOrder {
+            serde_json::from_value(serde_json::json!({"order_id": "o1", "client_order_id": "c1", "status": status,
+                "count_fp": "20.00", "remaining_count_fp": if status == "resting" { "20.00" } else { "0.00" }, "fill_count_fp": fill})).unwrap()
+        };
+        use ListedOutcome::*;
+        assert_eq!(listed_outcome(&o("executed", "20.00"), TimeInForce::Fak), Placed);
+        assert_eq!(listed_outcome(&o("canceled", "7.00"), TimeInForce::Fak), Placed, "a partial fill-and-kill");
+        assert_eq!(listed_outcome(&o("canceled", "0.00"), TimeInForce::Fak), EndedUnfilled);
+        assert_eq!(listed_outcome(&o("resting", "0.00"), TimeInForce::Gtc), Placed, "a quote on the book");
+        assert_eq!(listed_outcome(&o("resting", "0.00"), TimeInForce::Fak), Unsaid, "not finished");
+        assert_eq!(listed_outcome(&o("canceled", ""), TimeInForce::Gtc), Unsaid, "no stated count is not a zero, nor a full fill");
+        assert_eq!(listed_outcome(&o("executed", "0.00"), TimeInForce::Fak), Unsaid, "executed with nothing filled is a late count");
+        assert_eq!(listed_outcome(&o("something_new", ""), TimeInForce::Fak), Unsaid);
+    }
+
     #[test]
     fn uuid_shape() {
         let u = uuid_v4();
@@ -823,5 +939,124 @@ mod listed_fill_count_tests {
         assert_eq!(listed_fill_count(&order(r#"{"status":"canceled","count_fp":"5.00","remaining_count_fp":"0.00"}"#)), None);
         assert_eq!(listed_fill_count(&order(r#"{"status":"resting","count_fp":"5.00","remaining_count_fp":"3.00"}"#)), Some(dec!(2)));
         assert_eq!(listed_fill_count(&order(r#"{"status":"executed","fill_count_fp":"5.00"}"#)), Some(dec!(5)));
+    }
+}
+
+/// [B183] The whole path against a local server that takes an order and loses
+/// the answer.
+#[cfg(test)]
+mod lost_answer_tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Answers every order POST with `post_status`, and lists the order it was
+    /// sent with `listed` merged in (`None`: lists nothing). Returns the base
+    /// URL and the client ids posted.
+    async fn server(post_status: u16, listed: Option<serde_json::Value>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let posted: Arc<Mutex<Vec<String>>> = Default::default();
+        let seen = posted.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut c, _) = l.accept().await.unwrap();
+                let (seen, listed) = (seen.clone(), listed.clone());
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let (head, body) = loop {
+                        let mut b = [0u8; 4096];
+                        let n = c.read(&mut b).await.unwrap();
+                        if n == 0 { return; }
+                        buf.extend_from_slice(&b[..n]);
+                        let text = String::from_utf8_lossy(&buf).to_string();
+                        let Some((h, rest)) = text.split_once("\r\n\r\n") else { continue };
+                        let len = h.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                        if rest.len() >= len { break (h.to_string(), rest.to_string()); }
+                    };
+                    let (status, out) = if head.starts_with("POST") {
+                        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        seen.lock().unwrap().push(v["client_order_id"].as_str().unwrap().to_string());
+                        (post_status, "{}".to_string())
+                    } else {
+                        let mut orders = vec![serde_json::json!({"order_id": "someone-elses", "client_order_id": "x", "status": "executed", "fill_count_fp": "99.00"})];
+                        if let (Some(mut o), Some(id)) = (listed, seen.lock().unwrap().last().cloned()) {
+                            o["client_order_id"] = id.into();
+                            orders.push(o);
+                        }
+                        (200, serde_json::json!({"orders": orders, "cursor": ""}).to_string())
+                    };
+                    let _ = c.write_all(format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{out}", out.len()).as_bytes()).await;
+                });
+            }
+        });
+        (base, posted)
+    }
+
+    fn venue(base: &str) -> KalshiVenue {
+        use ed25519_dalek::pkcs8::EncodePrivateKey as _;
+        let pem = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]).to_pkcs8_pem(ed25519_dalek::pkcs8::spki::der::pem::LineEnding::LF).unwrap();
+        KalshiVenue::for_tests(base, crate::venues::kalshi::auth::KalshiAuth::new("k".into(), &pem).unwrap())
+    }
+
+    fn buy() -> OrderIntent {
+        OrderIntent {
+            market: MarketId::new("KXBTC15M-T#no"), side: Side::Buy, quantity: dec!(20), price: dec!(0.98), tif: TimeInForce::Fak,
+            post_only: false, expiration_secs: 0, is_neg_risk: false, fee_bps: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_order_placed_behind_a_503_is_booked_and_sent_once() {
+        let (base, posted) = server(503, Some(serde_json::json!({"order_id": "o9", "status": "executed", "count_fp": "20.00",
+            "remaining_count_fp": "0.00", "fill_count_fp": "20.00"}))).await;
+        let f = venue(&base).place_one(&buy()).await.expect("found by its client id");
+        assert_eq!((f.order_id.0.as_str(), f.filled, f.price), ("o9", dec!(20), dec!(0.98)));
+        assert_eq!(f.fee, crate::venues::taker_fee_per_share(dec!(0.98)) * dec!(20), "the list states no fee: the schedule's");
+        assert_eq!(posted.lock().unwrap().len(), 1, "never resent");
+    }
+
+    #[tokio::test]
+    async fn an_order_nobody_can_account_for_is_unknown_and_sent_once() {
+        let (base, posted) = server(503, None).await;
+        let e = venue(&base).place_one(&buy()).await.unwrap_err();
+        let u = crate::venues::unknown::outcome_of(&e).expect("unknown outcome");
+        assert_eq!(vec![u.reference.clone()], *posted.lock().unwrap(), "carries the client id it was sent under");
+        assert!(!super::super::post_refused(&e));
+    }
+
+    #[tokio::test]
+    async fn an_order_that_ended_unfilled_is_a_plain_failure() {
+        let (base, _) = server(503, Some(serde_json::json!({"order_id": "o9", "status": "canceled", "count_fp": "20.00",
+            "remaining_count_fp": "0.00", "fill_count_fp": "0.00"}))).await;
+        let e = venue(&base).place_one(&buy()).await.unwrap_err();
+        assert!(crate::venues::unknown::outcome_of(&e).is_none(), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_and_an_unreachable_venue_are_not_unknown() {
+        let (base, _) = server(400, None).await;
+        let e = venue(&base).place_one(&buy()).await.unwrap_err();
+        assert!(super::super::post_refused(&e) && crate::venues::unknown::outcome_of(&e).is_none(), "{e:#}");
+        // A port just closed: the connection is refused, nothing was sent.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = format!("http://{}", l.local_addr().unwrap());
+        drop(l);
+        let e = venue(&dead).place_one(&buy()).await.unwrap_err();
+        assert!(super::super::post_refused(&e) && crate::venues::unknown::outcome_of(&e).is_none(), "{e:#}");
+    }
+
+    /// The request reached the venue and no answer ever comes.
+    #[tokio::test]
+    async fn a_hung_post_is_given_up_on_and_is_not_a_refusal() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let hold = tokio::spawn(async move { let c = l.accept().await; std::future::pending::<()>().await; drop(c); });
+        let r = tokio::time::timeout(std::time::Duration::from_secs(5), venue(&base).post_json_within::<serde_json::Value>(
+            "/portfolio/events/orders", &serde_json::json!({}), Some(std::time::Duration::from_millis(200)))).await;
+        let e = r.expect("bounded by its own timeout").unwrap_err();
+        assert!(!super::super::post_refused(&e), "{e:#}");
+        hold.abort();
     }
 }

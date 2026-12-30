@@ -1938,7 +1938,7 @@ async fn trade_one_market(
                 available_collateral = (available_collateral - signal.cost_opened()).max(Decimal::ZERO);
                 continue;
             }
-            if dispatch_signal(&squadron_id, venue.as_ref(), &pool, &positions, &lifecycle, &scope, &strategy_name, &signal, starting, dyn_cfg.exit_retry_cooldown_secs_floored()).await {
+            if dispatch_signal(&squadron_id, venue.as_ref(), &pool, &positions, &lifecycle, &scope, &strategy_name, &asset.to_uppercase(), &signal, starting, dyn_cfg.exit_retry_cooldown_secs_floored()).await {
                 action_pause.start(&strategy_name, ACTION_COOLDOWN_SECS);
                 // The balance is read every 30 s; until then the next viper
                 // must not size an order against money this one has spent.
@@ -2440,7 +2440,7 @@ async fn flatten_before_stand_down(
             reason: "SquadronStandDown".to_string(),
             exit_pair: false,
         };
-        dispatch_signal(squadron_id, venue.as_ref(), pool, positions, lifecycle, scope, &strategy, &signal, starting, crate::helpers::dynamic_config::EXIT_RETRY_COOLDOWN_FLOOR_SECS).await;
+        dispatch_signal(squadron_id, venue.as_ref(), pool, positions, lifecycle, scope, &strategy, &scope.shard.to_uppercase(), &signal, starting, crate::helpers::dynamic_config::EXIT_RETRY_COOLDOWN_FLOOR_SECS).await;
     }
 }
 
@@ -2621,6 +2621,8 @@ async fn dispatch_signal(
     lifecycle: &OrderLifecycle,
     scope: &TradeScope,
     strategy_name: &str,
+    // Viper-status registry key for this squadron.
+    status_scope: &str,
     signal: &StrategySignal,
     starting: Decimal,
     // [E113] Seconds between one strategy's exit attempts on a token after a
@@ -2657,6 +2659,12 @@ async fn dispatch_signal(
                 record_entry(squadron_id, pool, scope, strategy_name, params, &ga).await;
                 record_entry(squadron_id, pool, scope, strategy_name, pp, &gb).await;
                 return true;
+            }
+            // [B183] An earlier order on this market is not accounted for. A pair
+            // is never sent beside it; found now, it is left to the account sweep.
+            if !matches!(crate::venues::unknown::gate_pair(venue, squadron_id, strategy_name, &params.token_id).await, crate::venues::unknown::Settled::Clear) {
+                crate::helpers::viper_status::report_buy_refused(status_scope, strategy_name, &crate::venues::unknown::reason());
+                return false;
             }
             let legs = [
                 order_params_to_intent(params, Side::Buy),
@@ -2714,6 +2722,10 @@ async fn dispatch_signal(
                     // the lifecycle's naked-leg pass re-hedges or flattens it.
                     if let Some(naked) = e.downcast_ref::<crate::venues::core::FirstLegOnly>() {
                         warn!("[{strategy_name}] pair entry half-filled: {naked}; guarding {} for the naked-leg repair", params.token_id);
+                        // [B183] The missing leg may stand: the repair asks first.
+                        if let Some(u) = &naked.second_unknown {
+                            crate::venues::unknown::hold_pair_leg(squadron_id, strategy_name, [params, pp], u);
+                        }
                         let first = naked.first.clone();
                         if naked.may_still_work {
                             // Possibly still working, its fill unknown: tracked
@@ -2735,13 +2747,17 @@ async fn dispatch_signal(
                         if let Some(p) = pool { sync_dashboard(squadron_id, venue, p, Some(positions), Some(lifecycle), starting, None, crate::venues::core::DashboardSync::PostFill).await; }
                         return true;
                     }
-                    warn!("[{strategy_name}] atomic entry failed: {e}");
+                    warn!("[{strategy_name}] atomic entry failed: {e:#}");
+                    // [B183] A leg may stand: no new entry here until it is settled.
+                    if let Some(u) = crate::venues::unknown::outcome_of(&e) {
+                        crate::venues::unknown::hold_pair_leg(squadron_id, strategy_name, [params, pp], u);
+                    }
                     false
                 }
             }
         }
         StrategySignal::Entry { params, pair_params: None } => {
-            dispatch_single(squadron_id, venue, pool, positions, lifecycle, scope, strategy_name, params, Side::Buy, starting).await.is_some()
+            dispatch_single(squadron_id, venue, pool, positions, lifecycle, scope, strategy_name, status_scope, params, Side::Buy, starting).await.is_some()
         }
         StrategySignal::MakerQuote { yes, no } => {
             let mut acted = false;
@@ -2775,7 +2791,7 @@ async fn dispatch_signal(
                 if positions.lock().await.contains_key(&PositionKey::new(squadron_id, strategy_name, q.token_id.clone())) {
                     continue;
                 }
-                if dispatch_single(squadron_id, venue, pool, positions, lifecycle, scope, strategy_name, q, Side::Buy, starting).await.is_some() {
+                if dispatch_single(squadron_id, venue, pool, positions, lifecycle, scope, strategy_name, status_scope, q, Side::Buy, starting).await.is_some() {
                     acted = true;
                 }
             }
@@ -2996,6 +3012,14 @@ async fn dispatch_signal(
                         }
                     }
                     Err(e) => {
+                        // [B183] The last sell's answer was lost too: selling blind
+                        // could sell twice, and on a netting venue that opens the
+                        // other leg. Read again on the next attempt.
+                        if crate::venues::unknown::sell_answer_lost_recently(squadron_id, strategy_name, &params.token_id) {
+                            warn!("[{strategy_name}] exit ({reason}) on {}: the last sell got no answer and the account cannot be read ({e}); not selling again yet", params.token_id);
+                            arm_exit_retry_backoff(strategy_name, params.token_id.as_str());
+                            return false;
+                        }
                         warn!("[{strategy_name}] exit ({reason}) on {}: positions read failed ({e}); selling the guard's size", params.token_id);
                         params
                     }
@@ -3023,7 +3047,7 @@ async fn dispatch_signal(
             } else {
                 None
             };
-            let exit_fill = dispatch_single(squadron_id, venue, pool, positions, lifecycle, scope, strategy_name, params, Side::Sell, starting).await;
+            let exit_fill = dispatch_single(squadron_id, venue, pool, positions, lifecycle, scope, strategy_name, status_scope, params, Side::Sell, starting).await;
             let Some(exit_fill) = exit_fill else {
                 // Nothing traded (an error or a 0-of-N fill), so we still own the
                 // shares. Dropping the position here left a live stop unmanaged:
@@ -3161,6 +3185,7 @@ async fn dispatch_single(
     lifecycle: &OrderLifecycle,
     scope: &TradeScope,
     strategy_name: &str,
+    status_scope: &str,
     params: &OrderParams,
     side: Side,
     starting: Decimal,
@@ -3199,17 +3224,46 @@ async fn dispatch_single(
         }
         return Some(ghost);
     }
+    // [B183] An earlier buy of this viper's on this market whose answer was
+    // lost: nothing more is bought until the venue says what became of it. Found,
+    // it is booked here in place of the new buy.
+    let late_params;
+    let (params, late) = if matches!(side, Side::Buy) {
+        use crate::venues::unknown::Settled;
+        let adopted = |t: MarketId| async move { db::open_row_claims_token(t.as_str()).await.unwrap_or(true) };
+        match crate::venues::unknown::settle(venue, squadron_id, strategy_name, &params.token_id, adopted).await {
+            Settled::Clear => (params, None),
+            Settled::Waiting => {
+                crate::helpers::viper_status::report_buy_refused(status_scope, strategy_name, &crate::venues::unknown::reason());
+                return None;
+            }
+            Settled::Late(b) => {
+                // The new buy is not sent, so a script's reservation for it goes.
+                if b.0.token_id != params.token_id {
+                    crate::vipers::scripted::adapter::release_reservation(strategy_name, squadron_id, params.token_id.as_str());
+                }
+                late_params = b.0;
+                (&late_params, Some(b.1))
+            }
+        }
+    } else {
+        (params, None)
+    };
     // [B74] One resting quote per viper per leg: a viper re-emits its quote
     // every tick while its gates hold, and with the first one on the book the
     // next is not placed. See the Kalshi trader for the 2026-10-29 ladder.
-    if matches!(side, Side::Buy)
+    if matches!(side, Side::Buy) && late.is_none()
         && matches!(params.order_type, TimeInForce::Gtc | TimeInForce::Gtd)
         && lifecycle.working_for(strategy_name, &params.token_id).await
     {
         debug!("[{strategy_name}] a quote already rests on {} — not placing another", params.token_id);
         return None;
     }
-    match venue.place_order(order_params_to_intent(params, side)).await {
+    let answer = match late {
+        Some(f) => Ok(f),
+        None => venue.place_order(order_params_to_intent(params, side)).await,
+    };
+    match answer {
         Ok(f) => {
             // A 2xx is not a fill. Kalshi grew this guard on 2026-08-10 after
             // booking `fill_count: 0` as done — phantom positions on entry,
@@ -3279,7 +3333,14 @@ async fn dispatch_single(
             if let Some(p) = pool { sync_dashboard(squadron_id, venue, p, Some(positions), Some(lifecycle), starting, None, crate::venues::core::DashboardSync::PostFill).await; }
             Some(f)
         }
-        Err(e) => { warn!("[{strategy_name}] {side:?} order failed: {e}"); None }
+        Err(e) => {
+            warn!("[{strategy_name}] {side:?} order failed: {e:#}");
+            // [B183] The order may stand: hold further buys on this market.
+            if crate::venues::unknown::record(&e, squadron_id, strategy_name, params, side) && matches!(side, Side::Buy) {
+                crate::helpers::viper_status::report_buy_refused(status_scope, strategy_name, &crate::venues::unknown::reason());
+            }
+            None
+        }
     }
 }
 

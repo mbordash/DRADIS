@@ -180,6 +180,16 @@ impl KalshiVenue {
         })
     }
 
+    /// A venue on a local test server.
+    #[cfg(test)]
+    pub(crate) fn for_tests(base: &str, auth: auth::KalshiAuth) -> Self {
+        Self {
+            auth: auth.into(), http: reqwest::Client::new(), base_url: base.to_string(), api_root: String::new(),
+            fills_tx: tokio::sync::broadcast::channel(4).0, order_tickers: dashmap::DashMap::new(), market_shards: dashmap::DashMap::new(),
+            balance_cache: tokio::sync::Mutex::new(None), positions_cache: tokio::sync::Mutex::new(None),
+        }
+    }
+
     /// Spawn the venue-lifetime private fill feed (WS `fill` channel).
     pub fn start_fill_feed(&self, cancel: tokio_util::sync::CancellationToken) {
         ws::spawn_fill_feed(ws_url(), self.auth.clone(), self.fills_tx.clone(), cancel);
@@ -220,16 +230,32 @@ impl KalshiVenue {
         path: &str,
         body: &serde_json::Value,
     ) -> anyhow::Result<T> {
+        self.post_json_within(path, body, None).await
+    }
+
+    /// [`post_json`](Self::post_json), given up on after `limit`. The shared
+    /// client has no timeout of its own, and an order is awaited inside the
+    /// tick: a hung one stalled every exit on the squadron [B183].
+    pub(crate) async fn post_json_within<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+        limit: Option<std::time::Duration>,
+    ) -> anyhow::Result<T> {
         let sign_path = format!("{}{}", self.api_root, path);
         let headers = self.auth.signed_headers("POST", &sign_path);
         let url = format!("{}{}", self.base_url, path);
-        let resp = self
+        let mut req = self
             .http
             .post(&url)
             .header(&headers[0].0, &headers[0].1)
             .header(&headers[1].0, &headers[1].1)
             .header(&headers[2].0, &headers[2].1)
-            .json(body)
+            .json(body);
+        if let Some(limit) = limit {
+            req = req.timeout(limit);
+        }
+        let resp = req
             .send()
             .await
             .with_context(|| format!("Kalshi POST {path} failed"))?;
@@ -736,9 +762,11 @@ impl std::fmt::Display for HttpStatusError {
 
 impl std::error::Error for HttpStatusError {}
 
-/// Did a failed order POST certainly place nothing? Only a 4xx answer says so.
+/// Did a failed order POST certainly place nothing? A 4xx answer says so, and
+/// so does a connection that was never made: nothing was sent [B183].
 pub(crate) fn post_refused(e: &anyhow::Error) -> bool {
     e.downcast_ref::<HttpStatusError>().is_some_and(|h| (400..500).contains(&h.status))
+        || e.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_connect())
 }
 
 #[cfg(test)]

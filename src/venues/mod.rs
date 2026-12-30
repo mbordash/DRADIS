@@ -742,6 +742,12 @@ pub mod lifecycle;
 #[cfg_attr(feature = "intl_clob", allow(dead_code))]
 pub mod pause;
 
+/// [B183] Orders whose answer was lost, and the hold on buying more until the
+/// venue says what became of them. Used by all three trade loops; Polymarket
+/// International has no lookup by order, so part of it is unused there.
+#[cfg_attr(feature = "intl_clob", allow(dead_code))]
+pub mod unknown;
+
 /// [B79] Rebuilds a squadron's in-memory positions from its open rows. Used by
 /// the Kalshi and Polymarket US loops; Polymarket International rebuilds its own
 /// from the wallet.

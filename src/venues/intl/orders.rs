@@ -125,6 +125,20 @@ pub fn classify_placement_error(e: &anyhow::Error) -> PlacementFault {
     PlacementFault::Strategy
 }
 
+/// [B183] Did this placement error leave it unknown whether the order was
+/// placed? Separate from [`classify_placement_error`], which decides who is
+/// charged for a failure: a client-side timeout is charged to the strategy and
+/// is unknown all the same. The venue documents two answers as not
+/// processed: the 425 "order manager not ready" and the 500 "order timed out".
+pub fn placement_outcome_unknown(e: &anyhow::Error) -> bool {
+    let es = e.to_string().to_lowercase();
+    if matches!(classify_placement_error(e), PlacementFault::VenueUnavailable | PlacementFault::BookRace) || es.contains("order timed out") {
+        return false;
+    }
+    // Ours: "Order placement timed out after 12s" and the batch's 15s.
+    es.contains("timed out after") || es.contains("error(5") || es.contains("could not run the execution") || es.contains("error sending request")
+}
+
 /// Map the venue-neutral [`TimeInForce`] onto the intl SDK's `OrderType`.
 /// Confines the SDK enum to this module — callers speak only `TimeInForce`.
 fn to_clob(tif: TimeInForce) -> OrderType {
@@ -633,6 +647,19 @@ mod placement_fault_tests {
             let e = anyhow::anyhow!("{msg}");
             assert_eq!(classify_placement_error(&e), PlacementFault::Strategy, "{msg}");
         }
+    }
+
+    /// [B183] What is unknown is not the same as what is charged.
+    #[test]
+    fn a_lost_answer_is_unknown_and_a_stated_refusal_is_not() {
+        let unknown = |m: &str| super::placement_outcome_unknown(&anyhow::anyhow!("{m}"));
+        assert!(unknown("Order placement timed out after 12s"));
+        assert!(unknown("Order placement failed: Status: error(500 Internal Server Error) making POST call to /order with {\"error\":\"could not run the execution\"}"));
+        assert!(unknown("Order placement failed: Status: error(502 Bad Gateway) making POST call to /order with oops"));
+        assert!(!unknown("Order placement failed: Status: error(425 Too Early) making POST call to /order with order manager not ready, please retry"));
+        assert!(!unknown("Order placement failed: Status: error(500 Internal Server Error) making POST call to /order with order timed out"));
+        assert!(!unknown("Order placement failed: not enough balance / allowance"));
+        assert!(!unknown("Order placement failed: no orders found to match with FAK order"));
     }
 
     /// Token ids are long digit strings that can embed "425"; only the SDK's
