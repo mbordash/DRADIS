@@ -9,7 +9,7 @@ version's release notes field; the detail below it is the full account.
 
 <!-- /site:skip -->
 
-## 2.3.0 (unreleased)
+## 2.3.0 (2026-12-30)
 
 Includes the changes made as 2.2.3, which had no Marketplace version of its own.
 
