@@ -110,10 +110,11 @@ pub fn is_money_field(key: &str) -> bool {
 /// thing standing between it and raising its own ceiling. [E132] So is every
 /// Closing Sniper knob: its record is a run of small wins up to the loss that
 /// costs the whole stake, exactly the record that would talk an advisor into
-/// sizing it up.
+/// sizing it up. [E148] So are the External Orders switch and limits: they
+/// bound the operator's own software, whose trading the advisor never sees.
 pub fn is_mode_field(key: &str) -> bool {
     key == "ghost_mode" || key == "collateral_sweep_enabled" || key == "max_daily_drawdown_usdc"
-        || key.starts_with("sniper_")
+        || key.starts_with("sniper_") || key.starts_with("external_")
 }
 
 /// Per-change policy verdict.

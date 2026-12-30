@@ -54,9 +54,9 @@ The engine serves a REST API on `:9000`; the Control Tower, OpenClaw and the MCP
 
 All data endpoints accept `?asset=btc` query param to scope to a specific asset pool.
 
-## External Orders (planned)
+## External Orders
 
-A way for your own software to send orders through DRADIS, with its own key and limits. Not in any released version yet. The rules for running it alongside vipers, and the planned endpoints, are in [External Orders](EXTERNAL_ORDERS.md).
+Your own software can send orders through DRADIS under `/api/external/`, with its own key and limits. Off by default, and not in a released version yet. The endpoints, and the rules for running it alongside vipers, are in [External Orders](EXTERNAL_ORDERS.md).
 
 ## Integrations
 

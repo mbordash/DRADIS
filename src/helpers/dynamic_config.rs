@@ -358,6 +358,9 @@ fn default_sniper_window_secs()        -> i64     { crate::venues::SNIPER_WINDOW
 fn default_sniper_z_hold_secs()        -> i64     { 10 }
 fn default_bookline_max_exposure_usdc() -> Decimal { config::BOOKLINE_MAX_EXPOSURE_USDC }
 fn default_helm_enabled() -> bool { config::HELM_ENABLED }
+fn default_external_max_order_usdc() -> Decimal { Decimal::TEN }
+fn default_external_max_open_usdc() -> Decimal { Decimal::from(50) }
+fn default_external_max_orders_per_min() -> u32 { 30 }
 fn default_helm_live_enabled() -> bool { config::HELM_LIVE_ENABLED }
 fn default_helm_max_exposure_usdc() -> Decimal { config::HELM_MAX_EXPOSURE_USDC }
 fn default_helm_fee_verdict_enforce()   -> bool    { config::HELM_FEE_VERDICT_ENFORCE }
@@ -1067,6 +1070,20 @@ pub struct DynamicConfig {
     /// read off the global watch by `daily_drawdown_limit`.
     #[serde(default)]
     pub max_daily_drawdown_usdc:       Decimal,
+    /// [E148] Take buy orders from the operator's own software, through
+    /// `/api/external/`. Off refuses buys only: it can always sell. The four
+    /// are instance-wide.
+    #[serde(default)]
+    pub external_orders_enabled:       bool,
+    /// The most one external order may cost, before fees.
+    #[serde(default = "default_external_max_order_usdc")]
+    pub external_max_order_usdc:       Decimal,
+    /// The most external positions and orders may cost together.
+    #[serde(default = "default_external_max_open_usdc")]
+    pub external_max_open_usdc:        Decimal,
+    /// External buys, and separately sells, taken per minute.
+    #[serde(default = "default_external_max_orders_per_min")]
+    pub external_max_orders_per_min:   u32,
     /// Keep a sports squadron running without waiting for an operator deploy.
     #[serde(default = "default_auto_deploy_sports")]
     pub auto_deploy_sports:            bool,
@@ -2011,6 +2028,10 @@ impl Default for DynamicConfig {
             // Sniper ships on, so a new operator's sniper has a market to watch.
             ultra_short_market_enabled:    config::ENABLE_SNIPER_TRADING,
             max_daily_drawdown_usdc:       Decimal::ZERO,
+            external_orders_enabled:       false,
+            external_max_order_usdc:       default_external_max_order_usdc(),
+            external_max_open_usdc:        default_external_max_open_usdc(),
+            external_max_orders_per_min:   default_external_max_orders_per_min(),
             auto_deploy_sports:            config::AUTO_DEPLOY_SPORTS,
             kalshi_sports_game_series:     config::KALSHI_SPORTS_GAME_SERIES.to_string(),
             event_market_retire_grace_secs: config::EVENT_MARKET_RETIRE_GRACE_SECS,
@@ -2332,6 +2353,7 @@ pub fn keep_instance_level_defaults(cfg: &mut DynamicConfig) -> Vec<&'static str
     if cfg.helm_enabled != d.helm_enabled { cfg.helm_enabled = d.helm_enabled; kept.push("helm_enabled"); }
     if cfg.helm_live_enabled != d.helm_live_enabled { cfg.helm_live_enabled = d.helm_live_enabled; kept.push("helm_live_enabled"); }
     if cfg.helm_max_open_intents != d.helm_max_open_intents { cfg.helm_max_open_intents = d.helm_max_open_intents; kept.push("helm_max_open_intents"); }
+    if cfg.external_orders_enabled != d.external_orders_enabled { cfg.external_orders_enabled = d.external_orders_enabled; kept.push("external_orders_enabled"); }
     kept
 }
 
@@ -2499,6 +2521,11 @@ pub const GLOBAL_SEMANTICS_KEYS: &[&str] = &[
     // squadron PATCH, an approved advisor proposal) setting it would be saved,
     // shown and ignored.
     "max_daily_drawdown_usdc",
+    // [E148] One caller per instance, answered from the global row.
+    "external_orders_enabled",
+    "external_max_order_usdc",
+    "external_max_open_usdc",
+    "external_max_orders_per_min",
     // [E130] The book tape is written by the feeds, which read the global row.
     "book_tape_enabled",
     "book_tape_retention_days",
@@ -2542,6 +2569,23 @@ pub fn reconcile_global_semantics(
     if cfg.max_daily_drawdown_usdc != global.max_daily_drawdown_usdc {
         cfg.max_daily_drawdown_usdc = global.max_daily_drawdown_usdc;
         corrected.push("max_daily_drawdown_usdc");
+    }
+    // [E148] One caller, and one set of limits on it, per instance.
+    if cfg.external_orders_enabled != global.external_orders_enabled {
+        cfg.external_orders_enabled = global.external_orders_enabled;
+        corrected.push("external_orders_enabled");
+    }
+    if cfg.external_max_order_usdc != global.external_max_order_usdc {
+        cfg.external_max_order_usdc = global.external_max_order_usdc;
+        corrected.push("external_max_order_usdc");
+    }
+    if cfg.external_max_open_usdc != global.external_max_open_usdc {
+        cfg.external_max_open_usdc = global.external_max_open_usdc;
+        corrected.push("external_max_open_usdc");
+    }
+    if cfg.external_max_orders_per_min != global.external_max_orders_per_min {
+        cfg.external_max_orders_per_min = global.external_max_orders_per_min;
+        corrected.push("external_max_orders_per_min");
     }
     // [E130] One tape per instance.
     if cfg.book_tape_enabled != global.book_tape_enabled {
@@ -2864,6 +2908,20 @@ fn refuse_negative_drawdown_limit(patch: &serde_json::Value) -> Result<()> {
         ),
         _ => Ok(()),
     }
+}
+
+/// [E148] A negative dollar limit, or no orders a minute, would lock the
+/// operator's own software out of selling or read as no limit at all.
+fn refuse_bad_external_limits(patch: &serde_json::Value) -> Result<()> {
+    let num = |k: &str| patch.get(k).and_then(|v| match v {
+        serde_json::Value::String(s) => s.parse::<Decimal>().ok(),
+        v => v.to_string().parse().ok(),
+    });
+    for k in ["external_max_order_usdc", "external_max_open_usdc"] {
+        if num(k).is_some_and(|n| n < Decimal::ZERO) { anyhow::bail!("refused: {k} is negative"); }
+    }
+    if num("external_max_orders_per_min").is_some_and(|n| n < Decimal::ONE) { anyhow::bail!("refused: external_max_orders_per_min must be at least 1"); }
+    Ok(())
 }
 
 /// [B107] Refuse a patch that gives a scripted viper an exposure cap above its
@@ -3254,6 +3312,7 @@ impl DynamicConfig {
         refuse_ceiling_violations(&patch)?;
         refuse_fee_floor_violations(&patch)?;
         refuse_negative_drawdown_limit(&patch)?;
+        refuse_bad_external_limits(&patch)?;
         refuse_cap_above_manifest(&patch)?;
         refuse_bad_schedule(&patch)?;
         // [E102a] This writes the global row; squadron-only switches never
@@ -4110,6 +4169,7 @@ mod tests {
             "squadron_retire_linger_secs",
             "ultra_short_market_enabled",
             "max_daily_drawdown_usdc",
+            "external_orders_enabled", "external_max_order_usdc", "external_max_open_usdc", "external_max_orders_per_min",
             "bookline_max_open_markets",
             "bookline_resting_tp_edge",
             "bookline_board_lane_enabled",

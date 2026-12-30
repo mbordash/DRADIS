@@ -140,6 +140,11 @@ export interface DynamicConfig {
   auto_deploy_politics:          boolean;
   squadron_retire_linger_secs?:  number;
   max_daily_drawdown_usdc?:      string;
+  /** [E148] Orders from the operator's own software: the switch and its limits. */
+  external_orders_enabled?:      boolean;
+  external_max_order_usdc?:      string;
+  external_max_open_usdc?:       string;
+  external_max_orders_per_min?:  number;
   auto_deploy_sports:            boolean;
   event_market_retire_grace_secs: number;
   sports_game_over_after_secs?: number;

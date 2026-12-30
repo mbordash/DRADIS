@@ -72,11 +72,13 @@ pub enum Kind {
     Pair,
     /// A basket leg: `basket_exec::recover` settles it from its own table.
     Basket,
+    /// The caller's own [E148]: `external::orders::recover` settles it.
+    External,
 }
 
 impl Kind {
     fn text(self) -> &'static str {
-        match self { Kind::Other => "other", Kind::Single => "single", Kind::Pair => "pair", Kind::Basket => "basket" }
+        match self { Kind::Other => "other", Kind::Single => "single", Kind::Pair => "pair", Kind::Basket => "basket", Kind::External => "external" }
     }
 }
 
@@ -121,6 +123,18 @@ pub fn owner() -> Owner {
 #[derive(Debug)]
 pub struct NotRecorded(String);
 
+/// A viper's buy refused because the caller of External Orders has the market
+/// [E148]. Nothing was sent.
+#[derive(Debug)]
+pub struct CallersMarket;
+
+impl std::fmt::Display for CallersMarket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "order not sent: your own software holds or is trading this market through External Orders")
+    }
+}
+impl std::error::Error for CallersMarket {}
+
 impl std::fmt::Display for NotRecorded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "order not sent: {}", self.0)
@@ -128,12 +142,19 @@ impl std::fmt::Display for NotRecorded {
 }
 impl std::error::Error for NotRecorded {}
 
-pub fn not_recorded(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<NotRecorded>().is_some()
+/// A buy refused before it was sent, for no fault of the viper's.
+pub fn held_back(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<NotRecorded>().is_some() || e.downcast_ref::<CallersMarket>().is_some()
 }
 
 /// The line a viper's card shows for a buy refused here.
-pub const CARD_REASON: &str = "buys wait: the engine could not record the order in its database first";
+pub fn card_reason(e: &anyhow::Error) -> &'static str {
+    if e.downcast_ref::<CallersMarket>().is_some() {
+        crate::external::STAYS_OUT
+    } else {
+        "buys wait: the engine could not record the order in its database first"
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -287,6 +308,13 @@ pub async fn begin(intent: &OrderIntent, reference: &str) -> anyhow::Result<Entr
     if buy && unknown::restored_leg(&owner.squadron, &owner.strategy, &intent.market) {
         return Err(NotRecorded("an order from before the restart is not accounted for".into()).into());
     }
+    let vipers = buy && owner.strategy != crate::external::STRATEGY;
+    if vipers {
+        if let Err(e) = crate::external::ensure_loaded().await {
+            return refuse(&st, buy, intent, &format!("the markets External Orders holds could not be read ({e:#})"));
+        }
+        if crate::external::claimed(intent.market.as_str(), false) { return Err(CallersMarket.into()); }
+    }
     let started = Instant::now();
     let limit = if buy { BUY_WRITE_LIMIT } else { SELL_WRITE_LIMIT };
     let written = tokio::time::timeout(limit, insert(pool, intent, reference, &owner)).await;
@@ -295,7 +323,14 @@ pub async fn begin(intent: &OrderIntent, reference: &str) -> anyhow::Result<Entr
     match written {
         Ok(Ok(id)) => {
             if id % PRUNE_EVERY == 0 { tokio::spawn(prune(pool.clone())); }
-            Ok(Entry(Some(Sent { pool: pool.clone(), id, intent: intent.clone(), reference: reference.to_string(), owner, at: Utc::now() })))
+            let entry = Entry(Some(Sent { pool: pool.clone(), id, intent: intent.clone(), reference: reference.to_string(), owner, at: Utc::now() }));
+            // Again now that the row is there. The caller claims first and then
+            // looks for rows, so of two buys at once one sees the other.
+            if vipers && crate::external::claimed(intent.market.as_str(), false) {
+                entry.unsent().await;
+                return Err(CallersMarket.into());
+            }
+            Ok(entry)
         }
         Ok(Err(e)) => refuse(&st, buy, intent, &format!("the order journal could not be written ({e})")),
         Err(_) => refuse(&st, buy, intent, &format!("the order journal did not answer in {} ms", limit.as_millis())),
@@ -390,6 +425,8 @@ pub async fn load() {
     if !load_from(&st).await {
         error!("🛑 order journal: orders from before the restart could not be read — buys are refused until they can be");
     }
+    // [E148] And which markets are the caller's, for the gates that do not wait.
+    if let Err(e) = crate::external::ensure_loaded().await { error!("🛑 external orders: not readable yet: {e:#}"); }
 }
 
 /// The venue's id for this viper's latest buy of `leg`, or its latest sale if
@@ -419,6 +456,49 @@ pub(crate) async fn record_count(order_id: &str, filled: Decimal) {
             warn!("order journal: count of order {order_id} not written: {e}");
         }
     }
+}
+
+/// What the journal says of one order of the caller's.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub(crate) struct Noted {
+    pub id: i64,
+    pub sent_ms: i64,
+    pub reference: String,
+    pub state: String,
+    pub order_id: Option<String>,
+    pub filled: Option<String>,
+    pub note: Option<String>,
+    pub is_neg_risk: bool,
+}
+
+/// The caller's order on `leg` sent at or after `since_ms`. One at a time goes
+/// out per market, so the first one is it.
+pub(crate) async fn externals_order(pool: &SqlitePool, leg: &str, side: &str, since_ms: i64) -> Result<Option<Noted>, sqlx::Error> {
+    sqlx::query_as("SELECT id, sent_ms, reference, state, order_id, filled, note, is_neg_risk FROM order_journal
+                     WHERE token_id = ? AND side = ? AND kind = 'external' AND sent_ms >= ? ORDER BY id LIMIT 1")
+        .bind(leg).bind(side).bind(since_ms).fetch_optional(pool).await
+}
+
+/// That order is accounted for.
+pub(crate) async fn external_settled(pool: &SqlitePool, id: i64) {
+    if let Err(e) = sqlx::query("UPDATE order_journal SET state = 'settled', done_ms = ? WHERE id = ? AND state IN ('sending', 'unknown')")
+        .bind(Utc::now().timestamp_millis()).bind(id).execute(pool).await
+    {
+        warn!("order journal: settled row {id} not written: {e}");
+    }
+}
+
+/// Has a viper an order in either leg whose fate is open, or one sent since
+/// `since_ms` that may still be on its way into the records?
+pub(crate) async fn viper_order_on(pools: &[SqlitePool], legs: [&str; 2], since_ms: i64) -> Result<bool, sqlx::Error> {
+    for pool in pools {
+        let n: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM order_journal WHERE token_id IN (?, ?) AND kind != 'external'
+                AND (state IN ('sending', 'unknown') OR (sent_ms >= ? AND state NOT IN ('refused', 'unsent'))) LIMIT 1",
+        ).bind(legs[0]).bind(legs[1]).bind(since_ms).fetch_optional(pool).await?;
+        if n.is_some() { return Ok(true); }
+    }
+    Ok(false)
 }
 
 async fn prune(pool: SqlitePool) {
@@ -452,6 +532,7 @@ async fn load_from(st: &Store) -> bool {
         let dec = |c: &str| r.get::<String, _>(c).parse::<Decimal>().unwrap_or_default();
         let token = MarketId::new(r.get::<String, _>("token_id"));
         let sent_at = DateTime::from_timestamp_millis(sent_ms).unwrap_or_else(Utc::now);
+        if kind == "external" { continue; }
         let close_as = if now - sent_ms > EXPIRE_MS {
             Some("expired")
         } else if side == "sell" {
@@ -535,6 +616,26 @@ mod tests {
         OrderIntent { market: MarketId::new(leg), side, quantity: dec!(20), price: dec!(0.98), tif: TimeInForce::Gtc,
             post_only: true, expiration_secs: 0, is_neg_risk: true, fee_bps: 7 }
     }
+    /// [E148] The caller's own buy goes; a viper's does not, on either leg.
+    /// Its sells always do.
+    #[tokio::test]
+    async fn no_viper_buys_in_the_callers_market() {
+        let p = db().await;
+        crate::external::claim("CM1#yes", "CM1#no", false);
+        crate::external::claim("CM2#yes", "CM2#no", true);
+        within(&p, async {
+            for leg in ["CM1#yes", "CM1#no"] {
+                let e = begin(&intent(leg, Side::Buy), "").await.unwrap_err();
+                assert!(held_back(&e) && card_reason(&e).starts_with("stays out"), "{e:#}");
+            }
+            assert!(states(&p).await.is_empty());
+            begin(&intent("CM1#yes", Side::Sell), "").await.unwrap().unsent().await;
+            begin(&intent("CM2#yes", Side::Buy), "").await.unwrap().unsent().await;
+            let own = Owner::new(crate::external::SQUADRON, crate::external::STRATEGY, "m", Kind::Other);
+            owned(own, begin(&intent("CM1#yes", Side::Buy), "")).await.unwrap().unsent().await;
+        }).await;
+    }
+
     async fn states(p: &SqlitePool) -> Vec<String> {
         sqlx::query_scalar("SELECT state FROM order_journal ORDER BY id").fetch_all(p).await.unwrap()
     }
@@ -629,7 +730,7 @@ mod tests {
             load().await;
             sqlx::query("DROP TABLE order_journal").execute(&p).await.unwrap();
             let e = begin(&intent("J4#yes", Side::Buy), "").await.unwrap_err();
-            assert!(not_recorded(&e), "{e:#}");
+            assert!(held_back(&e), "{e:#}");
             assert!(begin(&intent("J4#yes", Side::Sell), "").await.is_ok());
             create_table(&p).await;
             assert!(begin(&intent("J4#yes", Side::Buy), "").await.is_err(), "refused at once for a few seconds, without a write");
@@ -640,7 +741,7 @@ mod tests {
     async fn open_orders_that_cannot_be_read_refuse_buys() {
         with_broken_store(async {
             load().await;
-            assert!(not_recorded(&begin(&intent("J6#yes", Side::Buy), "").await.unwrap_err()));
+            assert!(held_back(&begin(&intent("J6#yes", Side::Buy), "").await.unwrap_err()));
         }).await;
     }
 
@@ -652,7 +753,7 @@ mod tests {
         within(&p, async {
             // load() never ran: the buy itself reads them, and finds its own.
             let e = owned(who("jr-5", Kind::Single), begin(&intent("J5#yes", Side::Buy), "")).await.unwrap_err();
-            assert!(not_recorded(&e), "{e:#}");
+            assert!(held_back(&e), "{e:#}");
             assert!(owned(who("jr-5", Kind::Single), begin(&intent("J5-other#yes", Side::Buy), "")).await.is_ok());
         }).await;
     }

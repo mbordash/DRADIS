@@ -838,7 +838,7 @@ fn squadron_underlying<'a>(class: &str, asset_key: &'a str) -> Option<&'a str> {
 /// Whether a trade row belongs in this squadron's briefing [B100]: its class,
 /// and for a crypto squadron its coin. A row with no recorded coin stays in.
 fn is_own_trade(t: &db::TradeRow, class: &str, underlying: Option<&str>) -> bool {
-    trade_class(t) == class
+    t.strategy != crate::external::STRATEGY && trade_class(t) == class
         && match (underlying, t.underlying.as_deref()) {
             (Some(u), Some(r)) => r.eq_ignore_ascii_case(u),
             _ => true,
@@ -2314,7 +2314,8 @@ pub async fn run_llm_advisor_loop(
 
         for asset in &registered_assets {
             if let Some(pool) = db::pool_for(asset) {
-                let trades = db::get_session_trades(&pool).await;
+                let mut trades = db::get_session_trades(&pool).await;
+                trades.retain(|t| t.strategy != crate::external::STRATEGY);
                 let positions = db::get_open_positions(&pool).await;
 
                 if !trades.is_empty() || !positions.is_empty() {

@@ -403,6 +403,10 @@ pub async fn run(venue: Arc<dyn Execution>, order: BasketOrder, pool: Option<Sql
         end(&order.script, &order.id);
     };
     let Some(pool) = pool else { done("basket not sent: no database to record it"); return; };
+    if crate::external::keeps_out(order.legs.iter().map(|l| l.quote.token.as_str()), order.ghost) {
+        done(crate::external::STAYS_OUT);
+        return;
+    }
     if !order.ghost {
         if let Some(r) = funding_refusal(venue.as_ref(), &order.legs).await {
             warn!("📜 [{strategy}] basket {} not sent: {r}", order.id);

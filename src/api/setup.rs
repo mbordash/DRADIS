@@ -1974,6 +1974,12 @@ mod tests {
                 // for the account; applying a profile never moves it (0 keeps
                 // the profile's compiled limit anyway).
                 "max_daily_drawdown_usdc",
+                // [E148] Whether the operator's own software may trade, and how
+                // much, has nothing to do with how the vipers are tuned.
+                "external_orders_enabled",
+                "external_max_order_usdc",
+                "external_max_open_usdc",
+                "external_max_orders_per_min",
                 // [E113] The entry cutoff is the operator's own call about how
                 // close to a market's end this instance still opens positions,
                 // set for a script's needs, not a risk posture; applying a

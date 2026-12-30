@@ -1,6 +1,6 @@
 # External Orders
 
-> **Planned. Not in any released version yet.** This page records the rules External Orders will follow. Names and defaults can still change before release.
+> **Not in a released version yet.** This page describes the next release.
 
 External Orders lets your own software send orders through DRADIS. Your software decides what to trade. DRADIS checks the order, records it, sends it to the venue and shows it in the Control Tower. It works on Kalshi, Polymarket US and Polymarket International.
 
@@ -31,48 +31,83 @@ When vipers and your software trade the same account, each market belongs to one
 
 **If your order is refused because of a viper,** nothing was sent. Try again later, or free the market with Close Now.
 
+## Turning it on
+
+In the Control Tower, open Setup, then Risk & Engine, then External Orders:
+
+1. **Create a key** and copy it. It is shown once. DRADIS keeps only a hash of it.
+2. **Set the limits** (below).
+3. **Turn it on.**
+
+Start in ghost mode. Orders are then filled against the live order book and nothing reaches the venue.
+
 ## Limits
 
 These apply to your software only:
 
-| Setting | Planned default |
+| Setting | Default |
 |---|---|
-| Largest single order | $10 |
-| Most open at once, positions and orders together | $50 |
-| Orders per minute | 30 |
+| Largest order, before fees | $10 |
+| Most open at once: positions at cost plus unfinished buys | $50 |
+| Buys per minute. Sells have the same allowance of their own | 30 |
 
 The daily loss limit does not stop your software, so these are its only brakes, along with the account's balance. Set them to amounts you can afford to lose.
 
-Ghost mode covers External Orders too: orders are simulated against the live book and nothing reaches the venue.
-
-Turning the switch off refuses new buys at once. Sells still work, so your software can always get out of a position. To cut it off completely, replace its key.
+Turning the switch off refuses new buys at once. Sells still work, so your software can always get out of a position. To cut it off completely, replace its key, or delete it, which also turns the switch off. Close Now in the Control Tower keeps working either way.
 
 ## API
 
-All paths are under `/api/external/`. They need their own key, which you create in the Control Tower. That key opens these paths and nothing else.
+All paths are under `/api/external/`. Send the key as `Authorization: Bearer <key>`. It opens these paths and nothing else.
+
+- **On the AWS Marketplace image:** `https://<your instance>/api/external/`
+- **On your own install:** the engine's own port, by default `http://<host>:9000/api/external/`. Not the Control Tower's port. Put TLS in front of it before you use it over a network.
 
 | Endpoint | Method | Description |
 |---|---|---|
 | `orders` | POST | Send an order |
 | `orders/{client_order_id}` | GET | One order's current state |
 | `orders?state=open` | GET | Orders without a final state, for catching up after a restart |
+| `orders` | GET | The last 50 orders |
 | `positions` | GET | Positions your software opened |
 | `status` | GET | The switch, ghost or live, and limits used |
 
-An order carries:
+```bash
+curl -X POST https://<your instance>/api/external/orders \
+  -H "Authorization: Bearer $DRADIS_EXTERNAL_KEY" \
+  -d '{"client_order_id": "my-order-1", "market": "KXBTCD-26DEC3017-T90000#yes",
+       "side": "buy", "shares": "5", "limit_price": "0.42"}'
+```
 
 | Field | Meaning |
 |---|---|
-| `client_order_id` | Your own id for the order. Required, and never reused |
-| `market` | The side of the market to trade, as `/api/positions` reports it |
+| `client_order_id` | Your own id for the order: 1 to 64 letters, digits, or `-` `_` `.` `:`. Required, and never reused |
+| `market` | The side of the market to trade, as `/api/positions` reports it (see below) |
 | `side` | `buy` or `sell` |
-| `shares` | Number of shares or contracts |
-| `limit_price` | The worst price you accept. Required: there are no market orders |
-| `tif` | `ioc` fills what it can now and cancels the rest. `fok` fills completely now or not at all |
+| `shares` | Number of shares or contracts, as a string. Buys are whole numbers. Sells are whole numbers, or everything you hold |
+| `limit_price` | The worst price you accept, as a string. Required: there are no market orders. Whole cents on Polymarket International |
+| `tif` | Optional. Only `ioc`: it fills what it can now and cancels the rest |
 
-Orders that rest on the book will follow in a later release.
+| Venue | `market` |
+|---|---|
+| Kalshi | The market ticker with `#yes` or `#no` |
+| Polymarket US | The market slug with `#long` or `#short` |
+| Polymarket International | The outcome's token id |
 
-**Retrying is safe.** Sending the same `client_order_id` with the same order returns the first order instead of placing a second. The same id with a different order is an error.
+Orders that rest on the book will follow in a later release. Your software holds one side of a market at a time, from one buy: to add to a position, sell it first.
+
+### Answers
+
+The request waits up to 20 seconds for the result. The order goes on even if your software hangs up.
+
+| HTTP status | Meaning |
+|---|---|
+| 200 | Final: `filled`, `partial` or `unfilled` |
+| 202 | No final result yet. Ask again with `GET orders/{client_order_id}` |
+| 422 | `refused`. The order is on record with its reason, and its id is used |
+| 400, 403, 409, 429, 503 | No order was made and the id is still free, except 409: the id belongs to a different order |
+| 401 | The key is missing or wrong |
+
+**Retrying is safe.** Sending the same `client_order_id` with the same order returns the first order instead of placing a second. If you get no answer at all, send the same request again. To try again after a refusal, use a new id.
 
 ### Order states
 
@@ -81,22 +116,36 @@ Orders that rest on the book will follow in a later release.
 | `accepted` | Recorded, not sent yet |
 | `sent` | Sent, waiting for the result |
 | `filled`, `partial`, `unfilled` | Final result |
-| `refused` | Not placed. The reason is included |
-| `unknown` | The venue's answer was lost. DRADIS is finding out what happened and does not send the order again |
+| `refused` | Not placed. `reason` and `detail` say why |
+| `unknown` | The venue's answer was lost, or the fill is not in the account yet. DRADIS is finding out what happened and does not send the order again |
 
-Treat `unknown` as possibly filled. Do not replace the order under a new id until its state changes.
+Treat `unknown` as possibly filled. Do not replace the order under a new id until its state changes. That usually takes about a minute, and up to ten on Polymarket International.
 
 ### Refusal reasons
 
 | Reason | Meaning |
 |---|---|
 | `viper_position_open` | A viper holds a position in this market |
-| `market_in_use` | A viper has an order in progress in this market |
-| `own_opposite_position` | Kalshi and Polymarket US: your software holds the other side. Sell that instead |
-| `unresolved_order` | An earlier order of yours in this market is still `unknown` |
+| `market_in_use` | A viper has an order in progress in this market or traded it in the last two minutes, or another order is resting on it |
+| `account_holds_market` | The account holds a position here that your software did not open, even a small leftover |
+| `already_held` | Your software already holds this side |
+| `own_opposite_position` | Your software holds the other side. Sell that instead |
+| `unresolved_order` | An earlier order of yours in this market has no result yet |
 | `not_held` | The sell is larger than what your software holds |
-| `over_order_limit`, `over_open_limit`, `rate_limited` | One of the limits above |
+| `over_order_limit`, `over_open_limit` | One of the limits above |
 | `insufficient_balance` | The account cannot pay for the order |
-| `invalid_tick_or_size` | The venue does not accept this price or size |
+| `invalid_tick_or_size` | A sell for part of a share that is not everything you hold |
+| `market_closed` | The market is not taking orders |
+| `venue_refused` | The venue refused the order. `detail` has its answer |
+| `venue_unavailable` | The venue could not be asked something DRADIS checks first, so the order was not sent |
 | `not_recorded` | DRADIS could not save the order first, so it did not send it |
-| `disabled` | The switch is off |
+| `not_sent` | The engine stopped before the order was sent |
+| `engine_retired` | This instance handed its account to another one |
+
+## What DRADIS records
+
+- Orders and positions are kept apart from the vipers'. Trades appear in the Trade Log under **External**, and count in the account's value.
+- The AI advisor and the capital auto-scaler do not see your software's trades.
+- When a market settles as a win or a loss, DRADIS books the result. On Kalshi and Polymarket US that is once the venue has paid it out. A market that settles any other way stays listed until you check it at the venue.
+- On Polymarket International, winning shares are turned back into cash while a squadron is deployed. With none deployed, redeem them on Polymarket.
+- If a market settles while an order in it is still `unknown`, DRADIS cannot tell whether that order filled. It closes the order as `unfilled`, and `detail` says to check your account.

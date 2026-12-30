@@ -612,16 +612,20 @@ pub trait Execution: Send + Sync {
         anyhow::bail!("this venue keeps one wallet and does not rebalance between pools")
     }
 
-    /// Currently held positions, as reported by the venue.
+    /// Currently held positions, as reported by the venue, without those in
+    /// markets External Orders has [E148]: no viper or sweep may act on them.
     async fn positions(&self) -> Result<Vec<Position>>;
+
+    /// Every holding of the account, the caller's included.
+    async fn account_positions(&self) -> Result<Vec<Position>> { self.positions().await }
 
     /// [E130] What the account holds of one token now, read from the venue
     /// whether or not a loop watches its market, with no minimum applied.
     /// A live basket sizes its repair and confirms its fills by this.
-    /// Defaults to [`positions`](Self::positions), which on Kalshi and
-    /// Polymarket US is the whole account.
+    /// Defaults to [`account_positions`](Self::account_positions), which on
+    /// Kalshi and Polymarket US is the whole account.
     async fn token_balance(&self, market: &MarketId) -> Result<Decimal> {
-        Ok(self.positions().await?.iter().filter(|p| &p.market == market).map(|p| p.shares).sum())
+        Ok(self.account_positions().await?.iter().filter(|p| &p.market == market).map(|p| p.shares).sum())
     }
 
     /// Currently resting/working orders, as reported by the venue.
@@ -724,6 +728,12 @@ pub trait Execution: Send + Sync {
     /// venue could not resolve it, which is a refusal: an intent whose market
     /// cannot be read is one whose posture cannot be checked.
     async fn market_facts(&self, market: &MarketId) -> Result<Option<MarketFacts>>;
+
+    /// [`market_facts`](Self::market_facts) of the market `leg` is one side of.
+    /// The default holds where a leg's id names its market.
+    async fn leg_facts(&self, leg: &MarketId) -> Result<Option<MarketFacts>> {
+        self.market_facts(leg).await
+    }
 
     /// Whether `leg` trades on the venue's negative-risk exchange.
     ///
@@ -1010,7 +1020,8 @@ pub async fn starting_collateral<V: Execution + ?Sized>(
         }
         let read = async {
             let cash = venue.collateral().await?;
-            let held = venue.positions().await?;
+            // The caller's holdings too [E148]: `total` counts them.
+            let held = venue.account_positions().await?;
             Ok::<_, anyhow::Error>((cash, held))
         };
         match read.await {

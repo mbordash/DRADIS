@@ -1396,7 +1396,7 @@ pub async fn sports_ledger_kick_off(pool: &SqlitePool, condition_id: &str) -> Op
 /// read error, so the caller can tell "no loss" from "could not tell".
 pub async fn realized_pnl_between(pool: &SqlitePool, from: DateTime<Utc>, to: DateTime<Utc>, ghost: bool) -> Option<Decimal> {
     let rows: Vec<Option<String>> = sqlx::query_scalar::<_, Option<String>>(
-        "SELECT CAST(pnl AS TEXT) FROM trades WHERE ts >= ? AND ts < ? AND COALESCE(ghost, 0) = ?")
+        "SELECT CAST(pnl AS TEXT) FROM trades WHERE ts >= ? AND ts < ? AND COALESCE(ghost, 0) = ? AND strategy != 'ExternalOrders'")
         .bind(from.to_rfc3339())
         .bind(to.to_rfc3339())
         .bind(ghost as i32)
@@ -2534,6 +2534,7 @@ pub(crate) async fn run_migrations(pool: &SqlitePool) {
         )"
     ).execute(pool).await;
     crate::venues::journal::create_table(pool).await;
+    crate::external::store::create_tables(pool).await;
     // [E123] Requests each scripted raptor, and each host, has spent per UTC
     // day, so a restart does not hand a raptor a fresh budget. One row per
     // scope (`raptor:<name>` or `host:<host>`) per day; a week is kept.
@@ -3018,7 +3019,7 @@ pub async fn record_trade_db(
 /// row closures it belongs to ([`book_venue_netted_pairs`]). `venue` is already
 /// resolved (see `resolved_venue_for`), since that needs the pool.
 #[allow(clippy::too_many_arguments)]
-async fn insert_trade_row(
+pub(crate) async fn insert_trade_row(
     conn: &mut sqlx::SqliteConnection,
     scope: &TradeScope,
     venue: Option<String>,
@@ -3714,6 +3715,16 @@ pub async fn record_sports_line_result(pool: &SqlitePool, condition_id: &str, to
 /// reports simulated P&L and a live one reports live. Indexed by
 /// `idx_trades_session` and `idx_trades_session_ts`.
 pub async fn session_realized_pnl(pool: &SqlitePool, ghost: bool) -> Decimal {
+    session_pnl_of(pool, ghost, "").await
+}
+
+/// The same without the operator's own software [E148]: what the vipers' daily
+/// loss limit reads. The caller's losses are added there once.
+pub async fn vipers_session_pnl(pool: &SqlitePool, ghost: bool) -> Decimal {
+    session_pnl_of(pool, ghost, "AND strategy != 'ExternalOrders'").await
+}
+
+async fn session_pnl_of(pool: &SqlitePool, ghost: bool, which: &str) -> Decimal {
     // Summed in Rust over the stored text, not by SQLite.
     //
     // `pnl` is a TEXT column holding a Decimal. `SUM(CAST(pnl AS REAL))` would
@@ -3730,7 +3741,7 @@ pub async fn session_realized_pnl(pool: &SqlitePool, ghost: bool) -> Decimal {
     // the same "reads zero while looking healthy" failure this function exists to
     // end — the per-row fallback below is honest because it logs; this one was not.
     let rows: Vec<(String,)> = match sqlx::query_as(
-        "SELECT pnl FROM trades WHERE session_id = ? AND ghost = ?"
+        &format!("SELECT pnl FROM trades WHERE session_id = ? AND ghost = ? {which}")
     )
     .bind(current_session_id())
     .bind(ghost as i32)
@@ -6161,15 +6172,19 @@ pub async fn open_row_claims_token_in(pool: &SqlitePool, token_id: &str) -> Resu
 /// single buy there would share the basket leg's row (one row, two
 /// holdings) or, on a venue that nets, fold into it.
 pub async fn basket_claims_tokens(tokens: &[&str]) -> Result<bool, sqlx::Error> {
-    for pool in all_pools() {
+    basket_claims_in(&all_pools(), tokens).await
+}
+
+pub(crate) async fn basket_claims_in(pools: &[SqlitePool], tokens: &[&str]) -> Result<bool, sqlx::Error> {
+    for pool in pools {
         for t in tokens {
             let row: Option<(i64,)> = sqlx::query_as(
                 "SELECT 1 FROM open_positions WHERE token_id = ? AND basket_id IS NOT NULL LIMIT 1"
-            ).bind(t).fetch_optional(&pool).await?;
+            ).bind(t).fetch_optional(pool).await?;
             if row.is_some() { return Ok(true); }
             let row: Option<(i64,)> = sqlx::query_as(
                 "SELECT 1 FROM script_basket_legs WHERE token_id = ? AND state = 'sending' LIMIT 1"
-            ).bind(t).fetch_optional(&pool).await.unwrap_or(None);
+            ).bind(t).fetch_optional(pool).await.unwrap_or(None);
             if row.is_some() { return Ok(true); }
         }
     }
@@ -8367,7 +8382,7 @@ const NETTING_DUST: Decimal = Decimal::from_parts(1, 0, 0, false, 3);
 /// `slug#long` and `slug#short` on Polymarket US. Matched on the id, not the
 /// question text: an adopted row carries its id as its market, and a Kalshi
 /// hourly's question repeats from one hour to the next.
-fn other_leg(token: &str) -> Option<String> {
+pub(crate) fn other_leg(token: &str) -> Option<String> {
     let (base, leg) = token.rsplit_once('#')?;
     let other = match leg {
         "yes" => "no",

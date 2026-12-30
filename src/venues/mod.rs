@@ -380,6 +380,14 @@ pub fn min_order_shares() -> Decimal { dec!(1) }
 #[cfg(feature = "us_retail")]
 pub fn min_order_shares() -> Decimal { dec!(1) }
 
+/// Decimal places of a price this venue's orders keep. Polymarket
+/// International's are rounded to the cent on the way out, so a finer limit
+/// could be exceeded there.
+#[cfg(feature = "intl_clob")]
+pub fn price_decimals() -> u32 { 2 }
+#[cfg(not(feature = "intl_clob"))]
+pub fn price_decimals() -> u32 { 4 }
+
 /// [E130] Whether live baskets may be sent on this venue. Every venue: Polymarket International confirms each leg by the account's
 /// balance before the next goes out ([`fill_confirm`]).
 pub fn live_baskets_supported() -> bool { true }

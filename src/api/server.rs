@@ -555,6 +555,44 @@ async fn close_now_scope(pool: &sqlx::SqlitePool, req: &ManualExitRequest) -> cr
 
 /// Request body for manual "Return to Base" exit.
 ///
+/// Close Now on a position the operator's own software opened [E148]: a sale
+/// through the same path as that software's own, whatever the switch says.
+async fn close_external(session: &crate::cag::SessionState, req: &ManualExitRequest) -> Response {
+    use crate::external::{orders, store};
+    let Some(pool) = store::pool() else { return (StatusCode::SERVICE_UNAVAILABLE, "DB unavailable").into_response() };
+    let held = match store::positions(&pool).await {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("Database error: {e}")).into_response(),
+    };
+    let of: Vec<_> = held.iter().filter(|p| p.token_id == req.token_id && req.ghost.is_none_or(|g| g == p.ghost)).collect();
+    let p = match of.as_slice() {
+        [] => return (StatusCode::NOT_FOUND, "Position not found").into_response(),
+        [p] => *p,
+        _ => return (StatusCode::CONFLICT, "Both a real and a simulated position are open here: say which with \"ghost\"").into_response(),
+    };
+    let o = match orders::close_now(session.venue.clone(), pool, &p.token_id, p.ghost, std::time::Duration::from_secs(25)).await {
+        Ok(o) => o,
+        Err(orders::Rejected::Unavailable(m) | orders::Rejected::NotRecorded(m) | orders::Rejected::Invalid(m)) => return (StatusCode::CONFLICT, m).into_response(),
+        Err(e) => return (StatusCode::CONFLICT, format!("{e:?}")).into_response(),
+    };
+    let num = |v: &Option<String>| v.as_deref().and_then(|v| Decimal::from_str(v).ok()).unwrap_or_default();
+    let (sold, price, fee) = (num(&o.filled), num(&o.avg_price), num(&o.fee));
+    match o.state.as_str() {
+        "filled" | "partial" => {
+            let entry_fee = if p.shares() > Decimal::ZERO { p.entry_fee() * sold.min(p.shares()) / p.shares() } else { Decimal::ZERO };
+            let left = (p.shares() - sold).max(Decimal::ZERO);
+            Json(ExitResponse {
+                success: true, status: if o.state == "filled" { "closed" } else { "partial" }, ghost: p.ghost,
+                order_id: o.order_id.clone().unwrap_or_default(), exit_price: price.to_string(), filled_shares: sold.to_string(),
+                remaining_shares: left.to_string(), pnl: (sold * (price - p.avg_price()) - entry_fee - fee).to_string(), fees: (entry_fee + fee).to_string(),
+            }).into_response()
+        }
+        "unfilled" => (StatusCode::CONFLICT, "Nothing was filled at the current bid. The position is unchanged; try again.").into_response(),
+        "refused" => (StatusCode::CONFLICT, o.detail.unwrap_or_else(|| "The sale was refused".into())).into_response(),
+        _ => (StatusCode::GATEWAY_TIMEOUT, "The sale was sent but its result is not known yet. DRADIS is finding out; the position updates by itself.").into_response(),
+    }
+}
+
 /// POST /api/positions/manual-exit
 ///
 /// Executes an immediate FAK (Fill-And-Kill) market sell order for the
@@ -584,6 +622,10 @@ struct ManualExitRequest {
     /// Retained for wire compatibility with existing Control Tower builds.
     #[allow(dead_code)]
     verifying_contract: String,
+    /// [E148] Which row, for an External Orders position: a simulated and a
+    /// real one of the same leg can both be open.
+    #[serde(default)]
+    ghost: Option<bool>,
 }
 
 // ─── Handlers ────────────────────────────────────────────────────────────────
@@ -707,6 +749,9 @@ struct PatchConfigQuery {
 /// switches the same way.
 pub(crate) async fn apply_global_patch(s: &ApiState, body: &str, fan_out: bool) -> anyhow::Result<std::sync::Arc<DynamicConfig>> {
     let current = s.config_rx.borrow().clone();
+    if !current.external_orders_enabled {
+        crate::api::external::refuse_enabling_without_key(body).await?;
+    }
     let new_cfg = DynamicConfig::apply_patch(&current, body).await?;
     // Broadcast to all strategy tick loops.
     let _ = s.config_tx.send(new_cfg.clone());
@@ -1781,7 +1826,9 @@ async fn get_position_quotes(State(s): State<ApiState>, Query(q): Query<AssetQue
         };
 
     let mut out: Vec<Quote> = Vec::new();
-    for pos in db::get_open_positions(&pool).await {
+    let mut open = db::get_open_positions(&pool).await;
+    open.extend(crate::external::store::as_open_positions(&pool).await);
+    for pos in open {
         // Serve from cache when it is young enough. The lock is a std Mutex held
         // only for the lookup — never across the awaits below.
         if !bypass_cache {
@@ -1886,12 +1933,14 @@ async fn get_open_positions(Query(q): Query<AssetQuery>) -> Response {
         let mut all: Vec<db::OpenPositionRow> = Vec::new();
         for pool in db::pools_for_opt(None) {
             all.extend(db::get_open_positions(&pool).await);
+            all.extend(crate::external::store::as_open_positions(&pool).await);
         }
         return Json(all).into_response();
     }
     match db::pool_for_opt_retry(q.asset.as_deref()).await {
         Some(pool) => {
-            let positions = db::get_open_positions(&pool).await;
+            let mut positions = db::get_open_positions(&pool).await;
+            positions.extend(crate::external::store::as_open_positions(&pool).await);
             Json(positions).into_response()
         },
         None => {
@@ -1925,7 +1974,8 @@ async fn get_confirmed_positions(Query(q): Query<AssetQuery>) -> Response {
     debug!("Received GET /api/positions/confirmed request");
     match db::pool_for_opt_retry(q.asset.as_deref()).await {
         Some(pool) => {
-            let positions = db::get_confirmed_positions(&pool).await;
+            let mut positions = db::get_confirmed_positions(&pool).await;
+            positions.extend(crate::external::store::as_open_positions(&pool).await);
             Json(positions).into_response()
         },
         None => {
@@ -2058,6 +2108,9 @@ async fn manual_exit(
             return (StatusCode::SERVICE_UNAVAILABLE, "DB unavailable").into_response();
         }
     };
+
+    // [E148] A position the operator's own software opened has its own records.
+    if req.strategy == crate::external::STRATEGY { return close_external(&session, &req).await; }
 
     // One sale per token at a time: the trading loops take the same claim for
     // their own exits, so a stop already in flight refuses this request, and a
@@ -3053,6 +3106,7 @@ async fn get_portfolio_value(State(s): State<ApiState>) -> Response {
         let mut asset_positions_value = Decimal::ZERO;
         let mut asset_unrealized_pnl = Decimal::ZERO;
         let mut has_live_prices = false;
+        let mut from_snapshot = false;
 
         for (_, pos) in &deduped_positions {
             if let (Ok(shares), Ok(entry_price)) = (
@@ -3127,6 +3181,7 @@ async fn get_portfolio_value(State(s): State<ApiState>) -> Response {
                         Decimal::from_str(&snap.collateral),
                     ) {
                         asset_positions_value = (tv - collateral).max(Decimal::ZERO);
+                        from_snapshot = true;
                         debug!("✅ [{}] Fresh snapshot (no cur_price): positions_value = ${:.4}",
                                asset.to_uppercase(), asset_positions_value);
                     }
@@ -3137,6 +3192,18 @@ async fn get_portfolio_value(State(s): State<ApiState>) -> Response {
                 debug!("[{}] No current_price and stale/missing snapshot — using cost basis",
                        asset.to_uppercase());
             }
+        }
+
+        // [E148] The caller's, valued the same way: a simulated one only by what
+        // it has made. A snapshot above holds the real ones already.
+        for p in crate::external::store::as_open_positions(&pool).await {
+            let (Ok(shares), Ok(entry)) = (Decimal::from_str(&p.shares), Decimal::from_str(&p.entry_price)) else { continue };
+            let mark = p.current_price.as_deref().and_then(|m| Decimal::from_str(m).ok());
+            if mark.is_none() { unpriced_positions += 1; }
+            let made = shares * (mark.unwrap_or(entry) - entry);
+            total_position_count += 1;
+            asset_unrealized_pnl += made;
+            asset_positions_value += if p.ghost_mode { made } else if from_snapshot { Decimal::ZERO } else { made + shares * entry };
         }
 
         total_positions_value += asset_positions_value;
@@ -5312,7 +5379,18 @@ pub async fn run_api_server(
         .layer(axum::middleware::from_fn_with_state(state.clone(), enforce_read_only))
         .with_state(state.clone());
 
+    // [E148] External Orders: the operator's own software comes in with its own
+    // key, not the X-API-Key; the Control Tower's side is admin-gated like Setup.
+    let external_routes = crate::api::external::caller_routes()
+        .layer(axum::middleware::from_fn_with_state(state.clone(), enforce_read_only))
+        .merge(crate::api::external::admin_routes()
+            .layer(axum::middleware::from_fn_with_state(state.clone(), require_api_key))
+            .layer(axum::middleware::from_fn_with_state(state.clone(), enforce_read_only)))
+        .with_state(state.clone());
+    if !read_only { tokio::spawn(crate::external::settle::run(state.cag.clone())); }
+
     let app = public_routes
+        .merge(external_routes)
         .merge(protected_routes)
         .merge(setup_routes)
         .merge(migration_routes)

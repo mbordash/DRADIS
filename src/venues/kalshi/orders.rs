@@ -572,6 +572,10 @@ impl Execution for KalshiVenue {
     }
 
     async fn positions(&self) -> Result<Vec<Position>> {
+        crate::external::without_external(self.account_positions().await?).await
+    }
+
+    async fn account_positions(&self) -> Result<Vec<Position>> {
         // Every page, as `open_orders` reads them: an exit is capped at what
         // this list says is held, so a holding on a later page must not read
         // as none. A list that ran past the page bound is an error, not a
@@ -1060,8 +1064,8 @@ mod lost_answer_tests {
         let (base, posted) = server(503, None).await;
         let v = venue(&base);
         crate::venues::journal::with_broken_store(async {
-            assert!(crate::venues::journal::not_recorded(&v.place_one(&buy()).await.unwrap_err()));
-            assert!(crate::venues::journal::not_recorded(&v.place_atomic([buy(), buy()]).await.unwrap_err()));
+            assert!(crate::venues::journal::held_back(&v.place_one(&buy()).await.unwrap_err()));
+            assert!(crate::venues::journal::held_back(&v.place_atomic([buy(), buy()]).await.unwrap_err()));
             assert!(posted.lock().unwrap().is_empty());
             let _ = v.place_one(&OrderIntent { side: Side::Sell, ..buy() }).await;
             assert_eq!(posted.lock().unwrap().len(), 1, "an exit goes out all the same");

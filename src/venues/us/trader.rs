@@ -1549,7 +1549,7 @@ async fn trade_one_market(
         let (coll, total) = sync_dashboard(&squadron_id, venue.as_ref(), p, Some(&positions), Some(lifecycle.as_ref()), starting, None, crate::venues::core::DashboardSync::Scheduled).await;
         available_collateral = coll;
         if let Some(total) = total {
-            session_pnl = if dyn_cfg.ghost_mode { crate::helpers::metrics::realised_session_pnl() } else { total - starting };
+            session_pnl = if dyn_cfg.ghost_mode { crate::helpers::metrics::realised_session_pnl() } else { total - starting - crate::external::day::realized_since_start() };
         }
     }
 
@@ -1588,7 +1588,7 @@ async fn trade_one_market(
                     // `total - starting` with no total is zero, and zero clears the
                     // drawdown guard for every viper for 30 s (review of [B69]).
                     if let Some(total) = total {
-                        session_pnl = if dyn_cfg.ghost_mode { crate::helpers::metrics::realised_session_pnl() } else { total - starting };
+                        session_pnl = if dyn_cfg.ghost_mode { crate::helpers::metrics::realised_session_pnl() } else { total - starting - crate::external::day::realized_since_start() };
                     }
                 }
                 release_swept_positions(&positions).await;
@@ -2633,6 +2633,11 @@ async fn dispatch_signal(
     // a knob this loop never read.
     exit_pace_secs: u64,
 ) -> bool {
+    // [E148] Refused on the card here; `journal::begin` is what makes it sure.
+    if signal.enters_callers_market() {
+        crate::helpers::viper_status::report_buy_refused(status_scope, strategy_name, crate::external::STAYS_OUT);
+        return false;
+    }
     match signal {
         // [E130] Unreachable: the loop sends a basket through the shared
         // executor before it calls this.
@@ -2753,8 +2758,8 @@ async fn dispatch_signal(
                         return true;
                     }
                     warn!("[{strategy_name}] atomic entry failed: {e:#}");
-                    if crate::venues::journal::not_recorded(&e) {
-                        crate::helpers::viper_status::report_buy_refused(status_scope, strategy_name, crate::venues::journal::CARD_REASON);
+                    if crate::venues::journal::held_back(&e) {
+                        crate::helpers::viper_status::report_buy_refused(status_scope, strategy_name, crate::venues::journal::card_reason(&e));
                     }
                     // [B183] A leg may stand: no new entry here until it is settled.
                     if let Some(u) = crate::venues::unknown::outcome_of(&e) {
@@ -3347,8 +3352,8 @@ async fn dispatch_single(
         }
         Err(e) => {
             warn!("[{strategy_name}] {side:?} order failed: {e:#}");
-            if crate::venues::journal::not_recorded(&e) {
-                crate::helpers::viper_status::report_buy_refused(status_scope, strategy_name, crate::venues::journal::CARD_REASON);
+            if crate::venues::journal::held_back(&e) {
+                crate::helpers::viper_status::report_buy_refused(status_scope, strategy_name, crate::venues::journal::card_reason(&e));
             }
             // [B183] The order may stand: hold further buys on this market.
             if crate::venues::unknown::record(&e, squadron_id, strategy_name, params, side) && matches!(side, Side::Buy) {
@@ -3575,7 +3580,12 @@ async fn sync_dashboard(
     // figure; no total is returned, so the loop keeps the session P&L it had
     // rather than reporting a phantom drop equal to the unpriced positions, and
     // no P&L snapshot is written from a total we could not compute.
-    let positions = match venue.positions().await {
+    let account = match venue.account_positions().await {
+        Ok(p) => crate::external::split(p).await,
+        Err(e) => Err(e),
+    };
+    // [E148] What the caller holds counts in the account's value and nowhere else.
+    let (positions, external_value) = match account {
         Ok(p) => p,
         Err(e) => {
             warn!("US dashboard sync: positions query failed — skipping reconcile/purge this pass: {e}");
@@ -3795,7 +3805,7 @@ async fn sync_dashboard(
     let held_sizes: HashMap<String, Decimal> = positions.iter().map(|p| (p.market.as_str().to_string(), p.shares)).collect();
     let _ = db::purge_stale_open_positions_with_holdings(pool, &live_ids, &held_sizes, &working_orders, &resolved_marks, &deferred).await;
 
-    let total = collateral + positions_value;
+    let total = collateral + positions_value + external_value;
     // Same reasoning as the trade loop's session P&L: portfolio value never
     // moves in ghost mode, so recording `total - starting` wrote 0.00 into every
     // snapshot beside a trades table that was steadily losing money. The chart,

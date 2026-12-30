@@ -437,6 +437,10 @@ impl Execution for IntlClobVenue {
     }
 
     async fn positions(&self) -> Result<Vec<Position>> {
+        crate::external::without_external(self.account_positions().await?).await
+    }
+
+    async fn account_positions(&self) -> Result<Vec<Position>> {
         let tokens: Vec<MarketId> = self.active_tokens.lock().await.iter().cloned().collect();
         let mut result = Vec::with_capacity(tokens.len());
         for token in tokens {
@@ -602,6 +606,12 @@ impl Execution for IntlClobVenue {
             close_time: info.close_time,
             accepting_orders: info.accepting_orders,
         }))
+    }
+
+    async fn leg_facts(&self, leg: &MarketId) -> Result<Option<MarketFacts>> {
+        // The CLOB names the condition a token belongs to; Gamma has the rest.
+        let Some(condition) = crate::cag::adama::condition_of_token(self.shared_http(), leg.as_str()).await? else { return Ok(None) };
+        self.market_facts(&MarketId::new(condition)).await
     }
 
     async fn order_book(&self, leg: &MarketId) -> Result<Option<crate::venues::core::LegBook>> {

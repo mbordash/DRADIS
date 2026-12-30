@@ -37,6 +37,7 @@ import {
   getAutonomy, putAutonomy,
   exportBundle, importBundle,
   getProfiles, applyProfile, ConfigProfile,
+  getExternalOrders, createExternalKey, deleteExternalKey,
   postCollateralTransfer, getCollateralAllocation, putCollateralAllocation, AllocationTarget,
   getAdminToken, clearAdminToken, SetupApiError,
   MigrationStatus, MigrationManifest, RestoreNeedsOverwrite,
@@ -45,7 +46,7 @@ import {
 } from '@/lib/setupApi';
 import { useConfirm } from '@/components/ConfirmDialog';
 import { DEMO_MODE } from '@/lib/demo';
-import useSWR, { useSWRConfig } from 'swr';
+import useSWR, { mutate as globalMutate, useSWRConfig } from 'swr';
 import { getConfig, patchConfig, getConfigSchema, getStatus, getCollateralPools, getAutoscale } from '@/lib/api';
 import type { CollateralPool } from '@/lib/types';
 import { AdvancedRow } from '@/components/AdvancedConfigModal';
@@ -1839,6 +1840,12 @@ function ProfilesPanel({ onAuthError }: { onAuthError: () => void }) {
  */
 const GLOBAL_CONFIG_GROUPS: { group: string; title: string; blurb: string; omit?: string[] }[] = [
   {
+    group: 'External Orders',
+    title: '📨 External Orders',
+    blurb: 'Let your own software send orders through DRADIS, alone or next to your vipers. It is off ' +
+      'until you turn it on, and it needs a key first (below). Turning it on does not turn your vipers off.',
+  },
+  {
     group: 'Capital Auto-Scaler',
     title: '📐 Capital Auto-Scaler',
     blurb: 'Sizes each viper by its own results in its own squadron: entries grow while the viper ' +
@@ -1895,6 +1902,91 @@ const GLOBAL_CONFIG_GROUPS: { group: string; title: string; blurb: string; omit?
  * [E130] The book tape under its switch: what it has recorded since the engine
  * started and what it holds on disk against the 2 GB cap.
  */
+/** The caller's key and its latest orders [E148]. */
+function ExternalOrdersPanel({ onAuthError }: { onAuthError: () => void }) {
+  const { data, error, mutate } = useSWR(DEMO_MODE ? null : 'external-orders', getExternalOrders, { refreshInterval: 10_000 });
+  const [key, setKey] = useState<string | null>(null);
+  const [ask, setAsk] = useState<'replace' | 'delete' | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
+
+  const act = async (what: 'create' | 'delete') => {
+    setBusy(true); setFailed(null); setAsk(null);
+    try {
+      if (what === 'create') setKey((await createExternalKey()).key);
+      else { await deleteExternalKey(); setKey(null); }
+      await Promise.all([mutate(), globalMutate('dynamic-config')]);
+    } catch (err) {
+      if (err instanceof SetupApiError && err.status === 401) { onAuthError(); return; }
+      setFailed(err instanceof Error ? err.message : 'That did not work');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (DEMO_MODE) return null;
+  if (!data) return <p className="text-xs font-mono text-gray-500">{error ? 'External Orders is unavailable right now.' : 'Loading…'}</p>;
+  const has = data.key_created_at !== null;
+  return (
+    <div className="border-t border-[#1e1e32] pt-3 space-y-3">
+      <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+        <span className="text-gray-400">
+          {has ? `Key created ${new Date(data.key_created_at!).toLocaleString()}` : 'No key yet'}
+        </span>
+        <button className={btnCls('primary')} disabled={busy} onClick={() => (has ? setAsk('replace') : act('create'))}>
+          {has ? 'Replace key' : 'Create key'}
+        </button>
+        {has && <button className={btnCls('ghost')} disabled={busy} onClick={() => setAsk('delete')}>Delete key</button>}
+      </div>
+      {ask && (
+        <div className="text-xs font-mono text-amber-300 space-y-2">
+          <p>The current key stops working at once, for sells too. Your software&apos;s positions stay open, and Close Now still works on them.</p>
+          <button className={btnCls('primary')} disabled={busy} onClick={() => act(ask === 'replace' ? 'create' : 'delete')}>
+            {ask === 'replace' ? 'Replace it' : 'Delete it and turn off'}
+          </button>{' '}
+          <button className={btnCls('ghost')} disabled={busy} onClick={() => setAsk(null)}>Keep it</button>
+        </div>
+      )}
+      {key && (
+        <div className="text-xs font-mono text-emerald-300 space-y-1">
+          <p>Copy this key now. It is not shown again.</p>
+          <code className="block break-all bg-[#0d0d1a] border border-[#1e1e32] rounded p-2 text-gray-100">{key}</code>
+        </div>
+      )}
+      {failed && <p className="text-xs font-mono text-rose-300">{failed}</p>}
+      <p className="text-xs font-mono text-gray-500">
+        ${Number(data.open_usdc).toFixed(2)} of ${Number(data.max_open_usdc).toFixed(2)} in use, {data.positions} open position{data.positions === 1 ? '' : 's'}
+        {data.mode === 'ghost' ? '. DRADIS is simulating: orders are not sent to the venue.' : '.'}
+      </p>
+      {data.orders.length > 0 && (
+        <div className="overflow-x-auto max-h-72 overflow-y-auto">
+          <table className="w-full text-xs font-mono">
+            <thead>
+              <tr className="text-left text-gray-500">
+                {['Time', 'Order', 'Market', 'Limit', 'Filled', 'Result'].map(h => <th key={h} className="py-1 pr-3 font-normal">{h}</th>)}
+              </tr>
+            </thead>
+            <tbody>
+              {data.orders.map(o => (
+                <tr key={o.client_order_id} className="border-t border-[#1e1e32] text-gray-300 align-top">
+                  <td className="py-1 pr-3 whitespace-nowrap text-gray-500">{new Date(o.created_at).toLocaleString()}</td>
+                  <td className="py-1 pr-3 whitespace-nowrap">{o.mode === 'ghost' ? '👻 ' : ''}{o.side} {o.shares} {o.outcome}</td>
+                  <td className="py-1 pr-3">{o.question}</td>
+                  <td className="py-1 pr-3">{o.limit_price}</td>
+                  <td className="py-1 pr-3">{o.filled && Number(o.filled) > 0 ? `${o.filled} @ ${Number(o.avg_price ?? 0).toFixed(4)}` : '—'}</td>
+                  <td className="py-1" title={o.detail ?? undefined}>
+                    {o.source === 'close_now' ? 'Close Now: ' : ''}{o.state}{o.reason ? ` (${o.reason})` : ''}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function BookTapeLine() {
   const { data } = useSWR('status', getStatus, { refreshInterval: 30_000 });
   const t = data?.book_tape;
@@ -1979,7 +2071,7 @@ function AutoscaleTable({ enabled }: { enabled: boolean }) {
   );
 }
 
-function GlobalConfigPanel() {
+function GlobalConfigPanel({ onAuthError }: { onAuthError: () => void }) {
   const { data: schema } = useSWR('configSchema', getConfigSchema);
   const { data: config, mutate } = useSWR('dynamic-config', getConfig, { revalidateOnFocus: false });
 
@@ -2007,6 +2099,7 @@ function GlobalConfigPanel() {
           ))}
           {g.group === 'Capital Auto-Scaler' && <AutoscaleTable enabled={config.autoscale_enabled} />}
           {g.group === 'Global' && <BookTapeLine />}
+          {g.group === 'External Orders' && <ExternalOrdersPanel onAuthError={onAuthError} />}
         </div>
       ))}
     </>
@@ -2928,7 +3021,7 @@ export default function SetupPage() {
       {tab === 'risk' && (
         <>
           <ProfilesPanel onAuthError={sessionLost} />
-          <GlobalConfigPanel />
+          <GlobalConfigPanel onAuthError={sessionLost} />
         </>
       )}
 

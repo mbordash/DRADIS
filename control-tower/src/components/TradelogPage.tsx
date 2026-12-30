@@ -137,7 +137,8 @@ const STATUS_META: Record<LogStatus, { icon: string; label: string; color: strin
 };
 
 // A script keeps its own name: `Script:my_strategy` must not lose "Strategy".
-function shortStrategy(s: string) { return s.startsWith('Script:') ? s : s.replace('Strategy', ''); }
+// [E148] The operator's own software trades as `ExternalOrders`.
+function shortStrategy(s: string) { return s === 'ExternalOrders' ? 'External' : s.startsWith('Script:') ? s : s.replace('Strategy', ''); }
 
 function fmtTime(d: Date) {
   const date = d.toLocaleDateString('en-US', { month: '2-digit', day: '2-digit' });
@@ -777,6 +778,7 @@ export default function TradelogPage({ availableAssets }: Props) {
     if (strategyFilter === 'all') return [] as string[];
     const fromFacets = facets.filter(n => shortStrategy(n) === strategyFilter).sort();
     if (fromFacets.length > 0) return fromFacets;
+    if (strategyFilter === 'External') return ['ExternalOrders'];
     return [strategyFilter.startsWith('Script:') ? strategyFilter : `${strategyFilter}Strategy`];
   }, [facets, strategyFilter]);
   const filterKey = [range, assetFilter, filterStrategies.join(','), sideFilter, showSim ? 's' : '-'].join('|');
@@ -985,6 +987,7 @@ export default function TradelogPage({ availableAssets }: Props) {
           strategy:          rtbEntry.rawPosition.strategy,
           market:            rtbEntry.rawPosition.market,
           side:              rtbEntry.rawPosition.side,
+          ghost:             rtbEntry.rawPosition.ghost_mode,
           current_bid:       '0.5',
           verifying_contract: '0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E',
         }),

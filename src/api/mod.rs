@@ -21,6 +21,7 @@ pub mod migration;
 pub mod helm;
 pub mod markets;
 pub mod funding;
+pub mod external;
 
 pub mod scripts;
 pub mod raptors;

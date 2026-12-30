@@ -302,6 +302,48 @@ export function restartEngine(): Promise<{ ok: boolean; message: string }> {
   return request('/api/setup/restart', { method: 'POST' });
 }
 
+// ── External Orders (the operator's own software) ────────────────────────────
+
+export interface ExternalOrder {
+  client_order_id: string;
+  state: 'accepted' | 'sent' | 'filled' | 'partial' | 'unfilled' | 'refused' | 'unknown';
+  reason: string | null;
+  detail: string | null;
+  question: string;
+  outcome: string;
+  side: 'buy' | 'sell';
+  shares: string;
+  limit_price: string;
+  filled: string | null;
+  avg_price: string | null;
+  mode: 'live' | 'ghost';
+  source: 'api' | 'close_now';
+  created_at: string;
+}
+
+export interface ExternalOrdersPanel {
+  enabled: boolean;
+  mode: 'live' | 'ghost';
+  max_open_usdc: string;
+  open_usdc: string;
+  positions: number;
+  key_created_at: string | null;
+  orders: ExternalOrder[];
+}
+
+export function getExternalOrders(): Promise<ExternalOrdersPanel> {
+  return request('/api/setup/external');
+}
+
+/** Create or replace the key. The answer is the only time it is shown. */
+export function createExternalKey(): Promise<{ key: string }> {
+  return request('/api/setup/external/key', { method: 'POST' });
+}
+
+export function deleteExternalKey(): Promise<{ ok: boolean }> {
+  return request('/api/setup/external/key', { method: 'DELETE' });
+}
+
 // ── Collateral pools (venues that split their wallet, e.g. Kalshi shards) ────
 
 export interface CollateralTransferResult {

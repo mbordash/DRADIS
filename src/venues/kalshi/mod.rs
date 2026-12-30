@@ -378,7 +378,8 @@ impl KalshiVenue {
     /// The account's positions for a dashboard sweep: a read at most
     /// [`Self::POSITIONS_SHARED_SECS`] old, so several squadron loops syncing
     /// on the same beat share one `/portfolio/positions` call. Callers that act
-    /// on a fill use `Execution::positions` directly.
+    /// on a fill use `Execution::positions` directly. Every holding, the
+    /// caller's included [E148].
     pub(crate) async fn positions_shared(&self) -> anyhow::Result<Vec<crate::venues::core::Position>> {
         let mut cache = self.positions_cache.lock().await;
         if let Some((at, p)) = cache.as_ref() {
@@ -390,7 +391,7 @@ impl KalshiVenue {
         // waits on it, so a stalled request must not freeze them all.
         let fresh = tokio::time::timeout(
             std::time::Duration::from_secs(POSITIONS_FETCH_TIMEOUT_SECS),
-            crate::venues::core::Execution::positions(self),
+            crate::venues::core::Execution::account_positions(self),
         ).await.map_err(|_| anyhow::anyhow!("Kalshi GET /portfolio/positions timed out after {POSITIONS_FETCH_TIMEOUT_SECS}s"))??;
         *cache = Some((std::time::Instant::now(), fresh.clone()));
         Ok(fresh)

@@ -54,7 +54,7 @@ function isLongSide(side: string): boolean {
 
 /** Estimate unrealised P&L direction from side label color only (no live price here). */
 function strategyLabel(s: string) {
-  return s.replace('Strategy', '');
+  return s === 'ExternalOrders' ? 'External' : s.replace('Strategy', '');
 }
 
 function pnlColor(pnl: string) {
@@ -108,6 +108,7 @@ export default function OpenPositionsCard({ positions, trades, isLoading, asset 
           strategy: rtbModal.position.strategy,
           market: rtbModal.position.market,
           side: rtbModal.position.side,
+          ghost: rtbModal.position.ghost_mode,
           // TODO: Get actual current bid from live price feed
           current_bid: "0.5", // Placeholder - will be fetched by backend from CLOB
           // TODO: Get actual exchange address from config

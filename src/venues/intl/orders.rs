@@ -113,7 +113,7 @@ pub enum PlacementFault {
 /// token ids and share amounts appear in these strings.
 pub fn classify_placement_error(e: &anyhow::Error) -> PlacementFault {
     // Never sent, and no fault of the viper's.
-    if crate::venues::journal::not_recorded(e) {
+    if crate::venues::journal::held_back(e) {
         return PlacementFault::VenueUnavailable;
     }
     let es = e.to_string().to_lowercase();

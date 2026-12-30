@@ -731,6 +731,10 @@ pub async fn sync_open_positions_with_chain(safe_address: Address) {
         return;
     }
 
+    if let Err(e) = crate::external::ensure_loaded().await {
+        warn!("⚠️ Chain-sync: the markets External Orders holds could not be read ({e:#}), skipping");
+        return;
+    }
     let live_positions = match tokio::time::timeout(
         std::time::Duration::from_secs(15),
         data_api::positions(safe_address),
@@ -756,6 +760,8 @@ pub async fn sync_open_positions_with_chain(safe_address: Address) {
     let filtered_live_positions: Vec<_> = live_positions
         .iter()
         .filter(|p| p.size > rust_decimal::Decimal::ZERO && !p.redeemable)
+        // [E148] The caller's market: no row of ours, and none to be made.
+        .filter(|p| !crate::external::holds(&p.asset.to_string()))
         .collect();
 
     // Build per-asset live maps so each SQLite pool only receives positions for
@@ -1064,7 +1070,7 @@ pub async fn sync_open_positions_with_chain(safe_address: Address) {
                         let snap_session_pnl = db::session_realized_pnl(
                             &pool, crate::helpers::dynamic_config::ghosting_now()
                         ).await;
-                        let snap_total = collateral + live_positions_value;
+                        let snap_total = collateral + live_positions_value + crate::external::store::value_in(&pool).await;
                         db::record_pnl_snapshot(&pool, snap_session_pnl, collateral, snap_total).await;
                         debug!(" Chain-sync [{}]: wrote accurate pnl_snapshot — collateral=${:.4} positions=${:.4} total=${:.4}",
                             asset.to_uppercase(), collateral, live_positions_value, snap_total);
@@ -1617,6 +1623,12 @@ async fn without_basket_legs(legs: &[data_api::Position]) -> Vec<data_api::Posit
     let mut out = Vec::with_capacity(legs.len());
     for l in legs {
         let token = l.asset.to_string();
+        // [E148] The caller's: `external::settle` books it.
+        match crate::external::has_or_had(&token).await {
+            Ok(false) => {}
+            Ok(true) => { info!("Auto-settle: redeemed an External Orders leg {}", &token[..token.len().min(20)]); continue; }
+            Err(e) => { warn!("Auto-settle: could not tell whose leg {} is ({e}) — left to chain-sync", &token[..token.len().min(20)]); continue; }
+        }
         match db::basket_claims_tokens(&[token.as_str()]).await {
             Ok(false) => out.push(l.clone()),
             Ok(true) => info!("Auto-settle: redeemed basket leg {} — booked by chain-sync from its row", &token[..token.len().min(20)]),

@@ -639,10 +639,15 @@ pub fn spawn_status_task(
                                 // one in is the fragile pattern that produced this bug
                                 // three times. The gate is now ledger-derived at a
                                 // bounded 60 s lag instead of permanently blind.
-                                *total_pnl.lock().await = pnl_snap;
+                                // Without the operator's own software [E148]: its
+                                // losses reach the limit through `day_pnl`.
+                                *total_pnl.lock().await = db::vipers_session_pnl(
+                                    &pool, crate::helpers::dynamic_config::ghosting_now()
+                                ).await;
 
                                 // Calculate total portfolio value: cash + mark-to-market positions
-                                let positions_value = calculate_positions_value(&pool, &trading_client).await;
+                                let positions_value = calculate_positions_value(&pool, &trading_client).await
+                                    + crate::external::store::value_in(&pool).await;
                            let total_value = bal + positions_value;
 
                                 if tokio::time::timeout(

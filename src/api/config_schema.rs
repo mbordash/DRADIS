@@ -101,6 +101,7 @@ pub fn scope_for_group(group: &str) -> Option<ConfigScope> {
         // [E91] The CAG-level sizing policy: one set of limits for every
         // squadron, read off the global row by `helpers::autoscale`.
         "Capital Auto-Scaler" => ConfigScope::Global,
+        "External Orders" => ConfigScope::Global,
         _ => return None,
     })
 }
@@ -1556,6 +1557,25 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
             "Most intents that may be open (not closed or superseded) across every Helm squadron at once. \
              Enforced when an intent is created. Two is a conviction; ten is a habit.")
             .min(1.0).step(1.0));
+
+        // [E148] External Orders. The key and the use of the limits are on its
+        // own panel in Setup, which renders these fields too.
+        let xo = "External Orders";
+        v.push(F::new(xo, None, "external_orders_enabled", "Enabled", "bool", false,
+            "Let your own software send orders through DRADIS. It needs a key first. Your software decides what to \
+             trade and when to get out: DRADIS never sells a position it opened, except when you use Close Now. \
+             A market is either a viper's or your software's, never both: your order is refused while a viper is in \
+             the market, and no viper enters a market your software is in. Your software's losses count toward the \
+             vipers' daily loss limit, but that limit never stops your software. Turning this off refuses new buys \
+             at once; sells still work."));
+        v.push(F::new(xo, Some("external_orders_enabled"), "external_max_order_usdc", "Largest Order", "usd", false,
+            "The most one order from your software may cost, before fees.").range(0.0, 1_000_000.0).step(1.0).unit("USDC"));
+        v.push(F::new(xo, Some("external_orders_enabled"), "external_max_open_usdc", "Most Open At Once", "usd", false,
+            "The most your software's positions and unfinished buys may cost together. The daily loss limit does not \
+             stop your software, so this and the account's balance are what bound it.").range(0.0, 10_000_000.0).step(1.0).unit("USDC"));
+        v.push(F::new(xo, Some("external_orders_enabled"), "external_max_orders_per_min", "Orders Per Minute", "int", false,
+            "How many buys your software may send in a minute. Sells have the same allowance of their own. The venue's \
+             request limits are shared with your vipers.").range(1.0, 300.0).step(1.0));
 
         // [E91] Capital auto-scaler.
         let ca = "Capital Auto-Scaler";

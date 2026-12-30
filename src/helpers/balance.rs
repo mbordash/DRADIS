@@ -747,6 +747,8 @@ pub async fn reconcile_orphaned_positions(
         // Slice 2b: keys are neutral MarketId; resolve the on-chain U256 at the SDK edge.
         let market = token_id.clone();
         let token_u = match u256_from_market_id(token_id) { Ok(t) => t, Err(_) => continue };
+        // [E148] The caller's market, or it cannot be told yet: not adopted.
+        if crate::external::ensure_loaded().await.is_err() || crate::external::holds(token_id.as_str()) { continue; }
         // ── Tombstone check ───────────────────────────────────────────────────
         // If this token has been through orphan-detection this session, skip it
         // permanently.  Without this, cleanup removes the orphan, phantom_cooldowns

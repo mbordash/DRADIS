@@ -178,7 +178,9 @@ pub fn day_pnl(ctx: &crate::orchestrator::strategy::StrategyContext) -> Decimal 
         let mut anchors = DAY_ANCHORS.lock().unwrap_or_else(|e| e.into_inner());
         day_pnl_in(&mut anchors, first_day, &scope, ctx.session_pnl, today)
     };
-    if today == first_day { since_start + day_carry(&scope) } else { since_start }
+    let vipers = if today == first_day { since_start + day_carry(&scope) } else { since_start };
+    // [E148] What the operator's own software lost today counts too.
+    vipers + crate::external::day::loss_today(crate::helpers::dynamic_config::ghosting_now())
 }
 
 /// [B105] The day's loss survives a restart.
@@ -232,7 +234,7 @@ fn day_carry(scope: &str) -> Decimal {
 }
 
 /// Midnight ET of the day `at` falls on, in UTC.
-fn et_midnight_before(at: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
+pub(crate) fn et_midnight_before(at: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
     use chrono::TimeZone;
     let day = at.with_timezone(&chrono_tz::US::Eastern).date_naive();
     chrono_tz::US::Eastern

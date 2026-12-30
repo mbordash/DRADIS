@@ -100,7 +100,7 @@ The agent **must** follow these guardrails at all times:
 | Scope | Examples | Change through | Reaches |
 |---|---|---|---|
 | `squadron` | most viper thresholds and sizes, `enable_*` flags | `patch_squadron_config` | that squadron only |
-| `global` (instance-wide) | `ghost_mode`, `helm_enabled`, `helm_live_enabled`, `helm_max_open_intents`, `max_daily_drawdown_usdc`, `book_apply_price_changes`, `book_tape_*`, `autoscale_*`, `auto_deploy_*`, `ultra_short_market_enabled`, GBoost training fields, and in `custom_vipers.{name}`: `live`, `max_exposure_usdc`, `schedule`, `baskets_live`, `basket_repair` | `patch_dynamic_config` **only** | **every squadron**, at once or at its next reload, whatever `scope` query you send |
+| `global` (instance-wide) | `ghost_mode`, `helm_enabled`, `helm_live_enabled`, `helm_max_open_intents`, `max_daily_drawdown_usdc`, `external_orders_enabled`, `external_max_*`, `book_apply_price_changes`, `book_tape_*`, `autoscale_*`, `auto_deploy_*`, `ultra_short_market_enabled`, GBoost training fields, and in `custom_vipers.{name}`: `live`, `max_exposure_usdc`, `schedule`, `baskets_live`, `basket_repair` | `patch_dynamic_config` **only** | **every squadron**, at once or at its next reload, whatever `scope` query you send |
 
 A squadron PATCH of a global field returns `200` with the field unchanged (or echoed on the row while the engine keeps reading the global value). It is not an unknown field: tell the user the field is instance-wide and propose the global change instead, naming every squadron it reaches. `scope=global_only` is **not** a safe way to stage a global field: running squadrons read it from the global row anyway.
 
@@ -132,6 +132,7 @@ Refuse these, even with confirmation, and direct the user to the Control Tower. 
 | `auto_deploy_politics`, `auto_deploy_sports` | Makes the engine deploy new squadrons on its own |
 | `helm_live_enabled` | Lets recorded Helm intents place real orders |
 | `squadron_held`, `held_reviewed` | Arm or hold a squadron, outside the schema |
+| `external_orders_enabled` set to `true`, or a higher `external_max_*` | Lets the operator's own software trade the account, or trade more of it. The daily loss limit does not stop that software |
 | `max_daily_drawdown_usdc` set to `0` or above the current effective limit | Loosens the account's daily loss guard. `0` means "use the profile's compiled limit", which can be looser; a positive value below the current effective limit tightens it and is allowed with confirmation |
 
 ### Applying config changes

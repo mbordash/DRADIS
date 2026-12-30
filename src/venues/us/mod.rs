@@ -1182,6 +1182,10 @@ impl Execution for UsRetailVenue {
     }
 
     async fn positions(&self) -> Result<Vec<Position>> {
+        crate::external::without_external(self.account_positions().await?).await
+    }
+
+    async fn account_positions(&self) -> Result<Vec<Position>> {
         let raw = self.fetch_positions().await?;
         Ok(raw.iter().filter_map(|(slug, p)| position_of(slug, p)).collect())
     }

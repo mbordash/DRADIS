@@ -521,6 +521,40 @@ pub async fn clob_market_status(http: &reqwest::Client, condition_id: &str) -> O
     parsed
 }
 
+/// [E148] The condition a token belongs to. `Ok(None)`: no open market has it.
+pub async fn condition_of_token(http: &reqwest::Client, token: &str) -> anyhow::Result<Option<String>> {
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) { return Ok(None); }
+    let url = crate::helpers::time::gamma_uncached(format!("https://gamma-api.polymarket.com/markets?clob_token_ids={token}"), Utc::now());
+    let markets: serde_json::Value = http.get(&url).timeout(std::time::Duration::from_secs(5)).send().await?.error_for_status()?.json().await?;
+    Ok(condition_naming(&markets, token))
+}
+
+/// The condition id of the listed market that names `token` as one of its own:
+/// Gamma answers a filter it does not know with an unfiltered page.
+fn condition_naming(markets: &serde_json::Value, token: &str) -> Option<String> {
+    markets.as_array()?.iter().find_map(|m| {
+        let ids: Vec<String> = match m.get("clobTokenIds")? {
+            serde_json::Value::String(s) => serde_json::from_str(s).ok()?,
+            v => serde_json::from_value(v.clone()).ok()?,
+        };
+        ids.iter().any(|t| t == token).then(|| m.get("conditionId")?.as_str().map(str::to_string)).flatten()
+    })
+}
+
+#[cfg(test)]
+mod condition_tests {
+    #[test]
+    fn a_token_is_matched_to_the_market_that_names_it() {
+        let page = serde_json::json!([
+            {"conditionId": "0xa", "clobTokenIds": "[\"1\", \"2\"]"},
+            {"conditionId": "0xb", "clobTokenIds": ["3", "4"]},
+        ]);
+        let of = |t| super::condition_naming(&page, t);
+        assert_eq!((of("2").as_deref(), of("3").as_deref(), of("5")), (Some("0xa"), Some("0xb"), None));
+    }
+}
+
+
 /// Fetch full market details from Gamma API by condition id.
 ///
 /// The filter parameter is `condition_ids`, plural. Gamma does not reject an

@@ -1230,6 +1230,20 @@ pub struct BasketOrder {
 }
 
 impl StrategySignal {
+    /// The orders this signal would buy with.
+    pub fn buys(&self) -> Vec<&OrderParams> {
+        match self {
+            Self::Entry { params, pair_params } => std::iter::once(params).chain(pair_params).collect(),
+            Self::MakerQuote { yes, no } => yes.iter().chain(no).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// [E148] Whether it would buy in a market the operator's own software has.
+    pub fn enters_callers_market(&self) -> bool {
+        self.buys().iter().any(|p| crate::external::keeps_out([p.token_id.as_str()], p.ghost_mode))
+    }
+
     /// Would acting on this open or increase exposure?
     ///
     /// Lets a loop keep managing what it already holds while refusing new risk —
