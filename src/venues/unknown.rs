@@ -112,6 +112,8 @@ pub struct Hold {
     checked: Instant,
     /// This engine has canceled what was left of it.
     canceled: bool,
+    /// The account sweep had filed its contracts when it was found.
+    swept: bool,
 }
 
 type Key = (String, String, String);
@@ -136,7 +138,7 @@ pub fn hold(squadron: &str, strategy: &str, params: &OrderParams, unknown: &Unkn
     m.retain(|_, h| h.checked.elapsed() < Duration::from_secs(FORGET_AFTER_SECS));
     m.insert(key(squadron, strategy, &params.token_id), Hold {
         params: params.clone(), reference: unknown.reference.clone(), sent_at: unknown.sent_at,
-        since: now, pair, baseline, checked: now, canceled: false,
+        since: now, pair, baseline, checked: now, canceled: false, swept: false,
     });
 }
 
@@ -279,8 +281,11 @@ where
             release(squadron, strategy, token);
             Settled::Clear
         }
-        // What it bought has since left the account: sold, netted or settled.
-        Verdict::Book(f) if f.filled > Decimal::ZERO && empty => {
+        // Filed by the sweep (or one leg of a pair), and gone from the account
+        // since. A fill the sweep never filed is still booked below: on a venue
+        // that nets, the account can be empty because another viper's opposite
+        // leg took it, and its cost belongs on this viper's record.
+        Verdict::Book(f) if f.filled > Decimal::ZERO && empty && (h.swept || h.pair) => {
             tracing::warn!("[{strategy}] lost order {} on {leg} had filled {} and the account no longer holds it — not booked to the viper, buys resume", f.order_id, f.filled);
             release(squadron, strategy, token);
             Settled::Clear
@@ -293,8 +298,9 @@ where
         // One leg of a pair, contracts the account sweep already filed, or a
         // caller that cannot book it.
         Verdict::Book(f) => {
+            if can_book && !h.pair { mark(squadron, strategy, token, |h| h.swept = true); }
             if h.pair && may_rest(&h, &f) && cancel_lost(venue, strategy, &f.order_id).await {
-                mark_canceled(squadron, strategy, token);
+                mark(squadron, strategy, token, |h| h.canceled = true);
             }
             Settled::Waiting
         }
@@ -313,9 +319,10 @@ pub enum Partner {
     Filled(Fill),
 }
 
-/// A partner order canceled by someone else after a partial fill is taken as
-/// final this long after it was sent.
-const PARTIAL_FINAL_SECS: u64 = 300;
+/// A naked leg waits at most this long for its partner's lost order. Past it,
+/// a partial fill is taken as final and an unanswered lookup no longer blocks
+/// the repair, which goes by what the account holds.
+const REPAIR_WAIT_MAX_SECS: u64 = 300;
 
 /// Is there a lost order for exactly this leg?
 fn lost_leg(squadron: &str, strategy: &str, leg: &MarketId) -> Option<Hold> {
@@ -331,8 +338,8 @@ pub async fn partner<V: Execution + ?Sized>(venue: &V, squadron: &str, strategy:
     let age = h.since.elapsed();
     match seen {
         Seen::Placed(f) => {
-            if may_rest(&h, &f) && !h.canceled && age < Duration::from_secs(PARTIAL_FINAL_SECS) {
-                if cancel_lost(venue, strategy, &f.order_id).await { mark_canceled(squadron, strategy, leg); }
+            if may_rest(&h, &f) && !h.canceled && age < Duration::from_secs(REPAIR_WAIT_MAX_SECS) {
+                if cancel_lost(venue, strategy, &f.order_id).await { mark(squadron, strategy, leg, |h| h.canceled = true); }
                 return Partner::Wait;
             }
             if f.filled <= Decimal::ZERO { return Partner::Wait; }
@@ -341,6 +348,11 @@ pub async fn partner<V: Execution + ?Sized>(venue: &V, squadron: &str, strategy:
         }
         Seen::EndedUnfilled => { release(squadron, strategy, leg); Partner::Missing }
         Seen::NotYet if answered && age >= Duration::from_secs(RELEASE_AFTER_SECS) => { release(squadron, strategy, leg); Partner::Missing }
+        Seen::NotYet if age >= Duration::from_secs(REPAIR_WAIT_MAX_SECS) => {
+            tracing::warn!("[{strategy}] lost order on {leg}: no answer in {REPAIR_WAIT_MAX_SECS} s — its naked partner is repaired from the account's holdings");
+            release(squadron, strategy, leg);
+            Partner::Missing
+        }
         Seen::NotYet => Partner::Wait,
     }
 }
@@ -349,8 +361,8 @@ fn restamp(squadron: &str, strategy: &str, token: &MarketId) {
     if let Some(h) = holds().lock().unwrap_or_else(|p| p.into_inner()).get_mut(&key(squadron, strategy, token)) { h.checked = Instant::now(); }
 }
 
-fn mark_canceled(squadron: &str, strategy: &str, token: &MarketId) {
-    if let Some(h) = holds().lock().unwrap_or_else(|p| p.into_inner()).get_mut(&key(squadron, strategy, token)) { h.canceled = true; }
+fn mark(squadron: &str, strategy: &str, token: &MarketId, set: impl FnOnce(&mut Hold)) {
+    if let Some(h) = holds().lock().unwrap_or_else(|p| p.into_inner()).get_mut(&key(squadron, strategy, token)) { set(h); }
 }
 
 /// [`settle`] for a caller that cannot book a found order (a pair entry, and
@@ -501,7 +513,13 @@ mod tests {
         let (s, _, still) = run("set-2", placed(), dec!(20), 90, false, true, TimeInForce::Fak).await;
         assert!(matches!(s, Settled::Waiting) && still, "adopted already: not booked twice, not bought again");
         let (s, _, still) = run("set-3", placed(), Decimal::ZERO, 90, false, true, TimeInForce::Fak).await;
-        assert!(matches!(s, Settled::Clear) && !still, "what it bought has left the account");
+        assert!(matches!(s, Settled::Waiting) && still, "first seen: noted as the sweep's");
+        let v = Fake { seen: Some(placed()), held: Decimal::ZERO, canceled: Mutex::new(0) };
+        let t = MarketId::new("SET#yes");
+        holds().lock().unwrap().get_mut(&key("set-3", "S", &t)).unwrap().checked = Instant::now() - Duration::from_secs(RECHECK_SECS);
+        assert!(matches!(settle(&v, "set-3", "S", &t, |_| async { false }).await, Settled::Clear), "filed by the sweep and gone since: not booked again");
+        let (s, _, still) = run("set-12", placed(), Decimal::ZERO, 90, false, false, TimeInForce::Fak).await;
+        assert!(matches!(s, Settled::Late(_)) && !still, "netted before anything filed it: its cost is still this viper's");
     }
 
     #[tokio::test]
@@ -567,5 +585,7 @@ mod tests {
         let leg = aged("set-11", "SET#no", 61, TimeInForce::Gtc);
         assert!(matches!(partner(&with(None), "set-11", "S", &leg).await, Partner::Wait), "a failed lookup is not an answer");
         assert!(matches!(partner(&with(Some(Seen::NotYet)), "set-11", "S", &leg).await, Partner::Missing));
+        let leg = aged("set-13", "SET#no", REPAIR_WAIT_MAX_SECS, TimeInForce::Gtc);
+        assert!(matches!(partner(&with(None), "set-13", "S", &leg).await, Partner::Missing), "never naked for good");
     }
 }

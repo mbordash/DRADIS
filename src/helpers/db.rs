@@ -6198,6 +6198,17 @@ pub async fn open_row_claims_token(token_id: &str) -> Result<bool, sqlx::Error> 
     Ok(false)
 }
 
+/// [B183] Has the account sweep filed contracts on this token as its own row?
+pub async fn adopted_row_on_token(token_id: &str) -> Result<bool, sqlx::Error> {
+    for pool in all_pools() {
+        let found: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM open_positions WHERE token_id = ? AND ghost_mode = 0 AND strategy = 'ChainAdopted' LIMIT 1",
+        ).bind(token_id).fetch_optional(&pool).await?;
+        if found.is_some() { return Ok(true); }
+    }
+    Ok(false)
+}
+
 /// How long a holding must stay unclaimed before a sweep adopts it.
 ///
 /// The owner writes its open-positions row AFTER the fill returns (guard,

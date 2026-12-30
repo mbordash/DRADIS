@@ -1122,9 +1122,14 @@ impl OrderLifecycle {
                 Partner::Missing => {}
                 Partner::Wait => { unsettled.insert((strategy, token.as_str().to_string())); }
                 Partner::Filled(f) => {
-                    // With no guard of its own, a row on the leg is the account
-                    // sweep's: it has the contracts already.
-                    if guarded || !crate::helpers::db::open_row_claims_token(partner.as_str()).await.unwrap_or(true) {
+                    // The account sweep may have filed the contracts already: any
+                    // row on a leg this viper has no guard for, else an adopted one.
+                    let filed = if guarded {
+                        crate::helpers::db::adopted_row_on_token(partner.as_str()).await
+                    } else {
+                        crate::helpers::db::open_row_claims_token(partner.as_str()).await
+                    };
+                    if !filed.unwrap_or(true) {
                         warn!("[{strategy}] the lost order for {partner} had bought {} @ {:.4} — the pair stands", f.filled, f.price);
                         self.complete_pair(positions, &strategy, &token, &partner, &market_name, f.price, &f).await;
                     }
