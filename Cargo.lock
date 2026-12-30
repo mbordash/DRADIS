@@ -3857,9 +3857,9 @@ dependencies = [
 
 [[package]]
 name = "polymarket_client_sdk_v2"
-version = "0.7.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba212e0641f178c274af266772de15962ac7e76da550a0f79f47b49349b1138a"
+checksum = "d2936861fb4b7d559518cff7640293bbc9d29adce88714c90ff13422dee86e90"
 dependencies = [
  "alloy",
  "async-stream",

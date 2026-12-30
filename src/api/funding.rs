@@ -28,7 +28,27 @@ pub fn admin_routes() -> Router<ApiState> {
     Router::new()
         .route("/api/venue/collateral-pools/transfer",   post(transfer))
         .route("/api/venue/collateral-pools/allocation", get(get_allocation).put(put_allocation))
+        .route("/api/venue/approvals", get(get_approvals).post(grant_approvals))
         .layer(axum::middleware::from_fn(crate::api::setup::require_admin))
+}
+
+/// What the venue's contracts may do with the operator's wallet; `null` where
+/// there is no wallet [B188].
+async fn get_approvals(State(s): State<ApiState>) -> Response {
+    let Some(session) = s.cag.session() else { return err(StatusCode::SERVICE_UNAVAILABLE, "the engine is still starting") };
+    match session.venue.approvals().await {
+        Ok(a) => Json(a).into_response(),
+        Err(e) => err(StatusCode::BAD_GATEWAY, format!("{e:#}")),
+    }
+}
+
+/// Sends the missing permissions from the operator's wallet, on their word.
+async fn grant_approvals(State(s): State<ApiState>) -> Response {
+    let Some(session) = s.cag.session() else { return err(StatusCode::SERVICE_UNAVAILABLE, "the engine is still starting") };
+    match session.venue.grant_approvals().await {
+        Ok(()) => { tracing::info!("🔑 The operator granted the venue's wallet permissions"); (StatusCode::ACCEPTED, Json(serde_json::json!({ "ok": true }))).into_response() }
+        Err(e) => err(StatusCode::CONFLICT, format!("{e:#}")),
+    }
 }
 
 fn err(status: StatusCode, msg: impl Into<String>) -> Response {

@@ -109,7 +109,7 @@ sol! {
 }
 
 /// One sweep at a time across every squadron's settlement task.
-static SWEEP_RUN_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+pub(crate) static SWEEP_RUN_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 /// When the last sweep attempt failed, for the cooldown.
 static LAST_FAILURE: std::sync::Mutex<Option<DateTime<Utc>>> = std::sync::Mutex::new(None);

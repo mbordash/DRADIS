@@ -20,6 +20,7 @@ import { useState } from 'react';
 import type { OpenPositionRow, TradeRow } from '@/lib/types';
 import HoverTip from './HoverTip';
 import { DEMO_MODE } from '@/lib/demo';
+import { sideColor } from '@/lib/side';
 
 function fmtTime(iso: string) {
   const d = new Date(iso);
@@ -44,12 +45,6 @@ function TipCell({ full, maxChars, className = '' }: { full: string; maxChars: n
       </span>
     </HoverTip>
   );
-}
-
-/** Returns true for "long / bullish" outcomes: YES, UP, BUY, etc. */
-function isLongSide(side: string): boolean {
-  const s = side.toUpperCase();
-  return s === 'YES' || s === 'UP' || s === 'BUY' || s === 'LONG';
 }
 
 /** Estimate unrealised P&L direction from side label color only (no live price here). */
@@ -221,7 +216,7 @@ export default function OpenPositionsCard({ positions, trades, isLoading, asset 
                       <td className="px-3 py-2 text-gray-400 max-w-[160px]">
                         <TipCell full={p.market} maxChars={26} />
                       </td>
-                      <td className={`px-3 py-2 font-semibold ${isLongSide(p.side) ? 'text-green-400' : 'text-red-400'}`}>
+                      <td className={`px-3 py-2 font-semibold ${sideColor(p.side)}`}>
                         {p.side}
                       </td>
                       <td className="px-3 py-2 text-gray-300">{parseFloat(p.entry_price).toFixed(4)}</td>
@@ -279,7 +274,7 @@ export default function OpenPositionsCard({ positions, trades, isLoading, asset 
                       <td className="px-3 py-2 text-gray-400 max-w-[160px]">
                         <TipCell full={p.market} maxChars={26} />
                       </td>
-                      <td className={`px-3 py-2 font-semibold ${isLongSide(p.side) ? 'text-green-400' : 'text-red-400'}`}>
+                      <td className={`px-3 py-2 font-semibold ${sideColor(p.side)}`}>
                         {p.side}
                       </td>
                       <td className="px-3 py-2 text-gray-300">{parseFloat(p.entry_price).toFixed(4)}</td>
@@ -348,7 +343,7 @@ export default function OpenPositionsCard({ positions, trades, isLoading, asset 
                       <td className="px-3 py-2 text-gray-400 max-w-[160px]">
                         <TipCell full={t.market} maxChars={26} />
                       </td>
-                      <td className={`px-3 py-2 font-semibold ${isLongSide(t.side) ? 'text-green-400' : 'text-red-400'}`}>
+                      <td className={`px-3 py-2 font-semibold ${sideColor(t.side)}`}>
                         {t.side}
                       </td>
                       <td className="px-3 py-2 text-gray-300">{parseFloat(t.entry_price).toFixed(4)}</td>
@@ -382,7 +377,7 @@ export default function OpenPositionsCard({ positions, trades, isLoading, asset 
               </p>
               <p>
                 <strong className="text-white">Side:</strong>{' '}
-                <span className={isLongSide(rtbModal.position.side) ? 'text-green-400' : 'text-red-400'}>
+                <span className={sideColor(rtbModal.position.side)}>
                   {rtbModal.position.side}
                 </span>
               </p>

@@ -788,6 +788,23 @@ impl Execution for KalshiVenue {
     async fn resolution(&self, leg: &MarketId) -> Result<crate::venues::core::TokenResolution> {
         Ok(self.settlement_resolution(leg.as_str()).await)
     }
+
+    async fn payout(&self, leg: &MarketId) -> Result<crate::venues::core::Payout> {
+        use crate::venues::core::{leg_payout, Payout, TokenResolution};
+        let (ticker, is_yes) = split_market_id(leg.as_str());
+        let m = self.market(&ticker).await?;
+        let status = m.status.trim();
+        // The figure covers a tie; it counts once the exchange is done with it.
+        if matches!(status, "finalized" | "settled") {
+            let yes = m.settlement_value_dollars.as_deref().and_then(|v| v.trim().parse::<Decimal>().ok());
+            if let Some(v) = yes.and_then(|v| leg_payout(v, is_yes)) { return Ok(Payout::Paid(v)); }
+        }
+        Ok(match super::interpret_settlement(&m.result, status, is_yes, leg.as_str()) {
+            TokenResolution::Resolved(v) => Payout::Paid(v),
+            _ if matches!(status, "closed" | "determined" | "disputed" | "amended" | "finalized" | "settled") => Payout::Over,
+            _ => Payout::Open,
+        })
+    }
 }
 
 /// Pages of the trades endpoint the recorder will walk for one hour. A busy
@@ -1087,6 +1104,27 @@ mod lost_answer_tests {
             "remaining_count_fp": "0.00", "fill_count_fp": "0.00"}))).await;
         let e = venue(&base).place_one(&buy()).await.unwrap_err();
         assert!(crate::venues::unknown::outcome_of(&e).is_none(), "{e:#}");
+    }
+
+    /// A tied game, as the exchange settled it on 2026-12-20.
+    #[tokio::test]
+    async fn a_tie_pays_what_the_exchange_says_once_final() {
+        use crate::venues::core::Payout;
+        for (status, result, paid, want) in [
+            ("finalized", "scalar", "0.5000", Payout::Paid(dec!(0.5))), ("finalized", "scalar", "0.3000", Payout::Paid(dec!(0.7))),
+            ("finalized", "yes", "", Payout::Paid(dec!(0))), ("determined", "scalar", "0.5000", Payout::Over),
+            ("closed", "", "", Payout::Over), ("disputed", "", "", Payout::Over), ("active", "", "", Payout::Open), ("paused", "", "", Payout::Open),
+        ] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", l.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut c, _) = l.accept().await.unwrap();
+                let _ = c.read(&mut [0u8; 4096]).await;
+                let out = format!(r#"{{"market":{{"ticker":"KXNFLGAME-T-PIT","result":"{result}","status":"{status}","settlement_value_dollars":"{paid}"}}}}"#);
+                let _ = c.write_all(format!("HTTP/1.1 200 X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{out}", out.len()).as_bytes()).await;
+            });
+            assert_eq!(venue(&base).payout(&MarketId::new("KXNFLGAME-T-PIT#no")).await.unwrap(), want, "{status} {result} {paid}");
+        }
     }
 
     /// Every strike of an event shares its title, so facts that carry the title

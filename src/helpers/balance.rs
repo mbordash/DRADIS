@@ -32,8 +32,8 @@ use tracing::{debug, error, info, warn};
 use polymarket_client_sdk_v2::clob::{Client as ClobClient};
 use polymarket_client_sdk_v2::auth::state::Authenticated;
 use polymarket_client_sdk_v2::auth::Normal;
-use polymarket_client_sdk_v2::clob::types::request::{BalanceAllowanceRequest, OrdersRequest, PriceRequest};
-use polymarket_client_sdk_v2::clob::types::{AssetType, Side};
+use polymarket_client_sdk_v2::clob::types::request::{OrdersRequest, PriceRequest};
+use polymarket_client_sdk_v2::clob::types::Side;
 
 use crate::helpers::orders::place_limit_order_filled;
 use crate::venues::core::MarketId;
@@ -122,9 +122,7 @@ pub async fn sync_position_balance(
         tokio::time::sleep(Duration::from_secs(5)).await;
 
     loop {
-        let mut req = BalanceAllowanceRequest::default();
-        req.asset_type = AssetType::Conditional;
-        req.token_id = Some(token_id);
+        let req = crate::venues::intl::protocol_v2::balance_request(token_id);
 
         let raw_shares = match client.balance_allowance(req).await {
             Ok(resp) => Decimal::from_str(&resp.balance.to_string()).unwrap_or(dec!(0)) / dec!(1_000_000),
@@ -210,9 +208,7 @@ pub async fn sync_position_balance(
                         // Order was live → may have been matching. Wait for on-chain settlement.
                         tokio::time::sleep(Duration::from_secs(20)).await;
                         // Re-check the balance one final time.
-                        let mut req2 = BalanceAllowanceRequest::default();
-                        req2.asset_type = AssetType::Conditional;
-                        req2.token_id = Some(token_id);
+                        let req2 = crate::venues::intl::protocol_v2::balance_request(token_id);
                         if let Ok(resp) = client.balance_allowance(req2).await {
                             let latest = Decimal::from_str(&resp.balance.to_string()).unwrap_or(dec!(0)) / dec!(1_000_000);
                             let latest_actual = if by_order {
@@ -550,9 +546,7 @@ pub async fn onchain_balance_for_token(
     token_id: &MarketId,
 ) -> Decimal {
     let token_u = match u256_from_market_id(token_id) { Ok(u) => u, Err(_) => return dec!(0) };
-    let mut req = BalanceAllowanceRequest::default();
-    req.asset_type = AssetType::Conditional;
-    req.token_id = Some(token_u);
+    let req = crate::venues::intl::protocol_v2::balance_request(token_u);
     match tokio::time::timeout(Duration::from_secs(10), client.balance_allowance(req)).await {
         Ok(Ok(resp)) => Decimal::from_str(&resp.balance.to_string()).unwrap_or(dec!(0)) / dec!(1_000_000),
         _ => dec!(0),
@@ -761,9 +755,7 @@ pub async fn reconcile_orphaned_positions(
             }
         }
 
-        let mut req = BalanceAllowanceRequest::default();
-        req.asset_type = AssetType::Conditional;
-        req.token_id = Some(token_u);
+        let req = crate::venues::intl::protocol_v2::balance_request(token_u);
         // Hard 10s timeout — the outer 'market_loop calls this function BEFORE the inner
         // select! loop starts, so the watchdog ticker cannot fire to break a stall here.
         // Without this guard a CLOB API hang at market-switch time causes a permanent
@@ -1194,9 +1186,7 @@ pub async fn arb_pair_fill_monitor(
 
     // Step 3: Re-check the missing leg's on-chain balance (settle-lag race guard).
     let settled_shares = {
-        let mut req = BalanceAllowanceRequest::default();
-        req.asset_type = AssetType::Conditional;
-        req.token_id = Some(missing_token);
+        let req = crate::venues::intl::protocol_v2::balance_request(missing_token);
         match client.balance_allowance(req).await {
             Ok(resp) => {
                 let raw = Decimal::from_str(&resp.balance.to_string()).unwrap_or(dec!(0)) / dec!(1_000_000);
@@ -1531,9 +1521,7 @@ pub async fn arb_pair_fill_monitor(
     loop {
         tokio::time::sleep(Duration::from_secs(POLL_INTERVAL_SECS)).await;
         let late_shares = {
-            let mut req = BalanceAllowanceRequest::default();
-            req.asset_type = AssetType::Conditional;
-            req.token_id = Some(missing_token);
+            let req = crate::venues::intl::protocol_v2::balance_request(missing_token);
             match client.balance_allowance(req).await {
                 Ok(resp) => {
                     let raw = Decimal::from_str(&resp.balance.to_string()).unwrap_or(dec!(0)) / dec!(1_000_000);

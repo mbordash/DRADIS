@@ -204,9 +204,7 @@ async fn onchain_shares(
 ) -> Option<Decimal> {
     let token_u = crate::venues::intl::u256_from_market_id(
         &crate::venues::core::MarketId::new(token_id)).ok()?;
-    let mut req = BalanceAllowanceRequest::default();
-    req.asset_type = AssetType::Conditional;
-    req.token_id = Some(token_u);
+    let req = crate::venues::intl::protocol_v2::balance_request(token_u);
     match tokio::time::timeout(Duration::from_secs(5), client.balance_allowance(req)).await {
         Ok(Ok(resp)) => Decimal::from_str(&resp.balance.to_string())
             .ok()
@@ -915,9 +913,7 @@ pub fn spawn_cleanup_task(
                                                                 // Wait 3s then verify fill on-chain
                                                                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
 
-                                                                let mut req = BalanceAllowanceRequest::default();
-                                                                req.asset_type = AssetType::Conditional;
-                                                                req.token_id = Some(crate::venues::intl::u256_from_market_id(&paired_id).unwrap_or_default());
+                                                                let req = crate::venues::intl::protocol_v2::balance_request(crate::venues::intl::u256_from_market_id(&paired_id).unwrap_or_default());
 
                                                                 // The order's own count first: the wallet may
                                                                 // hold the operator's shares of this leg [B186].

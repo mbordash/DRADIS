@@ -72,6 +72,14 @@ Unsaved credential edits survive a tab switch, a tab holding them shows an amber
 - **Test buttons**: validate credentials live before saving (intl wallet → full CLOB auth + Safe derivation; Polygon RPC → `eth_blockNumber`; Alpaca → data probe; Telegram → `getMe`).
 - **Storage**: saved to `$DRADIS_DATA_DIR/secrets.env` on the data volume; it **overrides** container env on boot, so values survive container recreation. **Restart engine** applies them (Docker respawns the process).
 
+### Wallet Permissions (Polymarket International)
+
+Between November 23 and December 2, 2026, Polymarket moved its new crypto and major sports markets to new contracts. Your wallet must permit those contracts once before DRADIS can trade there for real. Older markets keep working as they did, and ghost mode needs no permission.
+
+**Setup → Venue → Wallet Permissions** lists the three permissions: spend your pUSD to buy, move your shares to sell, and redeem winning shares. **Grant permissions** sends the missing ones from your wallet. Each is one Polygon transaction, so the wallet's owner address needs a little POL for gas. DRADIS never grants them by itself. If you already trade the newer markets in Polymarket's own app with this wallet, they may be in place already.
+
+Until all three are granted, DRADIS sends no live buys on the newer markets and the viper's card says why. The permissions have no spending limit, because Polymarket accepts no smaller one, and stay until you revoke them, for example at [revoke.cash](https://revoke.cash).
+
 ### Squadron Builder (Admiral Adama Extension)
 
 The **+ Deploy** button in the CAG Registry panel opens the Squadron Builder modal — craft custom squadrons with market type selection, raptor/viper configuration, and regional deployment restrictions.

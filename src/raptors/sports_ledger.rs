@@ -1371,7 +1371,8 @@ pub fn resolved_price(market: &Value, token: &str) -> Option<f64> {
     if (price - 1.0).abs() < 1e-6 || price.abs() < 1e-6 {
         return Some(price.round());
     }
-    let resolved = market.get("umaResolutionStatus").and_then(Value::as_str) == Some("resolved");
+    // Protocol V2 markets carry it under the second name [B188].
+    let resolved = ["umaResolutionStatus", "resolutionStatus"].iter().any(|k| market.get(*k).and_then(Value::as_str) == Some("resolved"));
     ((price - 0.5).abs() < 1e-6 && resolved).then_some(0.5)
 }
 
@@ -2059,6 +2060,9 @@ mod tests {
         let canceled = serde_json::json!({"closed": true, "umaResolutionStatus": "resolved",
             "outcomePrices": "[\"0.5\", \"0.5\"]", "clobTokenIds": "[\"a\", \"b\"]"});
         assert_eq!(resolved_price(&canceled, "b"), Some(0.5), "a tie or cancellation settles both outcomes at 0.5");
+        let mut v2 = canceled.clone();
+        (v2["umaResolutionStatus"], v2["resolutionStatus"]) = (Value::Null, "resolved".into());
+        assert_eq!(resolved_price(&v2, "b"), Some(0.5), "and so on Protocol V2");
     }
 
     #[test]

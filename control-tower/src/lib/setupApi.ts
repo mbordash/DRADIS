@@ -199,7 +199,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     let code: string | undefined;
     try {
       const body = await res.json();
-      if (body?.error) msg = body.error;
+      // External Orders answers a code in `error` and the sentence in `detail`.
+      if (body?.error) msg = typeof body.detail === 'string' ? body.detail : body.error;
       if (typeof body?.code === 'string') code = body.code;
     } catch { /* non-JSON error body */ }
     throw new SetupApiError(res.status, msg, code);
@@ -321,12 +322,24 @@ export interface ExternalOrder {
   created_at: string;
 }
 
+export interface ExternalPosition {
+  market: string;
+  question: string;
+  outcome: string;
+  shares: string;
+  avg_price: string;
+  bid: string | null;
+  mode: 'live' | 'ghost';
+  opened_at: string;
+}
+
 export interface ExternalOrdersPanel {
   enabled: boolean;
   mode: 'live' | 'ghost';
   max_open_usdc: string;
   open_usdc: string;
   positions: number;
+  held: ExternalPosition[];
   key_created_at: string | null;
   orders: ExternalOrder[];
 }
@@ -342,6 +355,30 @@ export function createExternalKey(): Promise<{ key: string }> {
 
 export function deleteExternalKey(): Promise<{ ok: boolean }> {
   return request('/api/setup/external/key', { method: 'DELETE' });
+}
+
+/** Book a finished market at what the venue paid a share, where the venue gives no figure. */
+export function settleExternalPosition(p: ExternalPosition, pays: string): Promise<{ ok: boolean; pnl: string }> {
+  return request('/api/setup/external/settle', { method: 'POST', body: JSON.stringify({ market: p.market, mode: p.mode, pays }) });
+}
+
+// ── Wallet permissions (Polymarket International) ────────────────────────────
+
+export interface WalletApprovals {
+  /** `granted` is null until the engine has read it from the chain. */
+  items: { what: string; granted: boolean | null }[];
+  granting: boolean;
+  error: string | null;
+}
+
+/** Null on a venue that holds the money itself. */
+export function getWalletApprovals(): Promise<WalletApprovals | null> {
+  return request('/api/venue/approvals');
+}
+
+/** Starts the transactions; `getWalletApprovals` tells how they went. */
+export function grantWalletApprovals(): Promise<{ ok: boolean }> {
+  return request('/api/venue/approvals', { method: 'POST' });
 }
 
 // ── Collateral pools (venues that split their wallet, e.g. Kalshi shards) ────

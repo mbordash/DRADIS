@@ -58,6 +58,7 @@ pub fn admin_routes() -> Router<ApiState> {
     Router::new()
         .route("/api/setup/external", get(panel))
         .route("/api/setup/external/key", post(new_key).delete(delete_key))
+        .route("/api/setup/external/settle", post(settle_position))
         .layer(axum::middleware::from_fn(crate::api::setup::require_admin))
 }
 
@@ -192,13 +193,17 @@ async fn one_order(Path(id): Path<String>) -> Response {
     }
 }
 
+fn position_json(p: &store::PositionRow) -> Value {
+    json!({
+        "market": p.token_id, "question": p.market, "outcome": p.outcome, "shares": p.shares, "avg_price": p.avg_price,
+        "fees_paid": p.entry_fee, "bid": settle::mark(&p.token_id), "mode": mode(p.ghost), "opened_at": at(p.opened_ms),
+    })
+}
+
 async fn list_positions() -> Response {
     let pool = match database() { Ok(p) => p, Err(r) => return r };
     match store::positions(&pool).await {
-        Ok(rows) => Json(rows.iter().map(|p| json!({
-            "market": p.token_id, "question": p.market, "outcome": p.outcome, "shares": p.shares, "avg_price": p.avg_price,
-            "fees_paid": p.entry_fee, "bid": settle::mark(&p.token_id), "mode": mode(p.ghost), "opened_at": at(p.opened_ms),
-        })).collect::<Vec<_>>()).into_response(),
+        Ok(rows) => Json(rows.iter().map(position_json).collect::<Vec<_>>()).into_response(),
         Err(e) => broken(e),
     }
 }
@@ -225,13 +230,28 @@ async fn status(State(s): State<ApiState>) -> Response {
 async fn panel(State(s): State<ApiState>) -> Response {
     let pool = match database() { Ok(p) => p, Err(r) => return r };
     let mut v = match figures(&s, &pool).await { Ok(v) => v, Err(r) => return r };
-    let (key, recent) = match (store::key_hash(&pool).await, store::recent_orders(&pool, 50).await) {
-        (Ok(k), Ok(r)) => (k, r),
-        (Err(e), _) | (_, Err(e)) => return broken(e),
-    };
+    let read = async { Ok::<_, sqlx::Error>((store::key_hash(&pool).await?, store::recent_orders(&pool, 50).await?, store::positions(&pool).await?)) };
+    let (key, recent, held) = match read.await { Ok(v) => v, Err(e) => return broken(e) };
+    v["held"] = json!(held.iter().map(position_json).collect::<Vec<_>>());
     v["key_created_at"] = json!(key.and_then(|(_, ms)| at(ms)));
     v["orders"] = json!(recent.iter().map(order_json).collect::<Vec<_>>());
     Json(v).into_response()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settle { market: String, mode: String, pays: String }
+
+/// The operator says what a finished market paid, where the venue does not.
+async fn settle_position(State(s): State<ApiState>, Json(r): Json<Settle>) -> Response {
+    let pool = match database() { Ok(p) => p, Err(r) => return r };
+    let Some(session) = s.cag.session() else { return refuse(StatusCode::SERVICE_UNAVAILABLE, "starting", "the engine is still starting") };
+    let ghost = match r.mode.as_str() { "live" => false, "ghost" => true, _ => return refuse(StatusCode::BAD_REQUEST, "invalid", "mode is live or ghost") };
+    let Ok(pays) = r.pays.trim().parse::<Decimal>() else { return refuse(StatusCode::BAD_REQUEST, "invalid", "pays is a dollar amount from 0 to 1") };
+    match settle::by_operator(&pool, session.venue.as_ref(), &r.market, ghost, pays).await {
+        Ok(pnl) => Json(json!({ "ok": true, "pnl": pnl })).into_response(),
+        Err(why) => refuse(StatusCode::CONFLICT, "not_settled", why),
+    }
 }
 
 /// Create the key, or replace it: the old one stops working at once. This is

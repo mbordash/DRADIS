@@ -779,6 +779,30 @@ pub trait Execution: Send + Sync {
     async fn resolution(&self, _leg: &MarketId) -> Result<TokenResolution> {
         Ok(TokenResolution::Unknown)
     }
+
+    /// Permissions the venue's contracts need from the operator's own wallet.
+    /// `None` where the venue holds the money itself.
+    async fn approvals(&self) -> Result<Option<WalletApprovals>> {
+        Ok(None)
+    }
+
+    /// `Err` where a buy of `leg` would be refused for want of one, so an
+    /// order of several legs can ask for all of them before the first.
+    fn may_buy(&self, _leg: &MarketId) -> Result<()> { Ok(()) }
+
+    /// Grant the missing ones, on the operator's word. Answers once under way.
+    async fn grant_approvals(&self) -> Result<()> {
+        anyhow::bail!("this venue needs no wallet permissions")
+    }
+
+    /// Whether `leg`'s market is over, and what a share of it paid: any price
+    /// from $0 to $1, since a tie or a canceled game settles in between. A
+    /// venue that cannot be read is an error, never "over". Apart from
+    /// [`resolution`](Self::resolution), whose readers take `Resolved` for a
+    /// win or a loss.
+    async fn payout(&self, _leg: &MarketId) -> Result<Payout> {
+        anyhow::bail!("this venue does not state payouts")
+    }
 }
 
 /// One resting level of a leg's book.
@@ -904,6 +928,39 @@ impl VenueTrading {
     }
 }
 
+/// See [`Execution::approvals`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WalletApprovals {
+    pub items: Vec<Approval>,
+    /// A grant is under way.
+    pub granting: bool,
+    /// Why the last grant failed.
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Approval {
+    pub what: String,
+    /// `None` until it has been read.
+    pub granted: Option<bool>,
+}
+
+/// See [`Execution::payout`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Payout {
+    Open,
+    /// Trading is over and the venue gives no final figure (yet).
+    Over,
+    /// What one share paid, final.
+    Paid(Decimal),
+}
+
+/// A leg's payout from what the YES (long) leg pays; `None` for a figure that
+/// is no share's price.
+pub fn leg_payout(yes_pays: Decimal, is_yes: bool) -> Option<Decimal> {
+    (yes_pays >= Decimal::ZERO && yes_pays <= Decimal::ONE).then(|| if is_yes { yes_pays } else { Decimal::ONE - yes_pays })
+}
+
 /// What a venue can say about one market, in terms no venue owns.
 ///
 /// Deliberately the minimum Helm's posture validator needs rather than a general
@@ -935,8 +992,8 @@ pub struct MarketFacts {
     pub no_token: MarketId,
     /// What the venue calls each side, when "YES" and "NO" would mislead.
     ///
-    /// On Polymarket International a binary market really is a yes/no question.
-    /// On Polymarket US the two legs of one book are `#long` and `#short`, which
+    /// On Kalshi a binary market really is a yes/no question. On Polymarket
+    /// International many are, but others name two teams, or Up and Down. On Polymarket US the two legs of one book are `#long` and `#short`, which
     /// for a game market are the two TEAMS — so an operator told they are buying
     /// "NO" has been told something false. `None` means yes/no is accurate.
     pub leg_labels: Option<(String, String)>,
@@ -960,6 +1017,20 @@ pub struct MarketFacts {
     /// Kalshi, `active` and `closed` on Polymarket US); `None` where the venue
     /// publishes nothing, in which case `close_time` is all there is.
     pub accepting_orders: Option<bool>,
+}
+
+impl MarketFacts {
+    /// What to call `leg`: the venue's own name for the side, else YES or NO.
+    pub fn side_name(&self, leg: &MarketId) -> String {
+        let yes = self.yes_token == *leg;
+        let name = self.leg_labels.as_ref().filter(|(a, b)| a != b).map(|(a, b)| if yes { a } else { b }.trim());
+        match name {
+            Some(n) if !n.is_empty() && !n.eq_ignore_ascii_case("yes") && !n.eq_ignore_ascii_case("no") => n.to_string(),
+            // A venue may list "No" first.
+            Some(n) if !n.is_empty() => n.to_uppercase(),
+            _ => if yes { "YES" } else { "NO" }.to_string(),
+        }
+    }
 }
 
 
@@ -1326,4 +1397,32 @@ pub struct LadderListing {
     pub condition_id: String,
     pub market_name: String,
     pub is_neg_risk: bool,
+}
+
+#[cfg(test)]
+mod side_tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn a_side_has_the_venues_name() {
+        let f = |l: Option<(&str, &str)>| {
+            let f = MarketFacts {
+                market_id: MarketId::new("m"), question: String::new(), criteria: String::new(), yes_token: MarketId::new("a"), no_token: MarketId::new("b"),
+                leg_labels: l.map(|(a, b)| (a.to_string(), b.to_string())), close_time: None, accepting_orders: None,
+            };
+            [f.side_name(&f.yes_token), f.side_name(&f.no_token)]
+        };
+        assert_eq!(f(None), ["YES", "NO"]);
+        assert_eq!(f(Some(("Ravens", "Steelers"))), ["Ravens", "Steelers"]);
+        assert_eq!(f(Some(("No", "Yes"))), ["NO", "YES"]);
+        assert_eq!(f(Some(("Ravens", "Ravens"))), ["YES", "NO"], "one name for both tells nothing");
+        assert_eq!(f(Some(("Ravens", " "))), ["Ravens", "NO"]);
+    }
+
+    #[test]
+    fn a_payout_is_a_share_of_a_dollar() {
+        assert_eq!((leg_payout(dec!(0.64), true), leg_payout(dec!(0.64), false)), (Some(dec!(0.64)), Some(dec!(0.36))));
+        assert_eq!((leg_payout(dec!(73800), true), leg_payout(dec!(-1), true)), (None, None));
+    }
 }

@@ -81,14 +81,14 @@ fn not_found(e: &polymarket_client_sdk_v2::error::Error) -> bool {
 
 /// Every resting order on the account, or on one token.
 pub async fn list(client: &Clob, token: Option<U256>) -> anyhow::Result<Vec<OpenOrderResponse>> {
-    let mut req = OrdersRequest::default();
-    req.asset_id = token;
+    // Filtered here: the CLOB's filter by token wants the market named as well.
+    let req = OrdersRequest::default();
     let (mut out, mut cursor) = (Vec::new(), None);
     for _ in 0..MAX_PAGES {
         let page = tokio::time::timeout(CALL_LIMIT, client.orders(&req, cursor.take())).await
             .map_err(|_| anyhow::anyhow!("open orders read timed out"))?
             .map_err(|e| anyhow::anyhow!("open orders read failed: {e}"))?;
-        out.extend(page.data);
+        out.extend(page.data.into_iter().filter(|o| token.is_none_or(|t| o.asset_id == t)));
         if page.next_cursor.is_empty() || page.next_cursor == LAST_PAGE { return Ok(out); }
         cursor = Some(page.next_cursor);
     }

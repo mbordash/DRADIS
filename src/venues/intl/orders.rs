@@ -54,8 +54,6 @@ use crate::venues::core::TimeInForce;
 use crate::venues::intl::u256_from_market_id;
 
 const ORDER_NAME: &str = "Polymarket CTF Exchange";
-/// EIP-712 domain version for the V2 CTF Exchange (pUSD collateral migration)
-const VERSION: &str = "2";
 /// Polymarket requires expiration timestamp to be >= now + 1 minute + 30 seconds.
 /// We add 90 seconds (1.5 minutes) as a safety buffer.
 const EXPIRATION_BUFFER_SECS: u64 = 90;
@@ -96,6 +94,10 @@ pub enum PlacementFault {
     /// live order. The next tick re-reads positions and balances, and
     /// chain-sync reconciliation adopts the order if it did land.
     Ambiguous,
+    /// The operator's wallet has not permitted the market's contracts [B188].
+    /// Nobody's fault, and not over in seconds: the viper waits its ordinary
+    /// cooldown, and the loop, which also runs the exits, does not pause.
+    NotPermitted,
     /// Everything else (bad params, balance/allowance, auth, unknown) —
     /// charged to the strategy exactly as before.
     Strategy,
@@ -112,6 +114,9 @@ pub enum PlacementFault {
 /// the venue ever rewords the message. Matching a bare "425" would be unsafe:
 /// token ids and share amounts appear in these strings.
 pub fn classify_placement_error(e: &anyhow::Error) -> PlacementFault {
+    if e.downcast_ref::<crate::venues::journal::NotApproved>().is_some() {
+        return PlacementFault::NotPermitted;
+    }
     // Never sent, and no fault of the viper's.
     if crate::venues::journal::held_back(e) {
         return PlacementFault::VenueUnavailable;
@@ -157,6 +162,19 @@ fn to_clob(tif: TimeInForce) -> OrderType {
 // ─────────────────────────────────────────────────────────────────────────────
 // Internal: Build a SignedOrder without posting it
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// What an order on `token` is signed for. The caller picks `older` by the
+/// market's neg-risk flag, which means nothing on Protocol V2 [B188].
+fn order_domain(token: U256, older: Address) -> Eip712Domain {
+    let (exchange, version) = super::protocol_v2::exchange_for(token, older);
+    Eip712Domain {
+        name: Some(Cow::Borrowed(ORDER_NAME)),
+        version: Some(Cow::Borrowed(version)),
+        chain_id: Some(U256::from(POLYGON)),
+        verifying_contract: Some(exchange),
+        ..Eip712Domain::default()
+    }
+}
 
 /// Constructs and signs a single order struct without posting it.
 ///
@@ -254,19 +272,15 @@ async fn build_signed_order(
     order_struct.side = side as u8;
     order_struct.signatureType = SignatureType::GnosisSafe as u8;
 
-    let domain = Eip712Domain {
-        name: Some(Cow::Borrowed(ORDER_NAME)),
-        version: Some(Cow::Borrowed(VERSION)),
-        chain_id: Some(U256::from(POLYGON)),
-        verifying_contract: Some(verifying_contract),
-        ..Eip712Domain::default()
-    };
-
-    let hash = order_struct.eip712_signing_hash(&domain);
+    let hash = order_struct.eip712_signing_hash(&order_domain(token_id, verifying_contract));
     let signature = signer.sign_hash(&hash).await
         .map_err(|e| anyhow::anyhow!("Signing failed: {}", e))?;
 
-    let payload = OrderPayload::new(order_struct, expiration_v2);
+    let payload = if super::protocol_v2::is_v2(token_id) {
+        OrderPayload::new_v3(order_struct, expiration_v2)
+    } else {
+        OrderPayload::new(order_struct, expiration_v2)
+    };
     Ok(SignedOrder::builder()
         .payload(payload)
         .signature(signature)
@@ -310,6 +324,7 @@ pub async fn place_limit_order_filled(
     // Every Polymarket International order passes through here or the batch
     // below, so this is where a retired instance stops trading (E64).
     crate::helpers::migration::refuse_if_retired()?;
+    if matches!(side, Side::Buy) { super::protocol_v2::may_buy(u256_from_market_id(token_id)?)?; }
     // [B184] On disk before it is sent.
     let intent = journal_intent(token_id, side, quantity, limit_price, _fee_rate_bps, order_type, post_only);
     let entry = crate::venues::journal::begin(&intent, "").await?;
@@ -527,6 +542,9 @@ pub async fn place_limit_orders_atomic(
     http: &reqwest::Client,
 ) -> Result<(String, String)> {
     crate::helpers::migration::refuse_if_retired()?;
+    for (side, token) in [(&side_a, token_id_a), (&side_b, token_id_b)] {
+        if matches!(side, Side::Buy) { super::protocol_v2::may_buy(u256_from_market_id(token)?)?; }
+    }
     // [B184] Both on disk before the batch is sent.
     let entry_a = crate::venues::journal::begin(&journal_intent(token_id_a, side_a, quantity_a, price_a, 0, order_type_a, post_only_a), "").await?;
     let entry_b = match crate::venues::journal::begin(&journal_intent(token_id_b, side_b, quantity_b, price_b, 0, order_type_b, post_only_b), "").await {
@@ -779,5 +797,45 @@ mod placement_fault_tests {
              call to /order with invalid token 76043073756653678226373981964254"
         );
         assert_eq!(classify_placement_error(&e), PlacementFault::Strategy);
+    }
+}
+
+#[cfg(test)]
+mod protocol_v2_tests {
+    use super::*;
+
+    /// Each exchange's own `domainSeparator()` or, on the older one, its
+    /// `eip712Domain()` fields: what a signature must match to be accepted.
+    #[test]
+    fn an_order_is_signed_for_the_exchange_its_market_trades_on() {
+        let older = alloy::primitives::address!("0xE111180000d2663C0091e4f400237545B87B996B");
+        let v2 = U256::from_str_radix("707075735877592008774482249466454165761442919294353332168121159173032378368", 10).unwrap();
+        let domain = order_domain(v2, older);
+        assert_eq!(alloy::hex::encode(domain.separator()), "466c63910185bbd55e8679264200c4e0abdcbb0c6264eb3d41d13326022e095b", "ExchangeV3's, read 2026-12-30");
+        let ctf = U256::from_str_radix("105214133636509196584485504780131400300491465367651269189536706052250947137150", 10).unwrap();
+        let domain = order_domain(ctf, older);
+        assert_eq!((domain.version.as_deref(), domain.verifying_contract), (Some("2"), Some(older)));
+    }
+
+    /// One order, and what `hashOrder` on each exchange said is to be signed
+    /// for it, asked on-chain 2026-12-30.
+    #[test]
+    fn what_is_signed_is_what_the_contract_hashes() {
+        let older = alloy::primitives::address!("0xE111180000d2663C0091e4f400237545B87B996B");
+        let v2 = U256::from_str_radix("707075735877592008774482249466454165761442919294353332168121159173032378368", 10).unwrap();
+        let mut o = Order::default();
+        (o.salt, o.maker, o.signer, o.tokenId) = (U256::from(12345u32), Address::repeat_byte(0x11), Address::repeat_byte(0x22), v2);
+        (o.makerAmount, o.takerAmount, o.side, o.signatureType) = (U256::from(2_500_000u32), U256::from(5_000_000u32), 0, 2);
+        o.timestamp = U256::from(1_798_650_000_000u64);
+        assert_eq!(alloy::hex::encode(o.eip712_signing_hash(&order_domain(v2, older))), "d60401cb01219fbeb46fced7bec0c8f6780222362ef2fc0768d1bbd69d7fef6c");
+        // The same order, for the older exchange: its domain is unchanged.
+        assert_eq!(alloy::hex::encode(o.eip712_signing_hash(&order_domain(U256::from(7u8), older))), "c4aa02539dcea783efe381176614361c4dc2ec4bbded7ea950a273d246aa43d7");
+    }
+
+    #[test]
+    fn a_missing_permission_is_nobodys_fault() {
+        let e = anyhow::Error::from(crate::venues::journal::NotApproved { read: true });
+        assert_eq!(classify_placement_error(&e), PlacementFault::NotPermitted);
+        assert!(!placement_outcome_unknown(&e));
     }
 }

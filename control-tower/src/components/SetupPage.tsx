@@ -37,8 +37,8 @@ import {
   getAutonomy, putAutonomy,
   exportBundle, importBundle,
   getProfiles, applyProfile, ConfigProfile,
-  getExternalOrders, createExternalKey, deleteExternalKey,
-  postCollateralTransfer, getCollateralAllocation, putCollateralAllocation, AllocationTarget,
+  getExternalOrders, createExternalKey, deleteExternalKey, settleExternalPosition, ExternalPosition,
+  getWalletApprovals, grantWalletApprovals, postCollateralTransfer, getCollateralAllocation, putCollateralAllocation, AllocationTarget,
   getAdminToken, clearAdminToken, SetupApiError,
   MigrationStatus, MigrationManifest, RestoreNeedsOverwrite,
   getMigrationStatus, prepareMigration, resumeTrading, requestArchiveTicket, archiveDownloadUrl,
@@ -288,6 +288,72 @@ const btnCls = (variant: 'primary' | 'ghost' | 'danger' = 'ghost') =>
     variant === 'danger'  && 'bg-rose-500/10 border-rose-500/30 text-rose-300 hover:bg-rose-500/20',
     variant === 'ghost'   && 'bg-[#13131f] border-[#1e1e32] text-gray-400 hover:border-gray-600 hover:text-gray-200',
   ].filter(Boolean).join(' ');
+
+// ── Wallet permissions (Polymarket International) ────────────────────────────
+
+/**
+ * [B188] Polymarket's newer markets run on contracts that need the wallet's own
+ * permission. Live buys there wait for it. Shows nothing on the other venues.
+ */
+function WalletApprovalsCard({ onAuthError }: { onAuthError: () => void }) {
+  const { data, mutate } = useSWR(DEMO_MODE ? null : 'wallet-approvals', getWalletApprovals, { refreshInterval: d => (d?.granting ? 3_000 : 30_000) });
+  const [confirm, confirmDialog] = useConfirm();
+  const [failed, setFailed] = useState<string | null>(null);
+  if (!data) return null;
+  const missing = data.items.filter(i => i.granted === false);
+
+  const grant = async () => {
+    const ok = await confirm({
+      title: 'Grant these permissions?',
+      tone: 'danger',
+      confirmLabel: 'Grant',
+      body: (
+        <p>
+          DRADIS sends {missing.length === 1 ? 'one transaction' : `${missing.length} transactions`} from your wallet, and
+          the gas is paid in POL. They let Polymarket&apos;s contracts spend the pUSD and move the shares in this wallet, with
+          no limit, until you revoke them. Polymarket&apos;s own app asks for the same.
+        </p>
+      ),
+    });
+    if (!ok) return;
+    setFailed(null);
+    try {
+      await grantWalletApprovals();
+      await mutate();
+    } catch (err) {
+      if (err instanceof SetupApiError && err.status === 401) { onAuthError(); return; }
+      setFailed(err instanceof Error ? err.message : 'That did not work');
+    }
+  };
+
+  const problem = failed ?? data.error;
+  return (
+    <div className="card p-4 border border-[#1e1e32] bg-[#0d0d1a] space-y-3">
+      {confirmDialog}
+      <div>
+        <h3 className="text-sm font-mono text-gray-200">🔏 Wallet Permissions</h3>
+        <p className="text-xs text-gray-500 mt-1">
+          Polymarket&apos;s newer markets, which include all new crypto and major sports markets, use new contracts. Your wallet
+          must permit them once. Until it has all three, DRADIS places no live buys on those markets. Older markets and ghost
+          mode do not need them.
+        </p>
+      </div>
+      <ul className="text-xs font-mono space-y-1">
+        {data.items.map(i => (
+          <li key={i.what} className={i.granted ? 'text-gray-300' : i.granted === null ? 'text-gray-500' : 'text-amber-300'}>
+            {i.granted ? '✓' : i.granted === null ? '…' : '✗'} {i.what}{i.granted === null ? ' (not read yet)' : ''}
+          </li>
+        ))}
+      </ul>
+      {(missing.length > 0 || data.granting) && (
+        <button className={btnCls('primary')} disabled={data.granting} onClick={grant}>
+          {data.granting ? 'Waiting for the chain…' : 'Grant permissions'}
+        </button>
+      )}
+      {problem && !data.granting && <p className="text-xs text-rose-300">{problem}</p>}
+    </div>
+  );
+}
 
 // ── Collateral pools (venues that keep more than one balance) ─────────────────
 
@@ -1898,10 +1964,64 @@ const GLOBAL_CONFIG_GROUPS: { group: string; title: string; blurb: string; omit?
   },
 ];
 
-/**
- * [E130] The book tape under its switch: what it has recorded since the engine
- * started and what it holds on disk against the 2 GB cap.
- */
+/** What the caller holds, and "Settled at…" for a market whose result the venue does not give [E148]. */
+function ExternalPositions({ held, onAuthError, onChange }: { held: ExternalPosition[]; onAuthError: () => void; onChange: () => Promise<unknown> }) {
+  const [open, setOpen] = useState<string | null>(null);
+  const [pays, setPays] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const id = (p: ExternalPosition) => `${p.mode}:${p.market}`;
+  const valid = /^(\d+\.?\d*|\.\d+)$/.test(pays.trim()) && Number(pays) <= 1;
+
+  const settle = async (p: ExternalPosition) => {
+    setBusy(true); setNote(null);
+    try {
+      const { pnl } = await settleExternalPosition(p, pays.trim());
+      setOpen(null);
+      setNote({ ok: true, text: `Booked at $${pays.trim()} a share: ${Number(pnl) < 0 ? '-' : '+'}$${Math.abs(Number(pnl)).toFixed(2)}.` });
+      await onChange();
+    } catch (err) {
+      if (err instanceof SetupApiError && err.status === 401) { onAuthError(); return; }
+      setNote({ ok: false, text: err instanceof Error ? err.message : 'That did not work' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (held.length === 0 && !note) return null;
+  return (
+    <div className="space-y-1 text-xs font-mono">
+      {held.map(p => (
+        <div key={id(p)} className="border-t border-[#1e1e32] pt-1 text-gray-300 space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span>{p.mode === 'ghost' ? '👻 ' : ''}{p.shares} {p.outcome} @ {Number(p.avg_price).toFixed(4)}, {p.question}</span>
+            {open !== id(p) && (
+              <button className={btnCls('ghost')} disabled={busy} onClick={() => { setOpen(id(p)); setPays(''); setNote(null); }}>Settled at…</button>
+            )}
+          </div>
+          {open === id(p) && (
+            <div className="space-y-1">
+              <p className="text-gray-500">
+                DRADIS books results by itself. Use this only when the market is over and the position stays listed:
+                enter what the venue paid for one {p.outcome} share.
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="text-gray-400">$ <input value={pays} onChange={e => setPays(e.target.value)} inputMode="decimal" placeholder="0.50"
+                  aria-label="Paid per share, 0 to 1" className="w-20 bg-[#0d0d1a] border border-[#1e1e32] rounded px-2 py-1 text-gray-100" /></label>
+                <button className={btnCls('primary')} disabled={busy || !valid} onClick={() => settle(p)}>
+                  {valid ? `Book $${(Number(pays) * Number(p.shares)).toFixed(2)} and close` : 'Book and close'}
+                </button>
+                <button className={btnCls('ghost')} disabled={busy} onClick={() => setOpen(null)}>Cancel</button>
+              </div>
+            </div>
+          )}
+        </div>
+      ))}
+      {note && <p className={note.ok ? 'text-emerald-300' : 'text-rose-300'}>{note.text}</p>}
+    </div>
+  );
+}
+
 /** The caller's key and its latest orders [E148]. */
 function ExternalOrdersPanel({ onAuthError }: { onAuthError: () => void }) {
   const { data, error, mutate } = useSWR(DEMO_MODE ? null : 'external-orders', getExternalOrders, { refreshInterval: 10_000 });
@@ -1958,6 +2078,7 @@ function ExternalOrdersPanel({ onAuthError }: { onAuthError: () => void }) {
         ${Number(data.open_usdc).toFixed(2)} of ${Number(data.max_open_usdc).toFixed(2)} in use, {data.positions} open position{data.positions === 1 ? '' : 's'}
         {data.mode === 'ghost' ? '. DRADIS is simulating: orders are not sent to the venue.' : '.'}
       </p>
+      <ExternalPositions held={data.held} onAuthError={onAuthError} onChange={() => mutate()} />
       {data.orders.length > 0 && (
         <div className="overflow-x-auto max-h-72 overflow-y-auto">
           <table className="w-full text-xs font-mono">
@@ -1987,6 +2108,10 @@ function ExternalOrdersPanel({ onAuthError }: { onAuthError: () => void }) {
   );
 }
 
+/**
+ * [E130] The book tape under its switch: what it has recorded since the engine
+ * started and what it holds on disk against the 2 GB cap.
+ */
 function BookTapeLine() {
   const { data } = useSWR('status', getStatus, { refreshInterval: 30_000 });
   const t = data?.book_tape;
@@ -2984,6 +3109,7 @@ export default function SetupPage() {
             status={status}
             onSwitched={text => { setNotice({ kind: 'ok', text }); loadStatus(); }}
           />
+          <WalletApprovalsCard onAuthError={sessionLost} />
           <CollateralPoolsCard />
           {/* [E102] Plain venue settings (Coins to Trade). */}
           {creds && groups.filter(g => g.onVenueTab).map(g => (

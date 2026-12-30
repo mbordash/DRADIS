@@ -191,6 +191,25 @@ pub fn settlement_from_market(
     R::Unknown
 }
 
+/// Whether trading has ended for good, from the venue's answer about `slug`.
+/// An empty answer is a market no longer listed; one that names only others
+/// says nothing of this one (`None`).
+pub fn is_over(listed: &[types::UsMarket], slug: &str) -> Option<bool> {
+    if listed.is_empty() { return Some(true); }
+    let m = listed.iter().find(|m| m.slug == slug)?;
+    let s = m.status.to_ascii_uppercase();
+    Some(m.closed || ["CLOSED", "RESOLVING", "RESOLVED"].iter().any(|e| s.ends_with(e)))
+}
+
+/// The long side's price in a settlement answer: `{"slug": …, "settlement": 0.64}`.
+pub fn settlement_price(v: &serde_json::Value) -> Option<rust_decimal::Decimal> {
+    match v.get("settlement")? {
+        serde_json::Value::Number(n) => n.to_string().parse().ok(),
+        serde_json::Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
 /// Parse the gateway's `endDate` string into a UTC instant.
 ///
 /// Accepts RFC3339 (`2026-06-16T20:00:00Z`); returns `None` for empty or
@@ -451,6 +470,25 @@ mod tests {
     /// Parse a raw market object the way `settlement_resolution`'s fetch does.
     fn market_from_json(raw: &str) -> UsMarket {
         serde_json::from_str(raw).expect("fixture must parse")
+    }
+
+    /// The live answer of `GET /v1/markets/{slug}/settlement` (2026-12-30).
+    #[test]
+    fn a_settlement_answer_is_the_long_sides_price() {
+        let p = |raw: &str| settlement_price(&serde_json::from_str(raw).unwrap()).map(|d| d.to_string());
+        assert_eq!(p(r#"{"slug":"aec-nfl-lac-ten-2025-11-02","settlement":1}"#).as_deref(), Some("1"));
+        assert_eq!(p(r#"{"slug":"s","settlement":0.64}"#).as_deref(), Some("0.64"));
+        assert_eq!((p(r#"{"slug":"s"}"#), p(r#"{"slug":"s","settlement":null}"#)), (None, None));
+    }
+
+    #[test]
+    fn only_a_closed_market_is_over() {
+        let read = |status: &str, closed: bool| is_over(&[market_from_json(&format!(r#"{{"slug":"s","status":"{status}","closed":{closed}}}"#))], "s");
+        for s in ["MARKET_STATUS_CLOSED", "MARKET_STATUS_RESOLVING", "MARKET_STATUS_RESOLVED"] { assert_eq!(read(s, false), Some(true), "{s}"); }
+        for s in ["MARKET_STATUS_OPEN", "MARKET_STATUS_HALTED", ""] { assert_eq!(read(s, false), Some(false), "{s}"); }
+        assert_eq!(read("", true), Some(true));
+        assert_eq!(is_over(&[], "s"), Some(true));
+        assert_eq!(is_over(&[market_from_json(r#"{"slug":"other","status":"MARKET_STATUS_OPEN"}"#)], "s"), None);
     }
 
     /// A resolved market prices each leg at its side's pinned settlement value.

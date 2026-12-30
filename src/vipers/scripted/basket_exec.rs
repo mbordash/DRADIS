@@ -270,7 +270,7 @@ impl LiveVenue {
             Err(e) if crate::venues::order_unmatched(&e) => Ok(Fill {
                 order_id: OrderId(String::new()), market: token.clone(), filled: Decimal::ZERO, price: limit, fee: Decimal::ZERO,
             }),
-            Err(e) if crate::venues::order_refused(&e) => Err(e),
+            Err(e) if crate::venues::order_refused(&e) || crate::venues::journal::held_back(&e) => Err(e),
             Err(e) => {
                 let moved = self.moved(token, before).await;
                 let traded = match side { VSide::Buy => moved.filter(|d| *d > Decimal::ZERO), VSide::Sell => moved.filter(|d| *d < Decimal::ZERO).map(|d| -d) };
@@ -408,6 +408,12 @@ pub async fn run(venue: Arc<dyn Execution>, order: BasketOrder, pool: Option<Sql
         return;
     }
     if !order.ghost {
+        // [B188] All legs before the first: a refusal halfway leaves one bought.
+        if let Some(e) = order.legs.iter().find_map(|l| venue.may_buy(&l.quote.token).err()) {
+            warn!("📜 [{strategy}] basket {} not sent: {e:#}", order.id);
+            done(crate::venues::journal::card_reason(&e));
+            return;
+        }
         if let Some(r) = funding_refusal(venue.as_ref(), &order.legs).await {
             warn!("📜 [{strategy}] basket {} not sent: {r}", order.id);
             done(&format!("basket refused: {r}"));
@@ -662,6 +668,10 @@ mod tests {
 
     #[async_trait]
     impl Execution for Venue {
+        fn may_buy(&self, t: &MarketId) -> anyhow::Result<()> {
+            if t.as_str().starts_with("LOCKED") { return Err(crate::venues::journal::NotApproved { read: true }.into()); }
+            Ok(())
+        }
         async fn place_order(&self, i: OrderIntent) -> anyhow::Result<Fill> {
             let t = i.market.as_str().to_string();
             self.sent.lock().unwrap().push(format!("{:?} {t} {} {:?}", i.side, i.quantity, i.tif));
@@ -771,6 +781,18 @@ mod tests {
         assert_eq!(r.len(), 1);
         assert_eq!((r[0].0.as_str(), r[0].3), ("B4", Some(1)));
         assert_eq!(states(&pool).await, vec![(0, "unfilled".into()), (1, "naked".into())]);
+    }
+
+    #[tokio::test]
+    async fn a_leg_the_wallet_does_not_permit_stops_the_basket_before_the_first() {
+        let (pool, scope) = setup("bx-locked").await;
+        let v = Arc::new(Venue::new(&[]));
+        let legs = || vec![leg("LOCKED", dec!(50)), leg("B6", dec!(9))];
+        run(v.clone(), order("bx_locked", legs(), Repair::Flatten, false), Some(pool.clone()), scope.clone(), None).await;
+        assert!(v.sent.lock().unwrap().is_empty() && rows(&pool).await.is_empty(), "the thinner leg would have gone first");
+        assert!(in_flight("bx_locked").is_none());
+        run(v, order("bx_locked", legs(), Repair::Flatten, true), Some(pool.clone()), scope, None).await;
+        assert_eq!(rows(&pool).await.len(), 2, "ghost mode needs no permission");
     }
 
     #[tokio::test]

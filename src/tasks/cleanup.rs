@@ -53,6 +53,7 @@ use crate::venues::core::MarketId;
 use crate::venues::intl::u256_from_market_id;
 use crate::vipers::time_decay_impl::TimeDecayPosition;
 use sqlx;
+use crate::venues::intl::protocol_v2;
 // ── On-chain settlement contracts ────────────────────────────────────────────
 
 /// pUSD (Polymarket USD) collateral token address on Polygon.
@@ -129,7 +130,7 @@ static FAILED_SETTLEMENT_CONDITIONS: LazyLock<Mutex<HashMap<B256, DateTime<Utc>>
 /// Single-flight guard: only one auto-settle loop may run process-wide at a time.
 /// Multiple squadron tasks can trigger settlement on the same cadence; this prevents
 /// duplicate submissions for the same condition/nonces.
-static AUTO_SETTLE_RUN_LOCK: LazyLock<Mutex<()>> =
+pub(crate) static AUTO_SETTLE_RUN_LOCK: LazyLock<Mutex<()>> =
     LazyLock::new(|| Mutex::new(()));
 
 fn is_retryable_settlement_submit_error(err: &anyhow::Error) -> bool {
@@ -1255,7 +1256,35 @@ pub async fn auto_settle_closed_positions<P: Provider + Clone>(
             condition_id, yes_units, no_units, is_neg_risk
         );
 
-        if is_neg_risk {
+        if legs.iter().any(|p| protocol_v2::is_v2(p.asset)) {
+            // [B188] Another ledger and another contract, neg-risk or not.
+            let tokens: Vec<U256> = legs.iter().map(|p| p.asset).collect();
+            match protocol_v2::redeem(wallet_provider.clone(), safe_address, eoa_address, &tokens).await {
+                Ok(protocol_v2::Redeemed::Done { tx, lost }) => {
+                    settled_any = true;
+                    RECENT_SETTLEMENT_SUBMITS.lock().await.insert(condition_id, Utc::now());
+                    PERMANENTLY_SETTLED_CONDITIONS.lock().await.insert(condition_id);
+                    match tx {
+                        Some(tx) => info!("✅ Auto-settle: redeemed V2 condition {} (tx {})", condition_id, tx),
+                        None => info!("Auto-settle: V2 condition {} has nothing to collect", condition_id),
+                    }
+                    let legs = without_basket_legs(&legs).await;
+                    purge_settled_legs(&legs).await;
+                    record_settled_arb_trade(&legs).await;
+                    protocol_v2::clear(wallet_provider.clone(), safe_address, eoa_address, lost).await;
+                }
+                Ok(protocol_v2::Redeemed::NotYet(why)) => {
+                    warn!("Auto-settle: V2 condition {} not redeemed: {}", condition_id, why);
+                    FAILED_SETTLEMENT_CONDITIONS.lock().await.insert(condition_id, Utc::now());
+                }
+                Err(e) => {
+                    warn!("Auto-settle: V2 redeem failed for condition {}: {:#}", condition_id, e);
+                    if !is_retryable_settlement_submit_error(&e) {
+                        FAILED_SETTLEMENT_CONDITIONS.lock().await.insert(condition_id, Utc::now());
+                    }
+                }
+            }
+        } else if is_neg_risk {
             // Neg-risk redemption via the NegRisk adapter.
             let calldata = INegRiskDirect::redeemPositionsCall {
                 conditionId: condition_id,

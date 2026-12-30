@@ -42,8 +42,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn, error, debug};
 
 use polymarket_client_sdk_v2::clob::types::{Side};
-use polymarket_client_sdk_v2::clob::types::request::BalanceAllowanceRequest;
-use polymarket_client_sdk_v2::clob::types::AssetType;
 
 use crate::config;
 use crate::state::{Position, StrategySignal, MarketConfig, MarketSnapshot, LoneLegPolicy, lone_leg_policy};
@@ -2602,7 +2600,7 @@ impl Squadron {
                                                 let expected = remainder_m;
                                                 tokio::spawn(async move {
                                                     tokio::time::sleep(Duration::from_secs(config::SETTLEMENT_LAG_RETRY_DELAY_SECS)).await;
-                                                    let mut req = BalanceAllowanceRequest::default(); req.asset_type = AssetType::Conditional; req.token_id = Some(u256_from_market_id(&tid_chk).unwrap_or_default());
+                                                    let req = crate::venues::intl::protocol_v2::balance_request(u256_from_market_id(&tid_chk).unwrap_or_default());
                                                     if let Ok(r) = cl.balance_allowance(req).await {
                                                         let b = Decimal::from_str(&r.balance.to_string()).unwrap_or(dec!(0)) / dec!(1_000_000);
                                                         if (b - expected).abs() >= config::MIN_ORDER_SHARES {
@@ -3012,7 +3010,7 @@ impl Squadron {
                                     // whether the zero was observed or merely assumed, so a caller that
                                     // cannot tolerate fail-open can refuse instead.
                                     let (primary_baseline, primary_baseline_read_ok) = {
-                                        let mut req = BalanceAllowanceRequest::default(); req.asset_type = AssetType::Conditional; req.token_id = Some(u256_from_market_id(&params.token_id).unwrap_or_default());
+                                        let req = crate::venues::intl::protocol_v2::balance_request(u256_from_market_id(&params.token_id).unwrap_or_default());
                                         match tokio::time::timeout(Duration::from_secs(10), trading_client.balance_allowance(req)).await {
                                             Ok(Ok(resp)) => (Decimal::from_str(&resp.balance.to_string()).unwrap_or(dec!(0)) / dec!(1_000_000), true),
                                             Ok(Err(e)) => { warn!("⚠️ entry baseline balance_allowance error [{}]: {}", sn, e); (dec!(0), false) }
@@ -3099,7 +3097,7 @@ impl Squadron {
                                         // orphan accumulation guard below, which compares the
                                         // baseline against the order minimum and passes on zero.
                                         let (pair_baseline, pair_baseline_read_ok) = {
-                                            let mut req = BalanceAllowanceRequest::default(); req.asset_type = AssetType::Conditional; req.token_id = Some(u256_from_market_id(&pp.token_id).unwrap_or_default());
+                                            let req = crate::venues::intl::protocol_v2::balance_request(u256_from_market_id(&pp.token_id).unwrap_or_default());
                                             match tokio::time::timeout(Duration::from_secs(10), trading_client.balance_allowance(req)).await {
                                                 Ok(Ok(resp)) => (Decimal::from_str(&resp.balance.to_string()).unwrap_or(dec!(0)) / dec!(1_000_000), true),
                                                 Ok(Err(e)) => { warn!("⚠️ pair baseline balance_allowance error [{}]: {}", sn, e); (dec!(0), false) }
@@ -3176,7 +3174,9 @@ impl Squadron {
                                                 // batch path had no crosses-book exemption before, and
                                                 // this change should not loosen its fault accounting
                                                 // beyond the venue-failure classes.
-                                                if matches!(classify_placement_error(&e),
+                                                if classify_placement_error(&e) == PlacementFault::NotPermitted {
+                                                    last_trade_time.insert(sn.clone(), Instant::now());
+                                                } else if matches!(classify_placement_error(&e),
                                                             PlacementFault::VenueUnavailable | PlacementFault::Ambiguous) {
                                                     info!("⏸️ Arb batch [{}]: venue-side failure (not a strategy fault) — no cooldown, no breaker count; retrying after {}s", sn, config::CROSSES_BOOK_RETRY_PAUSE_SECS);
                                                     tokio::time::sleep(Duration::from_secs(config::CROSSES_BOOK_RETRY_PAUSE_SECS)).await;
@@ -3367,6 +3367,7 @@ impl Squadron {
                                                 pending_orders.lock().await.remove(&pos_key);
                                                 token_ownership.lock().await.remove(&token_m);
                                                 match classify_placement_error(&e) {
+                                                    PlacementFault::NotPermitted => { last_trade_time.insert(sn.clone(), Instant::now()); }
                                                     // Venue said it did not process the order (425
                                                     // "order manager not ready"). Charging the 60s
                                                     // cooldown plus a breaker count for a venue outage
@@ -3543,6 +3544,7 @@ impl Squadron {
                                                 // Release token claim — order placement failed.
                                                 token_ownership.lock().await.remove(&p_token_m);
                                                 match classify_placement_error(&e) {
+                                                    PlacementFault::NotPermitted => { pending_orders.lock().await.insert(pk.clone(), Instant::now() + Duration::from_secs(60)); }
                                                     PlacementFault::BookRace => {
                                                         // Post-only quote crossed the book: the viper re-signals
                                                         // every ~50ms tick while the book stays crossed, hammering

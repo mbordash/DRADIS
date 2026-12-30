@@ -1310,6 +1310,23 @@ impl Execution for UsRetailVenue {
     async fn resolution(&self, leg: &MarketId) -> Result<crate::venues::core::TokenResolution> {
         Ok(self.settlement_resolution(leg.as_str()).await)
     }
+
+    /// The venue's own settlement price, which it publishes for the long side
+    /// and answers 404 for until the market has settled. Both reads are public
+    /// on the gateway host, checked live 2026-12-30.
+    async fn payout(&self, leg: &MarketId) -> Result<crate::venues::core::Payout> {
+        use crate::venues::core::{leg_payout, Payout};
+        let is_long = markets::leg_is_long(leg.as_str()).ok_or_else(|| anyhow!("{} names no side", leg.as_str()))?;
+        let slug = markets::bare_symbol(leg.as_str());
+        let resp = self.http.get(format!("{GATEWAY_BASE_URL}/v1/markets/{slug}/settlement")).send().await?;
+        if resp.status() != reqwest::StatusCode::NOT_FOUND {
+            let v: serde_json::Value = resp.error_for_status()?.json().await?;
+            return Ok(markets::settlement_price(&v).and_then(|p| leg_payout(p, is_long)).map_or(Payout::Over, Payout::Paid));
+        }
+        let r: types::MarketsResponse = self.http.get(format!("{GATEWAY_BASE_URL}/v1/markets?slug={slug}")).send().await?.error_for_status()?.json().await?;
+        let over = markets::is_over(&r.markets, slug).ok_or_else(|| anyhow!("the gateway answered about another market than {slug}"))?;
+        Ok(if over { Payout::Over } else { Payout::Open })
+    }
 }
 
 impl UsRetailVenue {

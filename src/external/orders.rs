@@ -232,7 +232,7 @@ async fn place_on_record(pool: &SqlitePool, limits: Limits, ghost: bool, o: &Ord
         (None, None) => String::new(),
     };
     let (market, condition_id, outcome) = match (&facts, mine) {
-        (Some(f), _) => (f.question.clone(), f.market_id.as_str().to_string(), if f.yes_token.as_str() == o.leg { "YES" } else { "NO" }.to_string()),
+        (Some(f), _) => (f.question.clone(), f.market_id.as_str().to_string(), f.side_name(&MarketId::new(o.leg.clone()))),
         (None, Some(p)) => (p.market.clone(), p.condition_id.clone(), p.outcome.clone()),
         (None, None) => Default::default(),
     };
@@ -526,6 +526,7 @@ async fn send(venue: &dyn Execution, o: &OrderRow, shares: Decimal, held: Decima
             Outcome::Nothing
         }
         Err(e) if crate::venues::order_unmatched(&e) => Outcome::Nothing,
+        Err(e) if e.downcast_ref::<journal::NotApproved>().is_some() => Outcome::Refused("not_approved", format!("{e:#}")),
         Err(e) if journal::held_back(&e) => Outcome::Refused("not_recorded", format!("{e:#}")),
         Err(e) if crate::venues::order_refused(&e) => Outcome::Refused("venue_refused", short(&e)),
         // Whether it was refused or lost, the journal knows: `carry_out` asks.
@@ -649,7 +650,7 @@ async fn found(pool: &SqlitePool, venue: &dyn Execution, o: &OrderRow) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::venues::core::{Fill, LegBook, OpenOrder, OrderId, Position, TokenResolution};
+    use crate::venues::core::{Fill, LegBook, OpenOrder, OrderId, Payout, Position, TokenResolution};
     use rust_decimal_macros::dec;
     use std::collections::HashMap;
 
@@ -663,6 +664,9 @@ mod tests {
         asks: Vec<(Decimal, Decimal)>,
         bids: Vec<(Decimal, Decimal)>,
         resolution: Option<Decimal>,
+        /// What the venue says of the payout, where it is not `resolution`'s;
+        /// an `Err` is a venue that cannot be read.
+        payout: Option<Result<Payout, ()>>,
         resting: Vec<String>,
         sent: Mutex<Vec<(Side, Decimal, Decimal)>>,
     }
@@ -670,7 +674,7 @@ mod tests {
     impl Venue {
         fn new(answer: Answer) -> Self {
             Self { held: Default::default(), answer, cash: dec!(1000), asks: vec![(dec!(0.40), dec!(6)), (dec!(0.42), dec!(100))], bids: vec![(dec!(0.38), dec!(100))],
-                   resolution: None, resting: vec![], sent: Default::default() }
+                   resolution: None, payout: None, resting: vec![], sent: Default::default() }
         }
         fn hold(self, leg: &str, n: Decimal) -> Self { self.held.lock().unwrap().insert(leg.into(), n); self }
         fn sent(&self) -> usize { self.sent.lock().unwrap().len() }
@@ -705,6 +709,9 @@ mod tests {
         async fn best_bid(&self, _: &MarketId) -> anyhow::Result<Option<Decimal>> { Ok(self.bids.first().map(|l| l.0)) }
         async fn order_book(&self, _: &MarketId) -> anyhow::Result<Option<LegBook>> { Ok(Some(LegBook::from_levels(self.bids.clone(), self.asks.clone()))) }
         async fn resolution(&self, _: &MarketId) -> anyhow::Result<TokenResolution> { Ok(self.resolution.map_or(TokenResolution::NotClosed, TokenResolution::Resolved)) }
+        async fn payout(&self, _: &MarketId) -> anyhow::Result<Payout> {
+            self.payout.unwrap_or(Ok(self.resolution.map_or(Payout::Open, Payout::Paid))).map_err(|()| anyhow::anyhow!("HTTP 503"))
+        }
         async fn market_facts(&self, leg: &MarketId) -> anyhow::Result<Option<MarketFacts>> {
             let m = leg.as_str().split('#').next().unwrap().to_string();
             Ok(Some(MarketFacts {
@@ -911,14 +918,58 @@ mod tests {
         let mut v = Venue::new(Answer::Fills);
         super::super::settle::settle_all(&p, &v).await;
         assert_eq!((store::positions(&p).await.unwrap().len(), super::super::settle::mark("XO16#yes")), (1, Some(dec!(0.38))));
-        v.resolution = Some(dec!(0.55));
-        super::super::settle::settle_all(&p, &v).await;
-        assert_eq!(store::positions(&p).await.unwrap().len(), 1, "not a plain win or loss");
         v.resolution = Some(dec!(1));
         for _ in 0..2 { super::super::settle::settle_all(&p, &v).await; }
         let pnl: Vec<String> = sqlx::query_scalar("SELECT CAST(pnl AS TEXT) FROM trades").fetch_all(&p).await.unwrap();
         assert_eq!(pnl.iter().map(|x| x.parse::<Decimal>().unwrap()).collect::<Vec<_>>(), [dec!(5)]);
         assert!(super::super::claimed("XO16#yes", false));
+    }
+
+    /// A tie or a canceled game pays something between $0 and $1.
+    #[tokio::test]
+    async fn a_market_that_pays_part_of_a_dollar_is_booked_at_it() {
+        let _one = ONE.lock().await;
+        let p = store::test_db().await;
+        store::test_position(&p, "XO21", false).await;
+        let mut v = Venue { payout: Some(Ok(Payout::Over)), ..Venue::new(Answer::Fills) };
+        super::super::settle::settle_all(&p, &v).await;
+        assert_eq!(store::positions(&p).await.unwrap().len(), 1, "over, but no figure yet");
+        v.payout = Some(Err(()));
+        super::super::settle::settle_all(&p, &v).await;
+        assert_eq!(store::positions(&p).await.unwrap().len(), 1, "a venue that cannot be read settles nothing");
+        v.payout = Some(Ok(Payout::Paid(dec!(0.64))));
+        super::super::settle::settle_all(&p, &v).await;
+        let t: Vec<(String, String)> = sqlx::query_as("SELECT CAST(exit_price AS TEXT), reason FROM trades").fetch_all(&p).await.unwrap();
+        assert_eq!((t.len(), t[0].0.parse::<Decimal>().unwrap(), t[0].1.as_str()), (1, dec!(0.64), "Settlement at $0.64"));
+    }
+
+    #[tokio::test]
+    async fn the_operator_settles_only_what_the_venue_leaves_open() {
+        use super::super::settle::by_operator;
+        let _one = ONE.lock().await;
+        let p = store::test_db().await;
+        store::test_position(&p, "XO23", false).await;
+        let leg = "XO23#yes";
+        let mut v = Venue::new(Answer::Fills);
+        assert!(by_operator(&p, &v, leg, false, dec!(0.5)).await.unwrap_err().contains("still open"));
+        v.payout = Some(Err(()));
+        assert!(by_operator(&p, &v, leg, false, dec!(0.5)).await.unwrap_err().contains("could not be asked"));
+        v.payout = Some(Ok(Payout::Over));
+        assert!(by_operator(&p, &v, leg, false, dec!(1.5)).await.is_err() && by_operator(&p, &v, leg, false, dec!(-0.1)).await.is_err());
+        assert!(by_operator(&p, &v, leg, true, dec!(0.5)).await.is_err(), "no simulated position here");
+        v.payout = Some(Ok(Payout::Paid(dec!(0.4))));
+        assert!(by_operator(&p, &v, leg, false, dec!(0.5)).await.unwrap_err().contains("$0.4"));
+        v.payout = Some(Ok(Payout::Over));
+        assert_eq!(store::positions(&p).await.unwrap().len(), 1);
+        if crate::venues::fill_confirm().is_none() {
+            let paying = Venue { payout: Some(Ok(Payout::Over)), ..Venue::new(Answer::Fills) }.hold(leg, dec!(10));
+            assert!(by_operator(&p, &paying, leg, false, dec!(0.5)).await.unwrap_err().contains("still holds"));
+        }
+        by_operator(&p, &v, leg, false, dec!(0.5)).await.unwrap();
+        assert!(store::positions(&p).await.unwrap().is_empty());
+        let why: String = sqlx::query_scalar("SELECT reason FROM trades").fetch_one(&p).await.unwrap();
+        assert_eq!(why, "Settlement at $0.5 (entered by the operator)");
+        assert!(by_operator(&p, &v, leg, false, dec!(0.5)).await.is_err(), "once");
     }
 
     /// Until the check for vipers has passed, a viper's holding stays in sight.

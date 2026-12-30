@@ -272,8 +272,9 @@ pub async fn book(pool: &SqlitePool, o: &OrderRow, t: &Traded) -> Result<Option<
     Ok(Some(pnl))
 }
 
-/// Book the result of a settled market. `None` when the position is gone.
-pub async fn settle(pool: &SqlitePool, leg: &str, ghost: bool, pays: Decimal) -> Result<Option<Decimal>, sqlx::Error> {
+/// Book the result of a settled market; `by` ends the trade's reason. `None`
+/// when the position is gone.
+pub async fn settle(pool: &SqlitePool, leg: &str, ghost: bool, pays: Decimal, by: &str) -> Result<Option<Decimal>, sqlx::Error> {
     let scope = scope(pool, ghost);
     let mut tx = pool.begin().await?;
     // A write first, so the row cannot change under this transaction.
@@ -281,7 +282,7 @@ pub async fn settle(pool: &SqlitePool, leg: &str, ghost: bool, pays: Decimal) ->
     let p: Option<PositionRow> = sqlx::query_as("SELECT * FROM external_positions WHERE token_id = ? AND ghost = ?")
         .bind(leg).bind(ghost).fetch_optional(&mut *tx).await?;
     let Some(p) = p else { return Ok(None) };
-    let reason = format!("Settlement at ${}", pays.normalize());
+    let reason = format!("Settlement at ${}{by}", pays.normalize());
     let pnl = close_part(&mut tx, &scope, &p, p.shares(), pays, Decimal::ZERO, &reason, Utc::now()).await?;
     tx.commit().await?;
     Ok(Some(pnl))

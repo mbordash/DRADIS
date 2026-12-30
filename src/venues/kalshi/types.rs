@@ -110,6 +110,10 @@ pub struct KalshiMarket {
     /// a binary leg; everything else must be treated as no answer.
     #[serde(default)]
     pub result: String,
+    /// What a YES contract paid, once the market is final. The only figure for
+    /// a `scalar` result: a tied game carried `"0.5000"` (2026-12-20).
+    #[serde(default)]
+    pub settlement_value_dollars: Option<String>,
     #[serde(default)]
     pub market_type: String,
     /// `greater` | `less` | `between` (strike semantics), or `custom`: no

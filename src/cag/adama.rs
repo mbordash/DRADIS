@@ -356,6 +356,9 @@ pub struct MarketInfo {
     pub description: String,
     pub yes_token: String,
     pub no_token: String,
+    /// What Gamma calls the two sides, in the order of the tokens, when that
+    /// is not simply Yes and No: two teams, Up and Down, Over and Under.
+    pub outcomes: Option<(String, String)>,
     /// When the market resolves, from Gamma's `endDate`.
     ///
     /// Event markets DO have an end date — a tennis match finishes, an election
@@ -555,6 +558,17 @@ mod condition_tests {
 }
 
 
+/// Gamma's names for a market's two sides; `None` when they are Yes and No, or
+/// not two names.
+fn outcome_names(market: &serde_json::Value) -> Option<(String, String)> {
+    let names: Vec<String> = match market.get("outcomes")? {
+        serde_json::Value::String(s) => serde_json::from_str(s).ok()?,
+        v => serde_json::from_value(v.clone()).ok()?,
+    };
+    let [a, b] = names.as_slice() else { return None };
+    (!(a.eq_ignore_ascii_case("yes") && b.eq_ignore_ascii_case("no"))).then(|| (a.clone(), b.clone()))
+}
+
 /// Fetch full market details from Gamma API by condition id.
 ///
 /// The filter parameter is `condition_ids`, plural. Gamma does not reject an
@@ -676,7 +690,9 @@ pub async fn fetch_market_info(http: &reqwest::Client, condition_id: &str) -> Op
         (Some(false), None) | (None, None) => None,
     };
 
-    Some(MarketInfo { question, description, yes_token, no_token, close_time, accepting_orders, taker_fee_rate })
+    let outcomes = outcome_names(market);
+
+    Some(MarketInfo { question, description, yes_token, no_token, outcomes, close_time, accepting_orders, taker_fee_rate })
 }
 
 /// Run the Admiral Adama deployment processor.

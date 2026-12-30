@@ -138,6 +138,7 @@ Treat `unknown` as possibly filled. Do not replace the order under a new id unti
 | `market_closed` | The market is not taking orders |
 | `venue_refused` | The venue refused the order. `detail` has its answer |
 | `venue_unavailable` | The venue could not be asked something DRADIS checks first, so the order was not sent |
+| `not_approved` | Polymarket International: your wallet has not permitted the newer markets' contracts. Grant it under Setup, Venue, **Wallet Permissions** |
 | `not_recorded` | DRADIS could not save the order first, so it did not send it |
 | `not_sent` | The engine stopped before the order was sent |
 | `engine_retired` | This instance handed its account to another one |
@@ -146,6 +147,7 @@ Treat `unknown` as possibly filled. Do not replace the order under a new id unti
 
 - Orders and positions are kept apart from the vipers'. Trades appear in the Trade Log under **External**, and count in the account's value.
 - The AI advisor and the capital auto-scaler do not see your software's trades.
-- When a market settles as a win or a loss, DRADIS books the result. On Kalshi and Polymarket US that is once the venue has paid it out. A market that settles any other way stays listed until you check it at the venue.
+- When a market settles, DRADIS books the result at what the venue says it paid. That is usually $1 or $0 a share. A tie or a canceled game can pay something in between, such as $0.50. On Kalshi and Polymarket US it is booked once the venue has paid it out.
+- If a market is over and the position stays listed, the venue has not given DRADIS a final figure. Once you see at the venue what it paid, enter it under **Settled at…** in the External Orders panel. DRADIS refuses while the market is still open, while the venue cannot be reached, while your Kalshi or Polymarket US account still holds the position, and when the venue's own figure is different.
 - On Polymarket International, winning shares are turned back into cash while a squadron is deployed. With none deployed, redeem them on Polymarket.
 - If a market settles while an order in it is still `unknown`, DRADIS cannot tell whether that order filled. It closes the order as `unfilled`, and `detail` says to check your account.

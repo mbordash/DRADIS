@@ -25,6 +25,7 @@ import { type PnlRange, PNL_RANGES, PNL_RANGE_STORE_KEY, isPnlRange } from '@/li
 import { useShowSimulated } from '@/lib/simulated';
 import RangeControl from './RangeControl';
 import HoverTip from './HoverTip';
+import { sideColor } from '@/lib/side';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -540,10 +541,6 @@ function RtbModal({
   onConfirm: () => void;
   loading: boolean;
 }) {
-  function isLong(side: string) {
-    const s = side.toUpperCase();
-    return s === 'YES' || s === 'UP' || s === 'BUY';
-  }
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm">
       <div className="bg-[#13131f] border border-amber-500/30 rounded-lg shadow-2xl p-6 max-w-md w-full mx-4">
@@ -556,7 +553,7 @@ function RtbModal({
           <p><strong className="text-white">Market:</strong> {truncate(entry.market, 60)}</p>
           <p>
             <strong className="text-white">Side:</strong>{' '}
-            <span className={isLong(entry.side) ? 'text-green-400' : 'text-red-400'}>{entry.side}</span>
+            <span className={sideColor(entry.side)}>{entry.side}</span>
           </p>
           <p><strong className="text-white">Shares:</strong> {entry.shares.toFixed(2)}</p>
           <div className="bg-orange-500/10 border border-orange-500/30 rounded p-3 mt-3">
@@ -1165,7 +1162,6 @@ export default function TradelogPage({ availableAssets }: Props) {
               </thead>
               <tbody>
                 {filtered.map(e => {
-                  const isLong   = ['YES', 'UP', 'BUY'].includes(e.side.toUpperCase());
                   const sm       = STATUS_META[e.status];
                   const assetCls = ASSET_COLOR[(e.underlying ?? '').toLowerCase()] ?? 'bg-gray-500/10 text-gray-300 border-gray-500/20';
                   const isOpen   = e.status !== 'completed';
@@ -1236,7 +1232,7 @@ export default function TradelogPage({ availableAssets }: Props) {
                             <ul className="mt-1 space-y-0.5 text-[10px] text-gray-400">
                               {e.basket.legs.map((l, i) => (
                                 <li key={i}>
-                                  <span className={['YES', 'UP'].includes(l.side.toUpperCase()) ? 'text-green-400' : 'text-red-400'}>{l.side}</span>
+                                  <span className={sideColor(l.side)}>{l.side}</span>
                                   {' '}{l.shares} @ {l.entry.toFixed(4)}
                                   {' → '}{l.exit != null ? l.exit.toFixed(4) : l.closed ? 'unscored' : 'open'}
                                   {l.pnl != null && <span className={l.pnl >= 0 ? 'text-green-400' : 'text-red-400'}> {l.pnl >= 0 ? '+' : ''}{l.pnl.toFixed(4)}</span>}
@@ -1246,7 +1242,7 @@ export default function TradelogPage({ availableAssets }: Props) {
                             </ul>
                           </details>
                         ) : <>
-                        <span className={`mr-1.5 text-[10px] font-bold ${isLong ? 'text-green-400' : 'text-red-400'}`}>
+                        <span className={`mr-1.5 text-[10px] font-bold ${sideColor(e.side)}`}>
                           {e.side}
                         </span>
                         {/* Size rides with the price it was filled at — one

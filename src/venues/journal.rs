@@ -135,6 +135,26 @@ impl std::fmt::Display for CallersMarket {
 }
 impl std::error::Error for CallersMarket {}
 
+/// A buy refused because the operator's wallet has not granted the venue's
+/// contracts what the market needs [B188]. Nothing was sent.
+#[derive(Debug)]
+pub struct NotApproved {
+    /// Read, and missing; else the chain has not answered yet.
+    pub read: bool,
+}
+
+impl NotApproved {
+    fn reason(&self) -> &'static str {
+        if self.read { "buys on this market wait for your wallet's permission: Setup, Venue, Wallet Permissions" }
+        else { "buys on this market wait until your wallet's permissions can be read from Polygon: check the RPC" }
+    }
+}
+
+impl std::fmt::Display for NotApproved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "order not sent: {}", self.reason()) }
+}
+impl std::error::Error for NotApproved {}
+
 impl std::fmt::Display for NotRecorded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "order not sent: {}", self.0)
@@ -144,13 +164,15 @@ impl std::error::Error for NotRecorded {}
 
 /// A buy refused before it was sent, for no fault of the viper's.
 pub fn held_back(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<NotRecorded>().is_some() || e.downcast_ref::<CallersMarket>().is_some()
+    e.downcast_ref::<NotRecorded>().is_some() || e.downcast_ref::<CallersMarket>().is_some() || e.downcast_ref::<NotApproved>().is_some()
 }
 
 /// The line a viper's card shows for a buy refused here.
 pub fn card_reason(e: &anyhow::Error) -> &'static str {
     if e.downcast_ref::<CallersMarket>().is_some() {
         crate::external::STAYS_OUT
+    } else if let Some(n) = e.downcast_ref::<NotApproved>() {
+        n.reason()
     } else {
         "buys wait: the engine could not record the order in its database first"
     }

@@ -859,6 +859,41 @@ pub async fn resolution_for_token(
     TokenResolution::Resolved(px)
 }
 
+/// Minutes after the close before a payout between $0 and $1 is taken as
+/// final: such a price looks like a last trade, so Gamma gets time to pin it.
+const SPLIT_PAYOUT_AFTER_MINS: i64 = 10;
+
+/// What one share of `token_id` paid, from Gamma's answer to a `closed=true`
+/// query, which leaves out a market that is still open.
+///
+/// `closed` alone is not final (see [`resolution_for_token`]). A plain win or
+/// loss is; a price in between is once Gamma calls the market resolved:
+/// `umaResolutionStatus` on the first contract version, `resolutionStatus` on
+/// the second. Checked 2026-12-30 against the chain: all 57 such markets found
+/// pay exactly what Gamma shows.
+pub fn payout_from_gamma(data: &serde_json::Value, token_id: &str, now: DateTime<Utc>) -> anyhow::Result<crate::venues::core::Payout> {
+    use crate::venues::core::Payout;
+    use rust_decimal::Decimal;
+    let all = data.as_array().or_else(|| data.get("data")?.as_array()).ok_or_else(|| anyhow::anyhow!("Gamma's answer is not a market list"))?;
+    let Some(m) = all.first() else { return Ok(Payout::Open) };
+    let list = |k: &str| -> Option<Vec<String>> {
+        match m.get(k)? {
+            serde_json::Value::String(s) => serde_json::from_str(s).ok(),
+            v => serde_json::from_value(v.clone()).ok(),
+        }
+    };
+    let i = list("clobTokenIds").and_then(|t| t.iter().position(|t| t == token_id)).ok_or_else(|| anyhow::anyhow!("Gamma answered with another market"))?;
+    if m.get("closed").and_then(|v| v.as_bool()) != Some(true) { return Ok(Payout::Open); }
+    let prices = list("outcomePrices").and_then(|p| p.iter().map(|p| p.trim().parse::<Decimal>().ok()).collect::<Option<Vec<_>>>()).unwrap_or_default();
+    if prices.len() != 2 || prices.iter().any(|p| *p < Decimal::ZERO) || prices[0] + prices[1] != Decimal::ONE { return Ok(Payout::Over); }
+    let says = |k: &str| m.get(k).and_then(|x| x.as_str()) == Some("resolved");
+    let closed_for = m.get("closedTime").and_then(|t| t.as_str())
+        .and_then(|t| DateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S%.f%#z").or_else(|_| DateTime::parse_from_rfc3339(t)).ok())
+        .map(|t| now.signed_duration_since(t).num_minutes());
+    let settled = (says("umaResolutionStatus") || says("resolutionStatus")) && closed_for.is_some_and(|n| n >= SPLIT_PAYOUT_AFTER_MINS);
+    Ok(if prices[i].fract().is_zero() || settled { Payout::Paid(prices[i]) } else { Payout::Over })
+}
+
 /// The current Gamma mark for `token_id` on a market that is still trading.
 ///
 /// For the chain sweep's off-strategy exit booking: a position that left the
@@ -1587,5 +1622,39 @@ mod b170_title_tests {
             assert_eq!(crate::helpers::time::up_down_window_secs(&title), 3600, "{title}");
         }
         assert!(is_window_market("Bitcoin Up or Down - October 13, 8:00AM-12:00PM ET"), "the four-hour window keeps its class");
+    }
+}
+
+#[cfg(test)]
+mod payout_tests {
+    use super::payout_from_gamma;
+    use crate::venues::core::Payout::{self, *};
+    use rust_decimal_macros::dec;
+    use serde_json::json;
+
+    fn read(m: &serde_json::Value, token: &str) -> Payout { payout_from_gamma(m, token, "2026-12-30T15:20:00Z".parse().unwrap()).unwrap() }
+
+    /// Live shapes, 2026-12-30: a second-version market that ended at its last
+    /// fair price, and a first-version one that split.
+    #[test]
+    fn a_payout_is_final_when_gamma_says_resolved() {
+        let v2 = json!([{"closed": true, "resolutionStatus": "resolved", "closedTime": "2026-12-30 15:02:29.745742+00",
+            "clobTokenIds": "[\"11\", \"12\"]", "outcomePrices": "[\"0.6\", \"0.4\"]"}]);
+        assert_eq!((read(&v2, "11"), read(&v2, "12")), (Paid(dec!(0.6)), Paid(dec!(0.4))));
+        assert!(payout_from_gamma(&v2, "13", chrono::Utc::now()).is_err());
+        let v1 = json!([{"closed": true, "umaResolutionStatus": "resolved", "closedTime": "2026-12-18 20:24:58.34655+00",
+            "clobTokenIds": ["11", "12"], "outcomePrices": ["0.5", "0.5"]}]);
+        assert_eq!(read(&v1, "12"), Paid(dec!(0.5)));
+        for (k, x, want) in [("closed", json!(false), Open), ("umaResolutionStatus", json!("proposed"), Over), ("outcomePrices", json!(["0.5", "0.4"]), Over),
+                             ("closedTime", json!("2026-12-30 15:15:00+00"), Over), ("closedTime", json!("2026-12-30 15:05:00+00"), Paid(dec!(0.5))), ("closedTime", json!(null), Over)] {
+            let mut m = v1.clone();
+            m[0][k] = x;
+            assert_eq!(read(&m, "12"), want, "{k}");
+        }
+        let mut won = v1.clone();
+        (won[0]["umaResolutionStatus"], won[0]["outcomePrices"]) = (json!(null), json!(["0", "1"]));
+        assert_eq!((read(&won, "11"), read(&won, "12")), (Paid(dec!(0)), Paid(dec!(1))));
+        assert_eq!(read(&json!([]), "11"), Open);
+        assert!(payout_from_gamma(&json!({"error": "x"}), "11", chrono::Utc::now()).is_err(), "no answer is not an open market");
     }
 }

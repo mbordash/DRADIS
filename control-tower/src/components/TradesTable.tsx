@@ -18,6 +18,7 @@
 
 import type { TradeRow } from '@/lib/types';
 import HoverTip from './HoverTip';
+import { sideColor } from '@/lib/side';
 
 function pnlColor(pnl: string) {
   const n = parseFloat(pnl);
@@ -98,7 +99,7 @@ export default function TradesTable({ trades }: Props) {
                 <td className="px-3 py-2 text-gray-400 max-w-[160px]">
                   <TipCell full={t.market} maxChars={26} />
                 </td>
-                <td className={`px-3 py-2 font-semibold ${t.side === 'YES' ? 'text-green-400' : 'text-red-400'}`}>
+                <td className={`px-3 py-2 font-semibold ${sideColor(t.side)}`}>
                   {t.side}
                 </td>
                 <td className="px-3 py-2 text-gray-300">{parseFloat(t.entry_price).toFixed(4)}</td>

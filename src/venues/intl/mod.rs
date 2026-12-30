@@ -27,6 +27,7 @@
 pub mod canary;
 pub mod data_api;
 pub mod orders;
+pub mod protocol_v2;
 pub mod resting;
 pub mod watch;
 
@@ -54,7 +55,7 @@ use alloy::signers::Signer;
 
 use polymarket_client_sdk_v2::clob::{Client as ClobClient, Config};
 use polymarket_client_sdk_v2::clob::types::{Side as ClobSide, SignatureType};
-use polymarket_client_sdk_v2::clob::types::request::{BalanceAllowanceRequest, OrdersRequest};
+use polymarket_client_sdk_v2::clob::types::request::BalanceAllowanceRequest;
 use polymarket_client_sdk_v2::clob::types::AssetType;
 use polymarket_client_sdk_v2::auth::state::Authenticated;
 use polymarket_client_sdk_v2::auth::Normal;
@@ -204,6 +205,8 @@ pub struct IntlClobVenue {
     /// `positions()` and `open_orders()` can poll the CLOB for just those tokens —
     /// avoiding a full scan of every token ever traded. Cleared on market rotation.
     active_tokens: Arc<Mutex<HashSet<MarketId>>>,
+    /// The Polygon connection, once the engine has one [B188].
+    chain: Arc<std::sync::OnceLock<alloy::providers::DynProvider>>,
 }
 
 impl IntlClobVenue {
@@ -239,7 +242,7 @@ impl IntlClobVenue {
         let nonce = Arc::new(AtomicU64::new(initial_nonce));
 
         Ok(Self { clob, signer, nonce, http, safe_address, eoa_address,
-                   active_tokens: Arc::new(Mutex::new(HashSet::new())) })
+                   active_tokens: Arc::new(Mutex::new(HashSet::new())), chain: Default::default() })
     }
 
     // ── Accessors (raw infra for call sites not yet on the Execution trait) ──
@@ -272,6 +275,13 @@ impl IntlClobVenue {
     /// EOA (signer) address.
     pub fn eoa_address(&self) -> Address {
         self.eoa_address
+    }
+
+    /// Hand the venue the Polygon connection, and watch the wallet's
+    /// permissions through it from here on [B188].
+    pub async fn attach_chain(&self, chain: alloy::providers::DynProvider) {
+        let _ = self.chain.set(chain.clone());
+        protocol_v2::watch(chain, self.safe_address, self.clob.clone()).await;
     }
 
     // ── Token registry (shared OrderLifecycle support) ────────────────────────
@@ -448,9 +458,7 @@ impl Execution for IntlClobVenue {
                 Ok(t) => t,
                 Err(_) => continue,
             };
-            let mut req = BalanceAllowanceRequest::default();
-            req.asset_type = AssetType::Conditional;
-            req.token_id = Some(token_u256);
+            let req = crate::venues::intl::protocol_v2::balance_request(token_u256);
             match self.clob.balance_allowance(req).await {
                 Ok(resp) => {
                     let bal = Decimal::from_str(&resp.balance.to_string())
@@ -474,9 +482,7 @@ impl Execution for IntlClobVenue {
     /// the tokens a loop registered, which rotation clears, and drops
     /// holdings under the 5-share minimum.
     async fn token_balance(&self, market: &MarketId) -> Result<Decimal> {
-        let mut req = BalanceAllowanceRequest::default();
-        req.asset_type = AssetType::Conditional;
-        req.token_id = Some(u256_from_market_id(market)?);
+        let req = crate::venues::intl::protocol_v2::balance_request(u256_from_market_id(market)?);
         let resp = tokio::time::timeout(std::time::Duration::from_secs(10), self.clob.balance_allowance(req)).await
             .map_err(|_| anyhow::anyhow!("balance read for {market} timed out"))?
             .map_err(|e| anyhow::anyhow!("balance read for {market} failed: {e}"))?;
@@ -505,35 +511,25 @@ impl Execution for IntlClobVenue {
         // map it with remaining_qty = 1 (> 0) to satisfy `is_resting() && remaining > 0`.
         // The shared lifecycle uses this to extend the `resting_tokens` set — it does
         // not need accurate qty/price from the venue response, only market identity.
-        let tokens: Vec<MarketId> = self.active_tokens.lock().await.iter().cloned().collect();
-        let mut result = Vec::new();
-        for token in tokens {
-            let token_u256 = match u256_from_market_id(&token) {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-            let req = OrdersRequest::builder().asset_id(token_u256).build();
-            match self.clob.orders(&req, None).await {
-                Ok(page) => {
-                    for o in page.data {
-                        result.push(OpenOrder {
-                            order_id: OrderId(o.id),
-                            market: token.clone(),
-                            side: Side::Buy,           // intl lifecycle only tracks GTC buy bids
-                            price: Decimal::ZERO,      // not consumed by lifecycle reconcile
-                            original_qty: Decimal::ONE, // CLOB only lists resting orders → qty > 0
-                            filled_qty: Decimal::ZERO,
-                            tif: TimeInForce::Gtc,
-                            pair_market: None,          // pair linkage kept in TrackedLeg
-                            client_ref: None, created_at: None,
-                            own_key: Some(o.owner == self.clob.credentials().key()),
-                        });
-                    }
-                }
-                Err(_) => continue,
-            }
-        }
-        Ok(result)
+        // The whole list, filtered here: the CLOB's filter by token wants the
+        // market named as well.
+        let tokens = self.active_tokens.lock().await.clone();
+        let key = self.clob.credentials().key();
+        Ok(resting::list(&self.clob, None).await?.into_iter().filter_map(|o| {
+            let market = market_id_from_u256(o.asset_id);
+            tokens.contains(&market).then(|| OpenOrder {
+                order_id: OrderId(o.id),
+                market,
+                side: Side::Buy,           // intl lifecycle only tracks GTC buy bids
+                price: Decimal::ZERO,      // not consumed by lifecycle reconcile
+                original_qty: Decimal::ONE, // CLOB only lists resting orders → qty > 0
+                filled_qty: Decimal::ZERO,
+                tif: TimeInForce::Gtc,
+                pair_market: None,          // pair linkage kept in TrackedLeg
+                client_ref: None, created_at: None,
+                own_key: Some(o.owner == key),
+            })
+        }).collect())
     }
 
     async fn account_orders(&self) -> Result<Vec<OpenOrder>> {
@@ -587,8 +583,8 @@ impl Execution for IntlClobVenue {
 
     /// The market's tokens, question and close, from Gamma.
     ///
-    /// A binary market here really is a yes/no question, so `leg_labels` is
-    /// `None`. `market` is the condition id, which is how this venue names a
+    /// `leg_labels` is Gamma's own pair of outcome names, unless they are Yes
+    /// and No. `market` is the condition id, which is how this venue names a
     /// market everywhere outside `src/venues/`.
     async fn market_facts(&self, market: &MarketId) -> Result<Option<MarketFacts>> {
         let Some(info) =
@@ -602,7 +598,7 @@ impl Execution for IntlClobVenue {
             criteria: info.description,
             yes_token: MarketId::new(info.yes_token),
             no_token: MarketId::new(info.no_token),
-            leg_labels: None,
+            leg_labels: info.outcomes,
             close_time: info.close_time,
             accepting_orders: info.accepting_orders,
         }))
@@ -674,6 +670,22 @@ impl Execution for IntlClobVenue {
     /// sweep trusts: `Unknown` while UMA is pending or the price is indecisive.
     async fn resolution(&self, leg: &MarketId) -> Result<crate::venues::core::TokenResolution> {
         Ok(crate::helpers::market::resolution_for_token(self.shared_http(), leg.as_str()).await)
+    }
+
+    async fn approvals(&self) -> Result<Option<crate::venues::core::WalletApprovals>> { Ok(Some(protocol_v2::approvals())) }
+
+    fn may_buy(&self, leg: &MarketId) -> Result<()> { protocol_v2::may_buy(u256_from_market_id(leg)?) }
+
+    async fn grant_approvals(&self) -> Result<()> {
+        let chain = self.chain.get().context("the Polygon connection is not up yet")?.clone();
+        protocol_v2::grant(chain, self.safe_address, self.eoa_address, self.clob.clone())
+    }
+
+    async fn payout(&self, leg: &MarketId) -> Result<crate::venues::core::Payout> {
+        let url = crate::helpers::time::gamma_uncached(
+            format!("https://gamma-api.polymarket.com/markets?clob_token_ids={}&closed=true", leg.as_str()), chrono::Utc::now());
+        let v: serde_json::Value = self.shared_http().get(&url).send().await?.error_for_status()?.json().await?;
+        crate::helpers::market::payout_from_gamma(&v, leg.as_str(), chrono::Utc::now())
     }
 }
 
