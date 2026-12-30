@@ -700,6 +700,16 @@ export interface LlmAdvisorHealth {
   restart_required: boolean;
 }
 
+/** Orders on the account that are not DRADIS's, as last seen at startup. */
+export interface OtherOrders {
+  count: number;
+  /** At most ten. */
+  markets: string[];
+  at: string;
+  /** False: the order records could not be read, so some may be DRADIS's. */
+  checked: boolean;
+}
+
 /** Response from GET /api/status — maps strategy key to active market name. */
 export interface StatusResponse {
   strategy_markets: Record<string, string>;
@@ -726,6 +736,9 @@ export interface StatusResponse {
    *  one row per guard scope. Empty or absent (engines before 2.2.1) is the
    *  trading case. */
   trading_halts?: DrawdownHalt[];
+  /** [E147] Resting orders the last start left alone because DRADIS did not
+   *  place them. Absent when there were none, and on older engines. */
+  other_orders?: OtherOrders;
   /** [E130] The book tape: what it has recorded since the engine started and
    *  its disk use. Absent on older engines. */
   book_tape?: BookTapeStats;

@@ -41,7 +41,6 @@ use tracing::{debug, info, warn};
 use polymarket_client_sdk_v2::clob::Client as ClobClient;
 use polymarket_client_sdk_v2::auth::state::Authenticated;
 use polymarket_client_sdk_v2::auth::Normal;
-use polymarket_client_sdk_v2::clob::types::request::OrdersRequest;
 // Data API v2 (v1 retired 2026-11-02; the SDK's data client still calls v1).
 use crate::venues::intl::data_api;
 
@@ -538,21 +537,16 @@ pub async fn reconcile_orphaned_positions(
         // Hard 10s timeouts on both CLOB calls — same fix as the 2026-05-01 overnight freeze
         // (status_ticker arm). Without these, a TCP-level CLOB API stall inside the
         // cleanup_ticker select! arm blocks the ENTIRE event loop indefinitely.
-        let req = OrdersRequest::builder().asset_id(token_u256).build();
-        match tokio_timeout(std::time::Duration::from_secs(10), clob_client.orders(&req, None)).await {
-            Ok(Ok(page)) => {
-                let ids: Vec<String> = page.data.into_iter().map(|o| o.id).collect();
+        // [E147] Only the orders DRADIS placed.
+        match crate::venues::intl::resting::list(clob_client, Some(token_u256)).await {
+            Ok(open) => {
+                let ids: Vec<String> = crate::venues::intl::resting::ours(clob_client, open).await.0.into_iter().map(|o| o.id).collect();
                 if !ids.is_empty() {
-                    let id_refs: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
-                    warn!(" Cancelling {} resting order(s) for orphaned token {}", id_refs.len(), token_id);
-                    match tokio_timeout(std::time::Duration::from_secs(10), clob_client.cancel_orders(&id_refs)).await {
-                        Ok(_) => {}
-                        Err(_) => warn!("⚠️ Orphan cleanup: cancel_orders timed out (10s) for token {} — skipping cancel", token_id),
-                    }
+                    warn!(" Canceling {} resting order(s) for orphaned token {}", ids.len(), token_id);
+                    let _ = crate::venues::intl::resting::cancel(clob_client, &ids).await;
                 }
             }
-            Ok(Err(e)) => warn!("⚠️ Orphan cleanup: orders() error for token {}: {}", token_id, e),
-            Err(_) => warn!("⚠️ Orphan cleanup: orders() timed out (10s) for token {} — skipping cancel", token_id),
+            Err(e) => warn!("⚠️ Orphan cleanup: {e:#} for token {} — skipping cancel", token_id),
         }
 
         pos_map.remove(&key);
@@ -716,6 +710,16 @@ fn resolution_http() -> &'static reqwest::Client {
 /// we must use `p.asset.to_string()` — NOT `format!("{:#x}", p.asset)` — when
 /// building the live-ID set; the hex format would never match and would cause
 /// every valid DB row to be wrongly purged on every tick.
+async fn engine_holdings(token: &str) -> anyhow::Result<Vec<db::EngineHolding>> {
+    let client = crate::venues::intl::resting::client().ok_or_else(|| anyhow::anyhow!("not connected"))?;
+    crate::helpers::balance::engine_holdings(client, token).await
+}
+
+async fn quote_is_over(squadron: &str, strategy: &str, token: &str) -> bool {
+    let Some(client) = crate::venues::intl::resting::client() else { return false };
+    crate::helpers::balance::filled_on_last_order(client, squadron, strategy, &crate::venues::core::MarketId::new(token), None).await.is_some()
+}
+
 pub async fn sync_open_positions_with_chain(safe_address: Address) {
     crate::helpers::watchdog::enter(crate::helpers::watchdog::Phase::ChainSync);
     // Collect all per-asset pools.  The Data API returns wallet-wide positions
@@ -910,7 +914,7 @@ pub async fn sync_open_positions_with_chain(safe_address: Address) {
                     // the booking is at a real mark rather than labeled unknown.
                     R::NotClosed => {
                         if let Some(px) = crate::helpers::market::open_market_mark_for_token(resolution_http(), &token).await {
-                            db::update_position_current_price(&pool, &token, px).await;
+                            db::refresh_position_mark(&pool, &token, px).await;
                             info!("🧾 Off-strategy exit detected [{}]: market still open, sourced mark ${:.4} for the booking",
                                   &token[..token.len().min(12)], px);
                         }
@@ -973,12 +977,20 @@ pub async fn sync_open_positions_with_chain(safe_address: Address) {
                                so this is the Data API's pre-sale balance, not a position",
                             asset.to_uppercase(), &token_str[..token_str.len().min(20)], pos.size,
                             db::CHAIN_ADOPT_EXIT_GRACE_SECS);
-                    } else if db::adopt_chain_position(&pool, token_str, &pos.title, side, pos.avg_price, pos.size, Some(pos.cur_price)).await {
+                    } else {
+                    // [B186] Whose it is comes from the engine's orders; unreadable,
+                    // it waits for the next pass.
+                    let holdings = match engine_holdings(token_str).await {
+                        Ok(h) => h,
+                        Err(e) => { warn!("⚠️ Chain-sync [{}]: cannot tell who bought token {} ({e:#}) — not adopted this pass", asset.to_uppercase(), &token_str[..token_str.len().min(20)]); continue; }
+                    };
+                    if db::adopt_chain_position(&pool, token_str, &pos.title, side, pos.avg_price, pos.size, Some(pos.cur_price), holdings.first()).await {
                         total_adopted += 1;
                         info!(" Chain-sync [{}]: re-adopted on-chain position — token {} | {} shares @ ${:.4} cur=${:.4} | \"{}\"",
                             asset.to_uppercase(),
                             &token_str[..token_str.len().min(20)],
                             pos.size, pos.avg_price, pos.cur_price, pos.title);
+                    }
                     }
                 } else {
                     // Row exists — UPDATE shares and avg_price if the on-chain value differs.
@@ -1001,59 +1013,33 @@ pub async fn sync_open_positions_with_chain(safe_address: Address) {
                     // $0.0219, and settlement reads this row, so about $1.80 of a $6.09
                     // loss was booked against a conviction that never bought those
                     // shares.
-                    let row: Option<(String, Option<String>, Option<i64>)> = sqlx::query_as(
-                        "SELECT shares, entry_price, engine_attributed FROM open_positions WHERE token_id = ? LIMIT 1"
-                    )
-                    .bind(token_str)
-                    .fetch_optional(&pool)
-                    .await
-                    .unwrap_or(None);
-
-                    if let Some((db_shares_str, db_entry_price, engine_attributed)) = row {
-                        let db_shares_val = db_shares_str.parse::<Decimal>().unwrap_or(Decimal::ZERO);
-                        let is_engine = engine_attributed.unwrap_or(0) == 1;
-                        let decision = chain_correction_for(
-                            is_engine, db_shares_val, pos.size, Decimal::new(1, 3),
-                        );
-
-                        // An engine-written row whose chain balance GREW holds shares
-                        // this strategy did not buy. Crediting them changes its P&L, its
-                        // calibration record, and — because an exit sells the row's size
-                        // — what its next sale liquidates. Refuse, and say so: the
-                        // silence is what made 2026-10-03 unexplainable afterwards.
-                        if decision == ChainCorrection::RefuseUpward {
-                            warn!(
-                                "⚠️ Chain-sync [{}]: NOT correcting upward — token {} holds {} on chain \
-                                 vs {} attributed for \"{}\". The extra {} share(s) did not come from this \
-                                 strategy's fills, so crediting them would misattribute P&L and let an \
-                                 exit sell them. Check the wallet for an unattributed purchase.",
-                                asset.to_uppercase(),
-                                &token_str[..token_str.len().min(20)],
-                                pos.size, db_shares_val, pos.title, pos.size - db_shares_val,
-                            );
-                        } else if decision != ChainCorrection::Leave {
-                            // Keep the entry price the fill established on an engine row;
-                            // only a row adopted from chain has no better cost basis than
-                            // the wallet average.
-                            let price_to_write = if decision == ChainCorrection::SharesAndPrice {
-                                pos.avg_price
-                            } else {
-                                db_entry_price
-                                    .as_deref()
-                                    .and_then(|p| p.parse::<Decimal>().ok())
-                                    .filter(|p| *p > Decimal::ZERO)
-                                    .unwrap_or(pos.avg_price)
-                            };
-                            db::update_position_from_chain(&pool, token_str, pos.size, price_to_write, Some(pos.cur_price)).await;
-                            total_updated_shares += 1;
-                            info!(" Chain-sync [{}]: corrected shares — token {} | {} → {} shares | \"{}\"",
-                                asset.to_uppercase(),
-                                &token_str[..token_str.len().min(20)],
-                                db_shares_val, pos.size, pos.title);
-                        } else {
-                            // Shares unchanged — still refresh current_price so mark-to-market stays live.
-                            db::update_position_current_price(&pool, token_str, pos.cur_price).await;
+                    // Only its own order says whether a quote filled. First, so
+                    // the operator's row is not sized over it.
+                    if db::engine_rows(token_str).await.is_ok_and(|r| r.iter().any(|h| h.pending)) {
+                        match engine_holdings(token_str).await {
+                            Ok(all) => for h in all.iter().filter(|h| h.pending) {
+                                // At its final size, so not while it can still fill.
+                                if !quote_is_over(&h.squadron_id, &h.strategy, token_str).await { continue; }
+                                db::confirm_engine_row(&h.squadron_id, &h.strategy, token_str, h.shares.min(pos.size)).await;
+                            },
+                            Err(e) => warn!("⚠️ Chain-sync [{}]: quotes on token {} wait to be confirmed ({e:#})", asset.to_uppercase(), &token_str[..token_str.len().min(20)]),
                         }
+                    }
+                    // Another viper's row, or the operator's, may sit on the same
+                    // token, so each row is judged by itself [B186].
+                    match db::sync_rows_with_wallet(&pool, token_str, pos.size, pos.avg_price, Some(pos.cur_price), Decimal::new(1, 3)).await {
+                        Ok(r) => {
+                            if r.corrected > 0 {
+                                total_updated_shares += r.corrected;
+                                info!(" Chain-sync [{}]: corrected {} row(s) to the wallet's {} — token {} | \"{}\"",
+                                    asset.to_uppercase(), r.corrected, pos.size, &token_str[..token_str.len().min(20)], pos.title);
+                            }
+                            if r.unclaimed >= crate::config::MIN_ORDER_SHARES {
+                                warn!("⚠️ Chain-sync [{}]: the wallet holds {} more of token {} than DRADIS bought for \"{}\" — left to you, no viper manages or sells them",
+                                    asset.to_uppercase(), r.unclaimed, &token_str[..token_str.len().min(20)], pos.title);
+                            }
+                        }
+                        Err(e) => warn!("⚠️ Chain-sync [{}]: rows on token {} not readable: {e}", asset.to_uppercase(), &token_str[..token_str.len().min(20)]),
                     }
                 }
             }

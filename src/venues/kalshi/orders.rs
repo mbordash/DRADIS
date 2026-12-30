@@ -656,6 +656,7 @@ impl Execution for KalshiVenue {
                     _ => TimeInForce::Gtc,
                 },
                 pair_market: None,
+                client_ref: Some(o.client_order_id), created_at: None, own_key: None,
             });
         }
         Ok(out)

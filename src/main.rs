@@ -116,12 +116,6 @@ fn print_banner() {
 
 // V2 CTF Exchange contracts are defined in squadron/patrol_tasks.rs (used by peripheral tasks)
 
-// Constants for cancel_all_orders retry logic (intl self-custody startup only).
-#[cfg(feature = "intl_clob")]
-const MAX_CANCEL_RETRIES: u32 = 5;
-#[cfg(feature = "intl_clob")]
-const BASE_CANCEL_RETRY_DELAY_MS: u64 = 200; // Start with 200ms
-
 /// Supervise a long-lived feed task so it can never silently flatline.
 ///
 /// The raptor feeds (Price, Funding, Derivatives, …) were previously fire-and-forget
@@ -961,6 +955,7 @@ async fn run() -> Result<()> {
     let eoa_address    = venue.eoa_address();
     let safe_address   = venue.safe_address();
     let trading_client = Arc::clone(venue.trading_client());
+    dradis::venues::intl::resting::register(&trading_client);
     let nonce_manager  = Arc::clone(venue.nonce_manager());
 
     let wallet_provider = ProviderBuilder::new()
@@ -1036,21 +1031,8 @@ async fn run() -> Result<()> {
     if dradis::helpers::dynamic_config::ghosting_now() {
         dradis::helpers::balance::report_resting_orders_while_simulating(trading_client.as_ref()).await;
     } else {
-        info!(" Cancelling any leftover open orders from previous session...");
-        for i in 0..MAX_CANCEL_RETRIES {
-            let delay = BASE_CANCEL_RETRY_DELAY_MS * (1 << i);
-            match tokio::time::timeout(Duration::from_secs(8), trading_client.as_ref().cancel_all_orders()).await {
-                Ok(Ok(_)) => { info!("✅ Startup cancel complete (attempt {}).", i + 1); break; }
-                Ok(Err(e)) => {
-                    warn!("⚠️ Startup cancel failed (attempt {}/{}): {}", i + 1, MAX_CANCEL_RETRIES, e);
-                    if i < MAX_CANCEL_RETRIES - 1 { tokio::time::sleep(Duration::from_millis(delay)).await; }
-                }
-                Err(_) => {
-                    warn!("⚠️ Startup cancel timed out (attempt {}/{})", i + 1, MAX_CANCEL_RETRIES);
-                    if i < MAX_CANCEL_RETRIES - 1 { tokio::time::sleep(Duration::from_millis(delay)).await; }
-                }
-            }
-        }
+        // [E147] Only DRADIS's own. Before the journal is loaded, which prunes it.
+        dradis::venues::cancel_leftover_orders_at_startup(venue.as_ref(), false).await;
     }
 
     // [B184] Orders the last run left unsettled, before anything trades.
@@ -1070,7 +1052,7 @@ async fn run() -> Result<()> {
                 // Ghost-gated at FIRE time, not registration time — the mode
                 // can flip during the session, and what matters is whether the
                 // engine is simulating at the moment SIGTERM arrives.
-                if !dradis::squadron::cancel_all_orders_unless_simulating(client.as_ref()).await {
+                if !dradis::squadron::cancel_our_orders_unless_simulating(client.as_ref()).await {
                     error!("❌ Shutdown: failed to cancel all resting orders — they may remain open on the book.");
                 }
             })

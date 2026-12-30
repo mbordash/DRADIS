@@ -1132,6 +1132,9 @@ impl Execution for UsRetailVenue {
                 filled_qty: Decimal::try_from(o.cum_quantity).unwrap_or(Decimal::ZERO),
                 tif,
                 pair_market: None,
+                client_ref: None,
+                created_at: o.create_time.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.with_timezone(&chrono::Utc)),
+                own_key: None,
             });
         }
         Ok(out)

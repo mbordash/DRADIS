@@ -2850,7 +2850,8 @@ async fn dispatch_signal(
             // The account scan catches a quote placed before a restart. An
             // order this engine tracks is a live quote (another viper's, or
             // this one's that the venue just refused to cancel) and is left alone.
-            let open = venue.open_orders().await.unwrap_or_default();
+            // [E147] An order DRADIS did not place is the operator's.
+            let open = crate::venues::ownership::split(venue.open_orders().await.unwrap_or_default()).await.ours;
             for tok in tokens {
                 for ord in open.iter().filter(|o| &o.market == tok) {
                     if lifecycle.tracked_owner(&ord.order_id).await.is_some() { continue; }

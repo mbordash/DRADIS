@@ -3439,7 +3439,7 @@ pub async fn lookup_entry_side_db(pool: &SqlitePool, token_id_str: &str) -> Opti
 /// This is the MOST AUTHORITATIVE source for restart reconciliation:
 ///   - Written at position entry time with the exact strategy that owns the position.
 ///   - NOT contaminated by prior-session trades on the same token by a different strategy.
-///   - Must be checked BEFORE the `entries` table in `lookup_entry_from_csv` to prevent
+///   - Must be checked BEFORE the `entries` table by its callers to prevent
 ///     cross-strategy misattribution (e.g. GboostStrategy's newer entry overriding an
 ///     existing ArbitrageStrategy arb pair's NO leg).
 ///
@@ -5296,7 +5296,8 @@ pub async fn record_adopted_position(
     ).await;
 }
 
-/// How many shares of a token are provably attributed to OTHER strategies.
+/// How many shares of a token are provably NOT this strategy's: another's own
+/// fills, and holdings adopted from the wallet as the operator's [B186].
 ///
 /// The wallet holds everything at once, so a path that can only read a wallet
 /// balance cannot tell its own fill from someone else's position. What it CAN do
@@ -5306,14 +5307,14 @@ pub async fn record_adopted_position(
 ///
 /// This is the general form of the 2026-10-03 lesson — a wallet total is not a
 /// position, and the difference belongs to whoever filled it.
-pub async fn attributed_shares_other_strategies(
+pub async fn shares_not_this_vipers(
     pool: &SqlitePool,
     token_id: &str,
     excluding_strategy: &str,
 ) -> Decimal {
     let rows: Vec<(String,)> = sqlx::query_as(
         "SELECT shares FROM open_positions
-          WHERE token_id = ? AND strategy != ? AND engine_attributed = 1 AND ghost_mode = 0"
+          WHERE token_id = ? AND strategy != ? AND ghost_mode = 0"
     )
     .bind(token_id)
     .bind(excluding_strategy)
@@ -5325,41 +5326,135 @@ pub async fn attributed_shares_other_strategies(
         .sum()
 }
 
-/// The share count the engine attributed to this strategy for a token, and the
-/// wallet holding that predated it, from whichever shard holds the row.
-///
-/// `None` when no engine-attributed row exists, which is the honest answer for a
-/// position that was adopted from chain rather than filled by the engine: there
-/// is no attribution to report and the caller must fall back to the wallet.
-///
-/// Searches every shard the way `lookup_entry_from_csv` does, because a caller
-/// in the reconciliation path does not know which asset owns the token.
-pub async fn attributed_shares_for_token(
-    strategy: &str,
-    token_id: &str,
-) -> Option<(Decimal, Decimal)> {
-    for asset in available_assets() {
-        let Some(pool) = pool_for(&asset) else { continue };
-        let row: Option<(String, Option<String>)> = sqlx::query_as(
-            "SELECT shares, baseline_shares FROM open_positions
-              WHERE strategy = ? AND token_id = ? AND engine_attributed = 1
-              LIMIT 1"
-        )
-        .bind(strategy)
-        .bind(token_id)
-        .fetch_optional(&pool)
-        .await
-        .unwrap_or(None);
-        if let Some((shares, baseline)) = row {
-            let sh = shares.parse::<Decimal>().ok()?;
-            let base = baseline
-                .as_deref()
-                .and_then(|b| b.parse::<Decimal>().ok())
-                .unwrap_or(Decimal::ZERO);
-            return Some((sh, base));
+/// [B186] What the engine's own records say it still holds of a token.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineHolding {
+    pub squadron_id: String,
+    pub strategy: String,
+    pub entry_price: Decimal,
+    pub shares: Decimal,
+    /// The row is a quote whose fill was never confirmed.
+    pub pending: bool,
+}
+
+/// [B186] The engine's own live rows on a token, latest first, from every
+/// database. A row's size is a fill's only when it is not `pending`.
+pub async fn engine_rows(token_id: &str) -> Result<Vec<EngineHolding>, sqlx::Error> {
+    let mut out = Vec::new();
+    for pool in all_pools() { out.extend(engine_rows_in(&pool, token_id).await?); }
+    Ok(out)
+}
+
+async fn engine_rows_in(pool: &SqlitePool, token_id: &str) -> Result<Vec<EngineHolding>, sqlx::Error> {
+    let rows: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT COALESCE(squadron_id, ''), strategy, entry_price, shares, status FROM open_positions
+          WHERE token_id = ? AND engine_attributed = 1 AND ghost_mode = 0 AND strategy != '' ORDER BY ts DESC"
+    ).bind(token_id).fetch_all(pool).await?;
+    Ok(rows.into_iter().map(|(squadron_id, strategy, entry, shares, status)| EngineHolding {
+        squadron_id, strategy,
+        entry_price: entry.parse().unwrap_or(Decimal::ZERO),
+        shares: shares.parse().unwrap_or(Decimal::ZERO),
+        pending: status.as_deref() == Some("pending"),
+    }).collect())
+}
+
+/// [B186] What the engine holds of a token: its confirmed rows, then what its
+/// orders bought beyond them. A pending row takes its own viper's count.
+pub fn merge_holdings(rows: Vec<EngineHolding>, bought: Vec<crate::venues::ownership::Bought>) -> Vec<EngineHolding> {
+    let same = |h: &EngineHolding, b: &crate::venues::ownership::Bought| h.strategy == b.strategy && (h.squadron_id == b.squadron || h.squadron_id.is_empty());
+    let (pending, mut out): (Vec<_>, Vec<_>) = rows.into_iter().partition(|h| h.pending);
+    for b in bought.into_iter().filter(|b| b.shares >= config::MIN_ORDER_SHARES) {
+        if out.iter().any(|h| same(h, &b)) { continue; }
+        out.push(match pending.iter().find(|h| same(h, &b)) {
+            Some(h) => EngineHolding { shares: b.shares, ..h.clone() },
+            None => EngineHolding { squadron_id: b.squadron, strategy: b.strategy, entry_price: b.price, shares: b.shares, pending: false },
+        });
+    }
+    out
+}
+
+/// [B186] Its order's count confirms a pending row the engine wrote.
+pub async fn confirm_engine_row(squadron_id: &str, strategy: &str, token_id: &str, shares: Decimal) {
+    for pool in all_pools() { confirm_engine_row_in(&pool, squadron_id, strategy, token_id, shares).await; }
+}
+
+async fn confirm_engine_row_in(pool: &SqlitePool, squadron_id: &str, strategy: &str, token_id: &str, shares: Decimal) {
+    if let Err(e) = sqlx::query(
+        "UPDATE open_positions SET status = 'confirmed', shares = ?
+          WHERE COALESCE(squadron_id, '') = ? AND strategy = ? AND token_id = ? AND ghost_mode = 0 AND engine_attributed = 1 AND status = 'pending'"
+    ).bind(shares.to_string()).bind(squadron_id).bind(strategy).bind(token_id).execute(pool).await {
+        error!("❌ DB confirm_engine_row failed for {token_id}: {e}");
+    }
+}
+
+#[cfg(feature = "intl_clob")]
+/// What is left of a wallet balance once the engine's own confirmed rows are
+/// taken out: the size of a row adopted from the wallet.
+async fn wallet_less_engine(pool: &SqlitePool, token_id: &str, wallet: Decimal) -> Result<Decimal, sqlx::Error> {
+    let own: Vec<String> = sqlx::query_scalar(
+        "SELECT shares FROM open_positions
+          WHERE token_id = ? AND engine_attributed = 1 AND ghost_mode = 0 AND COALESCE(status, 'confirmed') != 'pending'"
+    ).bind(token_id).fetch_all(pool).await?;
+    Ok((wallet - own.iter().filter_map(|s| s.parse::<Decimal>().ok()).sum::<Decimal>()).max(Decimal::ZERO))
+}
+
+#[cfg(feature = "intl_clob")]
+/// What one wallet reading did to the rows on a token.
+#[derive(Debug, Default, PartialEq)]
+pub struct WalletSync {
+    pub corrected: usize,
+    /// An engine row is smaller than the wallet and nothing else claims the rest.
+    pub unclaimed: Decimal,
+}
+
+#[cfg(feature = "intl_clob")]
+/// [B186] Bring the rows on a token in line with the wallet, each by its own
+/// rule: a pending quote is left to its order, a row the engine filled only
+/// shrinks, and a row adopted from the wallet takes what the engine's leave.
+/// A wallet price is a mark for them all, but no evidence of a fill.
+pub async fn sync_rows_with_wallet(
+    pool: &SqlitePool, token_id: &str, wallet: Decimal, avg_price: Decimal, mark: Option<Decimal>, tolerance: Decimal,
+) -> Result<WalletSync, sqlx::Error> {
+    use crate::tasks::cleanup::{chain_correction_for, ChainCorrection as C};
+    let rows: Vec<(i64, String, String, String, i64, Option<String>)> = sqlx::query_as(
+        "SELECT id, strategy, shares, entry_price, engine_attributed, status FROM open_positions WHERE token_id = ? AND ghost_mode = 0"
+    ).bind(token_id).fetch_all(pool).await?;
+    let mut out = WalletSync::default();
+    let adopted = rows.iter().any(|r| r.4 != 1);
+    let quoting = rows.iter().any(|r| r.4 == 1 && r.5.as_deref() == Some("pending"));
+    let rest = wallet_less_engine(pool, token_id, wallet).await?;
+    for (id, strategy, shares, entry, engine, status) in rows {
+        let engine = engine == 1;
+        if engine && status.as_deref() == Some("pending") { continue; }
+        let held: Decimal = shares.parse().unwrap_or(Decimal::ZERO);
+        let target = if engine { wallet } else { rest };
+        if !engine && target < config::MIN_ORDER_SHARES && wallet >= config::MIN_ORDER_SHARES {
+            // Every share left is the engine's own.
+            sqlx::query("DELETE FROM open_positions WHERE id = ?").bind(id).execute(pool).await?;
+            out.corrected += 1;
+            continue;
+        }
+        // More shares while a quote is unconfirmed may be that quote's fill.
+        if !engine && quoting && target > held { continue; }
+        match chain_correction_for(engine, held, target, tolerance) {
+            C::Leave => {}
+            C::RefuseUpward => { if !adopted { out.unclaimed = rest; } }
+            decision => {
+                let recorded = entry.parse::<Decimal>().ok().filter(|p| *p > Decimal::ZERO);
+                let price = if decision == C::SharesAndPrice { avg_price } else { recorded.unwrap_or(avg_price) };
+                update_position_from_chain(pool, &strategy, token_id, target, price, mark).await;
+                out.corrected += 1;
+            }
         }
     }
-    None
+    if let Some(px) = mark {
+        sqlx::query("UPDATE open_positions SET current_price = ?, price_updated_at = ? WHERE token_id = ? AND ghost_mode = 0")
+            .bind(px.to_string()).bind(Utc::now().to_rfc3339()).bind(token_id).execute(pool).await?;
+        // A row written before `engine_attributed` has no order to confirm it.
+        sqlx::query("UPDATE open_positions SET status = 'confirmed' WHERE token_id = ? AND ghost_mode = 0 AND engine_attributed = 0 AND status = 'pending'")
+            .bind(token_id).execute(pool).await?;
+    }
+    Ok(out)
 }
 
 /// Write the share count the engine attributed to this strategy's own fill, and
@@ -5835,11 +5930,14 @@ const RECENT_EXIT_COVER_SECS: i64 = 900;
 /// the operator then sells that by hand, |3.00 - 2.06| = 0.94 would have read
 /// as dust and a real sale would have left the ledger. The 2026-09-13 case is
 /// untouched by design: there the engine had booked nothing to cover it.
+///
+/// An adopted row is nobody's, so any viper's exit covers it: a wallet listing
+/// that lags the sale is adopted that way [B186].
 pub async fn recent_exit_covers(pool: &SqlitePool, strategy: &str, market: &str, side: &str, qty: Decimal) -> bool {
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT shares FROM trades
-          WHERE strategy = ? AND market = ? AND side = ? AND ghost = 0
-            AND julianday(replace(substr(ts, 1, 19), 'T', ' ')) >= julianday('now', ?)"
+          WHERE (strategy = ?1 OR ?1 = 'ChainAdopted') AND market = ?2 AND side = ?3 AND ghost = 0
+            AND julianday(replace(substr(ts, 1, 19), 'T', ' ')) >= julianday('now', ?4)"
     )
     .bind(strategy).bind(market).bind(side)
     .bind(format!("-{RECENT_EXIT_COVER_SECS} seconds"))
@@ -8678,6 +8776,8 @@ async fn book_venue_netted_pairs(
 /// Also stamps `chain_adopted = 1` so the UI shows the chain badge.
 pub async fn update_position_from_chain(
     pool: &SqlitePool,
+    // Whose row: another viper's on the same token is not touched.
+    strategy: &str,
     token_id: &str,
     shares: rust_decimal::Decimal,
     avg_price: rust_decimal::Decimal,
@@ -8714,10 +8814,11 @@ pub async fn update_position_from_chain(
                 SET settled_shares = CASE
                     WHEN settled_shares IS NULL OR CAST(shares AS REAL) >= ? THEN shares
                     ELSE settled_shares END
-              WHERE token_id = ? AND CAST(shares AS REAL) > 0"
+              WHERE token_id = ? AND strategy = ? AND ghost_mode = 0 AND CAST(shares AS REAL) > 0"
         )
         .bind(config::MIN_ORDER_SHARES.to_string())
         .bind(token_id)
+        .bind(strategy)
         .execute(pool)
         .await
         {
@@ -8735,7 +8836,7 @@ pub async fn update_position_from_chain(
     // sale-sized position; a write to dust or zero keeps it whole for the booking.
     let result = if avg_price > rust_decimal::Decimal::ZERO {
         sqlx::query(
-            "UPDATE open_positions SET entry_fee = CASE WHEN CAST(? AS REAL) < ? THEN entry_fee ELSE CAST(COALESCE(entry_fee,'0') AS REAL) * (CAST(? AS REAL) / NULLIF(CAST(shares AS REAL),0)) END, shares = ?, entry_price = ?, chain_adopted = 1, current_price = COALESCE(?, current_price), price_updated_at = CASE WHEN ? IS NULL THEN price_updated_at ELSE ? END WHERE token_id = ?"
+            "UPDATE open_positions SET entry_fee = CASE WHEN CAST(? AS REAL) < ? THEN entry_fee ELSE CAST(COALESCE(entry_fee,'0') AS REAL) * (CAST(? AS REAL) / NULLIF(CAST(shares AS REAL),0)) END, shares = ?, entry_price = ?, chain_adopted = 1, current_price = COALESCE(?, current_price), price_updated_at = CASE WHEN ? IS NULL THEN price_updated_at ELSE ? END WHERE token_id = ? AND strategy = ? AND ghost_mode = 0"
         )
         .bind(shares.to_string())
         .bind(config::MIN_ORDER_SHARES.to_string())
@@ -8748,11 +8849,12 @@ pub async fn update_position_from_chain(
         .bind(&cur_price_str)
         .bind(chrono::Utc::now().to_rfc3339())
         .bind(token_id)
+        .bind(strategy)
         .execute(pool)
         .await
     } else {
         sqlx::query(
-            "UPDATE open_positions SET entry_fee = CASE WHEN CAST(? AS REAL) < ? THEN entry_fee ELSE CAST(COALESCE(entry_fee,'0') AS REAL) * (CAST(? AS REAL) / NULLIF(CAST(shares AS REAL),0)) END, shares = ?, chain_adopted = 1, current_price = COALESCE(?, current_price), price_updated_at = CASE WHEN ? IS NULL THEN price_updated_at ELSE ? END WHERE token_id = ?"
+            "UPDATE open_positions SET entry_fee = CASE WHEN CAST(? AS REAL) < ? THEN entry_fee ELSE CAST(COALESCE(entry_fee,'0') AS REAL) * (CAST(? AS REAL) / NULLIF(CAST(shares AS REAL),0)) END, shares = ?, chain_adopted = 1, current_price = COALESCE(?, current_price), price_updated_at = CASE WHEN ? IS NULL THEN price_updated_at ELSE ? END WHERE token_id = ? AND strategy = ? AND ghost_mode = 0"
         )
         .bind(shares.to_string())
         .bind(config::MIN_ORDER_SHARES.to_string())
@@ -8762,6 +8864,7 @@ pub async fn update_position_from_chain(
         .bind(&cur_price_str)
         .bind(chrono::Utc::now().to_rfc3339())
         .bind(token_id)
+        .bind(strategy)
         .execute(pool)
         .await
     };
@@ -8770,21 +8873,11 @@ pub async fn update_position_from_chain(
     }
 }
 
-/// Update only the current_price for an existing open position (called on every chain-sync).
-///
-/// Also flips `status` to 'confirmed': a position the Data API reports as a live on-chain
-/// holding is, by definition, confirmed (not an un-indexed in-flight order). Without this,
-/// a row first written as 'pending' by the strategy order path could stay 'pending'
-/// indefinitely after its fill, making it permanently immune to purge_stale_open_positions.
 /// Refresh a position's mark price WITHOUT asserting anything about its status.
 ///
-/// `update_position_current_price` also flips `status` to `confirmed`, which is
-/// sound for its original caller: the chain-sync sweep only calls it for tokens
-/// the Data API reports as live on-chain holdings, so confirmation is earned.
-///
-/// The live-quote endpoint has no such evidence. It knows only that the venue
+/// A mark is no evidence of a fill. The live-quote endpoint knows only that the venue
 /// publishes a book for the token, which is true of every unfilled order ever
-/// placed. Routing it through the confirming variant flipped freshly inserted
+/// placed. It once went through a variant that also confirmed the row, which flipped freshly inserted
 /// `pending` rows to `confirmed` within one 4-second dashboard poll, defeating
 /// the 3600s grace window `purge_stale_open_positions` gives pending rows
 /// precisely because the Data API indexer lags fills. A confirmed row the
@@ -8793,7 +8886,7 @@ pub async fn update_position_from_chain(
 /// followed by a re-adoption from chain. Ordinary conditions trigger it: a new
 /// position, the Trade Log open, and normal indexer lag.
 ///
-/// So this variant touches only the mark, and only on rows already confirmed.
+/// So this touches only the mark, and only on rows already confirmed.
 /// The COALESCE matters — rows predating the status column are NULL, not
 /// 'confirmed'.
 pub async fn refresh_position_mark(
@@ -8814,23 +8907,6 @@ pub async fn refresh_position_mark(
     }
 }
 
-pub async fn update_position_current_price(
-    pool: &SqlitePool,
-    token_id: &str,
-    cur_price: rust_decimal::Decimal,
-) {
-    if let Err(e) = sqlx::query(
-        "UPDATE open_positions SET current_price = ?, price_updated_at = ?, status = 'confirmed' WHERE token_id = ?"
-    )
-    .bind(cur_price.to_string())
-    .bind(chrono::Utc::now().to_rfc3339())
-    .bind(token_id)
-    .execute(pool)
-    .await {
-        error!("❌ DB update_position_current_price failed for {}: {}", token_id, e);
-    }
-}
-
 /// Re-adopt a single on-chain position that is missing from `open_positions`.
 ///
 /// Uses `INSERT ... WHERE NOT EXISTS` so it is safe to call repeatedly — it is a
@@ -8844,6 +8920,7 @@ pub async fn adopt_chain_position(
     avg_price: rust_decimal::Decimal,
     shares: rust_decimal::Decimal,
     cur_price: Option<rust_decimal::Decimal>,
+    engine: Option<&EngineHolding>,
 ) -> bool {
     let ts  = Utc::now().to_rfc3339();
     let sid = current_session_id();
@@ -8868,32 +8945,29 @@ pub async fn adopt_chain_position(
     } else {
         cur_price.unwrap_or(avg_price)
     };
-    // Resolve the ORIGINATING strategy from the entries log (written at order time).
-    // Previously this hardcoded 'ArbitrageStrategy', which misattributed every
-    // chain-adopted orphan — e.g. a residual MakerStrategy fill on an hourly market —
-    // to Arbitrage. That corrupted P&L attribution and, worse, handed the position to
-    // the arbitrage naked-leg manager (making it look like arb traded an hourly book it
-    // never touched). Fall back to MomentumStrategy — the generic orphan owner matching
-    // reconcile_orphaned_positions' adoption_order[0] — only when no entry log exists.
-    let resolved_strategy = lookup_entry_db(pool, token_id)
-        .await
-        .map(|(_, s)| s)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "MomentumStrategy".to_string());
+    // [B186] A holding the engine's orders bought goes back to the viper that
+    // bought it, at that size. Anything else is the operator's: listed as
+    // ChainAdopted, which no viper manages, as on Kalshi and Polymarket US.
+    let (strategy, entry_price, shares, engine) = match engine {
+        Some(h) if h.shares < shares && h.entry_price > Decimal::ZERO => (h.strategy.as_str(), h.entry_price, h.shares, 1),
+        Some(h) => (h.strategy.as_str(), entry_price, shares.min(h.shares), 1),
+        None => ("ChainAdopted", entry_price, shares, 0),
+    };
     match sqlx::query(
         "INSERT INTO open_positions
-             (ts, session_id, strategy, token_id, market, side, entry_price, shares, ghost_mode, chain_adopted, current_price)
-         SELECT ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?
+             (ts, session_id, strategy, token_id, market, side, entry_price, shares, ghost_mode, chain_adopted, engine_attributed, current_price)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?
          WHERE NOT EXISTS (SELECT 1 FROM open_positions WHERE token_id = ?)"
     )
     .bind(&ts)
     .bind(sid)
-    .bind(&resolved_strategy)
+    .bind(strategy)
     .bind(token_id)
     .bind(market)
     .bind(side)
     .bind(entry_price.to_string())
     .bind(shares.to_string())
+    .bind(engine)
     .bind(&cur_price_str)
     .bind(token_id)
     .execute(pool)
@@ -11166,11 +11240,11 @@ mod reconcile_tests {
         ).await;
 
         // Maker, pulling a quote on the same token, must not count Helm's shares.
-        let others = attributed_shares_other_strategies(&pool, "tok-shared-b55", "MakerStrategy").await;
+        let others = shares_not_this_vipers(&pool, "tok-shared-b55", "MakerStrategy").await;
         assert_eq!(others, dec_of("190.476"), "Helm's fill belongs to Helm");
 
         // And Helm must not count its own against itself.
-        let own = attributed_shares_other_strategies(&pool, "tok-shared-b55", "HelmStrategy").await;
+        let own = shares_not_this_vipers(&pool, "tok-shared-b55", "HelmStrategy").await;
         assert_eq!(own, Decimal::ZERO, "a strategy does not exclude itself from its own fill");
 
         // A ghost row holds no real shares, so it cannot reserve any.
@@ -11178,7 +11252,7 @@ mod reconcile_tests {
             &pool, &TradeScope::shard_only("test"), "sq-1", "GboostStrategy", "tok-shared-b55",
             "BTC up or down", "YES", dec_of("0.50"), dec_of("50"), true, "pending",
         ).await;
-        let after_ghost = attributed_shares_other_strategies(&pool, "tok-shared-b55", "MakerStrategy").await;
+        let after_ghost = shares_not_this_vipers(&pool, "tok-shared-b55", "MakerStrategy").await;
         assert_eq!(after_ghost, dec_of("190.476"), "a ghost row reserves nothing");
     }
 
@@ -11329,7 +11403,7 @@ mod reconcile_tests {
             dec_of("0.75"), requested, false).await;
         set_open_position_entry_fee(&pool, "tok-sync", fee_at_request).await;
 
-        update_position_from_chain(&pool, "tok-sync", filled, Decimal::ZERO, None).await;
+        update_position_from_chain(&pool, "FairValueStrategy", "tok-sync", filled, Decimal::ZERO, None).await;
 
         let (shares, fee): (String, Option<String>) = sqlx::query_as(
             "SELECT shares, entry_fee FROM open_positions WHERE token_id = ?"
@@ -11358,7 +11432,7 @@ mod reconcile_tests {
             dec_of("0.4899"), sold, false).await;
         set_open_position_entry_fee(&pool, "tok-dust", fee).await;
 
-        update_position_from_chain(&pool, "tok-dust", dec_of("0.0028"), dec_of("0.4899"), None).await;
+        update_position_from_chain(&pool, "GboostStrategy", "tok-dust", dec_of("0.0028"), dec_of("0.4899"), None).await;
 
         let (shares, settled, fee_now): (String, Option<String>, Option<String>) = sqlx::query_as(
             "SELECT shares, settled_shares, entry_fee FROM open_positions WHERE token_id = 'tok-dust'"
@@ -11369,7 +11443,7 @@ mod reconcile_tests {
         assert!((fee_now - 0.12495).abs() < 1e-9, "the fee stays whole for the booking: {fee_now}");
 
         // The dust later settles to nothing: still 7.142858, not 0.0028.
-        update_position_from_chain(&pool, "tok-dust", Decimal::ZERO, Decimal::ZERO, None).await;
+        update_position_from_chain(&pool, "GboostStrategy", "tok-dust", Decimal::ZERO, Decimal::ZERO, None).await;
         let settled: Option<String> = sqlx::query_scalar(
             "SELECT settled_shares FROM open_positions WHERE token_id = 'tok-dust'"
         ).fetch_one(&pool).await.unwrap();
@@ -11380,7 +11454,7 @@ mod reconcile_tests {
         record_open_position(&pool, &TradeScope::shard_only("test"), "btc-open", "GboostStrategy", "tok-partial", "mkt", "NO",
             dec_of("0.50"), dec_of("10"), false).await;
         set_open_position_entry_fee(&pool, "tok-partial", dec_of("0.20")).await;
-        update_position_from_chain(&pool, "tok-partial", dec_of("5"), Decimal::ZERO, None).await;
+        update_position_from_chain(&pool, "GboostStrategy", "tok-partial", dec_of("5"), Decimal::ZERO, None).await;
         let (settled, fee_now): (Option<String>, Option<String>) = sqlx::query_as(
             "SELECT settled_shares, entry_fee FROM open_positions WHERE token_id = 'tok-partial'"
         ).fetch_one(&pool).await.unwrap();
@@ -11581,8 +11655,8 @@ mod reconcile_tests {
         .execute(&pool).await.unwrap();
 
         // Re-adoption from the lagging Data API, then the drift corrector.
-        assert!(adopt_chain_position(&pool, tok, mkt, "NO", dec_of("0.7299"), dec_of("5.0684"), Some(dec_of("0.62"))).await);
-        update_position_from_chain(&pool, tok, dec_of("0.0084"), dec_of("0.7299"), None).await;
+        assert!(adopt_chain_position(&pool, tok, mkt, "NO", dec_of("0.7299"), dec_of("5.0684"), Some(dec_of("0.62")), None).await);
+        update_position_from_chain(&pool, "ChainAdopted", tok, dec_of("0.0084"), dec_of("0.7299"), None).await;
         sqlx::query("UPDATE open_positions SET current_price = '0.725' WHERE token_id = ?")
             .bind(tok).execute(&pool).await.unwrap();
 
@@ -11599,6 +11673,81 @@ mod reconcile_tests {
         assert_eq!(left, 0, "the re-adopted ghost row must still be cleared, just not booked");
     }
 
+    async fn rows_on(pool: &SqlitePool, tok: &str) -> Vec<(String, String, i64, String)> {
+        sqlx::query_as("SELECT strategy, shares, engine_attributed, COALESCE(status, 'confirmed') FROM open_positions WHERE token_id = ? ORDER BY strategy").bind(tok).fetch_all(pool).await.unwrap()
+    }
+    #[cfg(feature = "intl_clob")]
+    async fn engine_row(pool: &SqlitePool, tok: &str, shares: &str, status: &str) {
+        record_open_position_with_status(pool, &TradeScope::shard_only("intl"), "btc-open", "MakerStrategy", tok, "M", "YES", dec_of("0.40"), dec_of(shares), false, status).await;
+    }
+    fn is(strategy: &str, shares: &str, engine: i64, status: &str) -> (String, String, i64, String) { (strategy.into(), shares.into(), engine, status.into()) }
+
+    #[test]
+    fn each_viper_is_credited_with_its_own_orders() {
+        let h = |s: &str, n: &str, pending| EngineHolding { squadron_id: "sq".into(), strategy: s.into(), entry_price: dec_of("0.4"), shares: dec_of(n), pending };
+        let b = |s: &str, n: &str| crate::venues::ownership::Bought { squadron: "sq".into(), strategy: s.into(), price: dec_of("0.3"), shares: dec_of(n) };
+        let got = merge_holdings(vec![h("Maker", "20", true), h("Helm", "10", false), h("Anchor", "9", true)], vec![b("Helm", "12"), b("Maker", "7"), b("Late", "5")]);
+        assert_eq!(got, [h("Helm", "10", false), h("Maker", "7", true), EngineHolding { entry_price: dec_of("0.3"), ..h("Late", "5", false) }]);
+    }
+
+    /// [B186] Shares no order of the engine's bought are the operator's.
+    #[tokio::test]
+    async fn a_hand_bought_holding_is_listed_but_no_vipers() {
+        let pool = mem_pool().await;
+        assert!(adopt_chain_position(&pool, "hand", "M", "YES", dec_of("0.40"), dec_of("25"), None, None).await);
+        assert_eq!(rows_on(&pool, "hand").await, [is("ChainAdopted", "25", 0, "confirmed")]);
+        assert_eq!(engine_rows_in(&pool, "hand").await.unwrap(), []);
+    }
+
+    #[cfg(feature = "intl_clob")]
+    #[tokio::test]
+    async fn a_holding_our_orders_bought_comes_back_at_that_size_and_price() {
+        let pool = mem_pool().await;
+        let h = EngineHolding { squadron_id: "btc-open".into(), strategy: "MakerStrategy".into(), entry_price: dec_of("0.40"), shares: dec_of("6"), pending: false };
+        assert!(adopt_chain_position(&pool, "part", "M", "YES", dec_of("0.45"), dec_of("31"), None, Some(&h)).await);
+        let got = engine_rows_in(&pool, "part").await.unwrap().remove(0);
+        assert_eq!((got.strategy.as_str(), got.shares, got.entry_price), ("MakerStrategy", dec_of("6"), dec_of("0.40")));
+        let s = sync_rows_with_wallet(&pool, "part", dec_of("31"), dec_of("0.45"), Some(dec_of("0.5")), dec_of("0.001")).await.unwrap();
+        assert_eq!((s.corrected, s.unclaimed), (0, dec_of("25")));
+        assert_eq!(rows_on(&pool, "part").await, [is("MakerStrategy", "6", 1, "confirmed")]);
+    }
+
+    /// The operator holds 20, the Maker buys 10: neither row takes the wallet's 30.
+    #[cfg(feature = "intl_clob")]
+    #[tokio::test]
+    async fn a_wallet_reading_gives_no_viper_the_operators_shares() {
+        let pool = mem_pool().await;
+        adopt_chain_position(&pool, "both", "M", "YES", dec_of("0.40"), dec_of("20"), None, None).await;
+        engine_row(&pool, "both", "10", "confirmed").await;
+        let sync = |w: &'static str| sync_rows_with_wallet(&pool, "both", dec_of(w), dec_of("0.41"), Some(dec_of("0.5")), dec_of("0.001"));
+        assert_eq!(sync("30").await.unwrap(), WalletSync::default());
+        assert_eq!(rows_on(&pool, "both").await, [is("ChainAdopted", "20", 0, "confirmed"), is("MakerStrategy", "10", 1, "confirmed")]);
+        // The operator sells 8 of theirs, then the rest.
+        assert_eq!(sync("22").await.unwrap().corrected, 1);
+        assert_eq!(rows_on(&pool, "both").await[0].1, "12");
+        sync("10").await.unwrap();
+        assert_eq!(rows_on(&pool, "both").await, [is("MakerStrategy", "10", 1, "confirmed")]);
+    }
+
+    /// Hand-held shares are no evidence that a quote filled, nor its size.
+    #[cfg(feature = "intl_clob")]
+    #[tokio::test]
+    async fn a_wallet_reading_does_not_confirm_or_resize_a_resting_quote() {
+        let pool = mem_pool().await;
+        engine_row(&pool, "quote", "10", "pending").await;
+        for w in ["5", "10", "20"] {
+            sync_rows_with_wallet(&pool, "quote", dec_of(w), dec_of("0.41"), Some(dec_of("0.5")), dec_of("0.001")).await.unwrap();
+            assert_eq!(rows_on(&pool, "quote").await, [is("MakerStrategy", "10", 1, "pending")]);
+        }
+        // The operator's own row does not take the quote's fill for theirs.
+        sqlx::query("INSERT INTO open_positions (ts, session_id, strategy, token_id, market, side, entry_price, shares, ghost_mode) VALUES ('t', 's', 'ChainAdopted', 'quote', 'M', 'YES', '0.4', '20', 0)").execute(&pool).await.unwrap();
+        sync_rows_with_wallet(&pool, "quote", dec_of("27"), dec_of("0.41"), Some(dec_of("0.5")), dec_of("0.001")).await.unwrap();
+        assert_eq!(rows_on(&pool, "quote").await[0], is("ChainAdopted", "20", 0, "confirmed"));
+        sqlx::query("DELETE FROM open_positions WHERE strategy = 'ChainAdopted'").execute(&pool).await.unwrap();
+        confirm_engine_row_in(&pool, "btc-open", "MakerStrategy", "quote", dec_of("7")).await;
+        assert_eq!(rows_on(&pool, "quote").await, [is("MakerStrategy", "7", 1, "confirmed")]);
+    }
+
     /// The row the 2026-09-13 sweep actually found: 0.0028 shares of dust with
     /// the 7.142858 sold size preserved, the wallet no longer listing the
     /// token, the market still open, and a mark on the row. It must book the
@@ -11609,7 +11758,7 @@ mod reconcile_tests {
         insert_open(&pool, "GboostStrategy", "tok-lifted", "Bitcoin Up or Down - September 13, 8AM ET",
                     "NO", "0.4899", "7.142858", Some("0.60"), "confirmed").await;
         set_open_position_entry_fee(&pool, "tok-lifted", dec_of("0.12495")).await;
-        update_position_from_chain(&pool, "tok-lifted", dec_of("0.0028"), dec_of("0.4899"), None).await;
+        update_position_from_chain(&pool, "GboostStrategy", "tok-lifted", dec_of("0.0028"), dec_of("0.4899"), None).await;
 
         let purged = purge_stale_open_positions(&pool, &HashSet::new(), &HashMap::new(), &HashSet::new()).await;
         assert_eq!(purged, 1);

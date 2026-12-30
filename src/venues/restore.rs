@@ -81,7 +81,11 @@ impl Account {
     async fn read<V: Execution + ?Sized>(venue: &V) -> anyhow::Result<Self> {
         let limit = std::time::Duration::from_secs(ACCOUNT_READ_SECS);
         let resting = match tokio::time::timeout(limit, venue.open_orders()).await {
-            Ok(Ok(o)) => Some(o.into_iter().map(|o| o.market).collect()),
+            // [E147] The operator's own order says nothing about our quote.
+            Ok(Ok(o)) => {
+                let s = crate::venues::ownership::split(o.clone()).await;
+                Some((if s.checked { s.ours } else { o }).into_iter().map(|o| o.market).collect())
+            }
             _ => None,
         };
         let positions = tokio::time::timeout(limit, venue.positions()).await
@@ -93,6 +97,15 @@ impl Account {
         // By market: Kalshi lists every open order under the YES leg.
         self.resting.as_ref().is_some_and(|r| !r.iter().any(|m| market_of(m.as_str()) == market_of(leg.as_str())))
     }
+}
+
+/// What this viper's latest buy of `leg` filled, when the venue says so of an
+/// order that no longer rests.
+async fn filled_of<V: Execution + ?Sized>(venue: &V, squadron_id: &str, strategy: &str, leg: &MarketId) -> Option<Decimal> {
+    let id = crate::venues::journal::last_order_id(squadron_id, strategy, leg.as_str(), None).await?;
+    let limit = std::time::Duration::from_secs(ACCOUNT_READ_SECS);
+    let s = tokio::time::timeout(limit, venue.order_state(&crate::venues::core::OrderId(id))).await.ok()?.ok()??;
+    s.filled.filter(|f| *f > Decimal::ZERO || s.resting == Some(false))
 }
 
 /// Rebuild `squadron_id`'s guards on `markets` (each a (YES, NO) pair of legs)
@@ -131,7 +144,13 @@ pub async fn restore_guards<V: Execution + ?Sized>(
                         Some(c) => c,
                         None => db::confirmed_shares_on(leg.as_str()).await?,
                     };
+                    // [B186] The order's own count, where the venue states one:
+                    // the contracts held may be the operator's.
                     let v = vouched(row.shares, held, already);
+                    let v = match (v, filled_of(venue, squadron_id, &row.strategy, leg).await) {
+                        (Some(size), Some(f)) => (f > Decimal::ZERO).then(|| size.min(f)),
+                        (v, _) => v,
+                    };
                     claimed = Some(already + v.unwrap_or_default());
                     let Some(size) = v else {
                         // Never traded. With nothing resting on the leg its row
@@ -374,6 +393,46 @@ mod tests {
         assert_eq!(m.lock().await[&PositionKey::new("eth-open", "MakerStrategy", MarketId::new("RSTP#yes"))].shares, dec!(8));
         let r = db::rows_to_restore(&pool, "eth-open", "RSTP#yes").await.unwrap();
         assert_eq!((r[0].shares, r[0].pending), (dec!(8), false), "the row agrees with the guard");
+    }
+
+    /// The operator's contracts and orders on the same account.
+    struct Shared { held: Decimal, resting: bool, filled: Decimal }
+    #[async_trait::async_trait]
+    impl Execution for Shared {
+        async fn place_order(&self, _: OrderIntent) -> anyhow::Result<Fill> { unreachable!() }
+        async fn place_atomic(&self, _: [OrderIntent; 2]) -> anyhow::Result<[Fill; 2]> { unreachable!() }
+        async fn cancel(&self, _: OrderId) -> anyhow::Result<()> { unreachable!() }
+        async fn collateral(&self) -> anyhow::Result<Decimal> { unreachable!() }
+        async fn positions(&self) -> anyhow::Result<Vec<Held>> { Ok(vec![Held { market: MarketId::new("OPR#yes"), shares: self.held, avg_price: dec!(0.5) }]) }
+        async fn open_orders(&self) -> anyhow::Result<Vec<crate::venues::core::OpenOrder>> {
+            use crate::venues::core::{OpenOrder, Side, TimeInForce};
+            Ok(self.resting.then(|| OpenOrder { order_id: OrderId("by-hand-opr".into()), market: MarketId::new("OPR#yes"), side: Side::Buy, price: dec!(0.3),
+                original_qty: dec!(9), filled_qty: dec!(0), tif: TimeInForce::Gtc, pair_market: None, client_ref: None, created_at: None, own_key: None }).into_iter().collect())
+        }
+        async fn order_state(&self, id: &OrderId) -> anyhow::Result<Option<crate::venues::core::OrderState>> {
+            assert_eq!(id.0, "quote-opr");
+            Ok(Some(crate::venues::core::OrderState { filled: Some(self.filled), resting: Some(false) }))
+        }
+        async fn best_ask(&self, _: &MarketId) -> anyhow::Result<Option<Decimal>> { unreachable!() }
+        async fn best_bid(&self, _: &MarketId) -> anyhow::Result<Option<Decimal>> { unreachable!() }
+        async fn market_facts(&self, _: &MarketId) -> anyhow::Result<Option<MarketFacts>> { unreachable!() }
+    }
+
+    /// [E147, B186] Neither makes a quote that never traded a position, nor
+    /// keeps its dead row; a part fill comes back at the order's own count.
+    #[tokio::test]
+    async fn the_operators_contracts_and_orders_are_not_the_quotes() {
+        for (filled, want) in [(dec!(0), None), (dec!(4), Some(dec!(4)))] {
+            let pool = pool_as_deployed().await;
+            row(&pool, "eth-open", "MakerStrategy", "OPR#yes", dec!(20), false, "pending").await;
+            age(&pool, "OPR#yes", 900).await;
+            sqlx::query("INSERT INTO order_journal (run, sent_ms, reference, squadron_id, strategy, kind, token_id, market, condition_id, side, price, shares, tif, post_only, is_neg_risk, fee_bps, baseline, state, order_id)
+                         VALUES ('old', 1, '', 'eth-open', 'MakerStrategy', 'single', 'OPR#yes', 'm', 'c', 'buy', '0.5', '20', 'gtc', 1, 0, 0, '0', 'answered', 'quote-opr')").execute(&pool).await.unwrap();
+            let (m, v) = (map(), Shared { held: dec!(50), resting: true, filled });
+            crate::venues::journal::with_store(&pool, restore_guards(&v, &pool, &m, "eth-open", &[market("OPR")])).await.unwrap();
+            assert_eq!(m.lock().await.values().next().map(|p| p.shares), want);
+            assert_eq!(db::rows_to_restore(&pool, "eth-open", "OPR#yes").await.unwrap().len(), usize::from(want.is_some()));
+        }
     }
 
     /// Only the two-leg vipers get a partner back.

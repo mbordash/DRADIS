@@ -27,6 +27,7 @@
 pub mod canary;
 pub mod data_api;
 pub mod orders;
+pub mod resting;
 pub mod watch;
 
 /// Runtime venue identity persisted on every trade and entry row.
@@ -483,11 +484,13 @@ impl Execution for IntlClobVenue {
     /// [B183] The CLOB takes no client id, so a lost order cannot be told from
     /// another on the token. One still resting there, or a list that cannot be
     /// read, settles nothing; with none resting, the wallet decides.
-    async fn find_lost_order(&self, intent: &OrderIntent, _reference: &str, _sent_at: chrono::DateTime<chrono::Utc>) -> Result<crate::venues::unknown::Seen> {
-        let req = OrdersRequest::builder().asset_id(u256_from_market_id(&intent.market)?).build();
-        let page = self.clob.orders(&req, None).await.map_err(|e| anyhow::anyhow!("open orders read failed: {e}"))?;
-        if !page.data.is_empty() {
-            anyhow::bail!("{} order(s) still rest on the token", page.data.len());
+    async fn find_lost_order(&self, intent: &OrderIntent, _reference: &str, sent_at: chrono::DateTime<chrono::Utc>) -> Result<crate::venues::unknown::Seen> {
+        let key = self.clob.credentials().key();
+        let open = resting::list(&self.clob, Some(u256_from_market_id(&intent.market)?)).await?;
+        let split = crate::venues::ownership::split(open.iter().map(|o| resting::neutral(o, key)).collect()).await;
+        let in_doubt = split.ours.len() + split.others.iter().filter(|o| !split.checked || resting::could_be_lost(o, sent_at)).count();
+        if in_doubt > 0 {
+            anyhow::bail!("{in_doubt} order(s) still rest on the token");
         }
         Ok(crate::venues::unknown::Seen::NotYet)
     }
@@ -518,6 +521,8 @@ impl Execution for IntlClobVenue {
                             filled_qty: Decimal::ZERO,
                             tif: TimeInForce::Gtc,
                             pair_market: None,          // pair linkage kept in TrackedLeg
+                            client_ref: None, created_at: None,
+                            own_key: Some(o.owner == self.clob.credentials().key()),
                         });
                     }
                 }
@@ -526,6 +531,12 @@ impl Execution for IntlClobVenue {
         }
         Ok(result)
     }
+
+    async fn account_orders(&self) -> Result<Vec<OpenOrder>> {
+        let key = self.clob.credentials().key();
+        Ok(resting::list(&self.clob, None).await?.iter().map(|o| resting::neutral(o, key)).collect())
+    }
+
     /// Best bid on `market`'s book.
     ///
     /// Lifted from the Trade Log's old intl-only quote helper

@@ -55,6 +55,9 @@ const SLOW_WRITE: Duration = Duration::from_millis(100);
 const EXPIRE_MS: i64 = 48 * 3600 * 1000;
 /// Finished rows are kept this long.
 const KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
+/// Those of orders that can rest are kept longer: the row is what shows a
+/// resting order is DRADIS's.
+const KEEP_RESTING_MS: i64 = 180 * 24 * 3600 * 1000;
 /// Old rows are removed at startup and every this many orders.
 const PRUNE_EVERY: i64 = 1_000;
 
@@ -164,8 +167,13 @@ fn store() -> Option<Store> {
     Some(Store { pools, state: S.get_or_init(Default::default).clone() })
 }
 
+/// Every database a journal row may be in.
+pub(crate) fn pools() -> Vec<SqlitePool> {
+    store().map(|s| s.pools).unwrap_or_default()
+}
+
 /// This process, so its own rows are never taken for a previous run's.
-fn run() -> &'static str {
+pub(crate) fn run() -> &'static str {
     static R: OnceLock<String> = OnceLock::new();
     R.get_or_init(|| format!("{}-{}", Utc::now().timestamp_micros(), std::process::id()))
 }
@@ -197,6 +205,9 @@ pub(crate) async fn create_table(pool: &SqlitePool) {
             note         TEXT,
             done_ms      INTEGER
         )",
+        "CREATE INDEX IF NOT EXISTS idx_order_journal_order ON order_journal(order_id)",
+        "CREATE INDEX IF NOT EXISTS idx_order_journal_reference ON order_journal(reference)",
+        "CREATE INDEX IF NOT EXISTS idx_order_journal_token ON order_journal(token_id, sent_ms)",
         "CREATE INDEX IF NOT EXISTS idx_order_journal_open ON order_journal(state) WHERE state IN ('sending', 'unknown')",
     ] {
         if let Err(e) = sqlx::query(sql).execute(pool).await {
@@ -252,6 +263,7 @@ impl Drop for Entry {
 /// Record an order about to be sent. For a buy an error means it must not be;
 /// a sell always gets an entry.
 pub async fn begin(intent: &OrderIntent, reference: &str) -> anyhow::Result<Entry> {
+    crate::venues::ownership::note(reference);
     let Some(st) = store() else { return Ok(Entry(None)) };
     let buy = matches!(intent.side, Side::Buy);
     let owner = owner();
@@ -317,6 +329,7 @@ impl Entry {
     /// The order ended as `result` says; `lost` whether its error leaves the
     /// outcome unknown.
     pub async fn finish(self, result: &anyhow::Result<Fill>, lost: bool) {
+        if let Ok(f) = result { crate::venues::ownership::note(&f.order_id.0); }
         match result {
             Ok(f) => self.write("answered", Some((f.order_id.0.clone(), f.filled)), String::new()).await,
             Err(e) => self.write(if lost { "unknown" } else { "refused" }, None, format!("{e:#}")).await,
@@ -379,9 +392,39 @@ pub async fn load() {
     }
 }
 
+/// The venue's id for this viper's latest buy of `leg`, or its latest sale if
+/// that was at `sale_at`. `None` too when that order's id is not known: an
+/// older order's says nothing about it.
+pub(crate) async fn last_order_id(squadron: &str, strategy: &str, leg: &str, sale_at: Option<Decimal>) -> Option<String> {
+    let mut latest: Option<(i64, Option<String>, String)> = None;
+    for pool in pools() {
+        let row: Option<(i64, Option<String>, String)> = sqlx::query_as(
+            "SELECT sent_ms, order_id, price FROM order_journal WHERE token_id = ? AND side = ? AND squadron_id = ? AND strategy = ?
+              AND state NOT IN ('refused', 'unsent') ORDER BY sent_ms DESC, id DESC LIMIT 1",
+        ).bind(leg).bind(if sale_at.is_some() { "sell" } else { "buy" }).bind(squadron).bind(strategy).fetch_optional(&pool).await.ok()?;
+        if row.as_ref().map(|r| r.0) > latest.as_ref().map(|r| r.0) { latest = row; }
+    }
+    let (_, id, price) = latest?;
+    let same = |p: Decimal| price.parse::<Decimal>().is_ok_and(|q| (p - q).abs() < Decimal::new(1, 2));
+    id.filter(|_| sale_at.is_none_or(same))
+}
+
+/// What an order that is over filled in all. Its row then answers for it.
+#[cfg_attr(not(feature = "intl_clob"), allow(dead_code))]
+pub(crate) async fn record_count(order_id: &str, filled: Decimal) {
+    for pool in pools() {
+        if let Err(e) = sqlx::query("UPDATE order_journal SET state = 'counted', filled = ? WHERE order_id = ? AND state NOT IN ('sending', 'unknown', 'counted')")
+            .bind(filled.to_string()).bind(order_id).execute(&pool).await
+        {
+            warn!("order journal: count of order {order_id} not written: {e}");
+        }
+    }
+}
+
 async fn prune(pool: SqlitePool) {
-    if let Err(e) = sqlx::query("DELETE FROM order_journal WHERE state NOT IN ('sending', 'unknown') AND sent_ms < ?")
-        .bind(Utc::now().timestamp_millis() - KEEP_MS).execute(&pool).await
+    let now = Utc::now().timestamp_millis();
+    if let Err(e) = sqlx::query("DELETE FROM order_journal WHERE state NOT IN ('sending', 'unknown') AND sent_ms < CASE WHEN tif IN ('gtc', 'gtd') THEN ? ELSE ? END")
+        .bind(now - KEEP_RESTING_MS).bind(now - KEEP_MS).execute(&pool).await
     {
         warn!("order journal: old rows not removed: {e}");
     }
@@ -445,6 +488,12 @@ async fn load_from(st: &Store) -> bool {
 }
 
 /// Run `f` with a database that has no journal table.
+/// Run `f` with `p` as the only database.
+#[cfg(test)]
+pub(crate) async fn with_store<F: std::future::Future>(p: &SqlitePool, f: F) -> F::Output {
+    TEST_STORE.scope((p.clone(), Default::default()), f).await
+}
+
 #[cfg(test)]
 pub(crate) async fn with_broken_store<F: std::future::Future>(f: F) -> F::Output {
     let p = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
@@ -454,6 +503,22 @@ pub(crate) async fn with_broken_store<F: std::future::Future>(f: F) -> F::Output
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_last_order_is_never_an_older_one() {
+        let p = db().await;
+        let put = |ms: i64, side: &'static str, price: &'static str, state: &'static str, id: Option<&'static str>| sqlx::query(
+            "INSERT INTO order_journal (run, sent_ms, reference, squadron_id, strategy, kind, token_id, market, condition_id, side, price, shares, tif, post_only, is_neg_risk, fee_bps, baseline, state, order_id)
+             VALUES ('r', ?, '', 'sq', 'M', 'single', 'T', 'm', 'c', ?, ?, '10', 'gtc', 1, 0, 0, '0', ?, ?)").bind(ms).bind(side).bind(price).bind(state).bind(id).execute(&p);
+        let last = |sale: Option<Decimal>| { let p = &p; async move { within(p, last_order_id("sq", "M", "T", sale)).await } };
+        put(1, "buy", "0.4", "answered", Some("b1")).await.unwrap();
+        put(2, "buy", "0.4", "refused", None).await.unwrap();
+        put(2, "sell", "0.60", "answered", Some("s1")).await.unwrap();
+        assert_eq!(last(None).await.as_deref(), Some("b1"), "a refused order never was one");
+        assert_eq!((last(Some(dec!(0.6))).await.as_deref(), last(Some(dec!(0.65))).await), (Some("s1"), None));
+        put(3, "buy", "0.4", "unknown", None).await.unwrap();
+        assert_eq!(last(None).await, None, "the latest one's id is not known");
+    }
     use crate::venues::core::OrderId;
     use rust_decimal_macros::dec;
     use sqlx::sqlite::SqlitePoolOptions;

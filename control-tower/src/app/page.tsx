@@ -49,7 +49,7 @@ import {
 } from '@/lib/pnlRange';
 import { DEMO_MODE } from '@/lib/demo';
 import { getSetupStatus } from '@/lib/setupApi';
-import type { DynamicConfig, SquadronSummary, PortfolioValue, VenueIncome, AvailableMarket, OddsFeedHealth, VenueTradingPause, DrawdownHalt } from '@/lib/types';
+import type { DynamicConfig, SquadronSummary, PortfolioValue, VenueIncome, AvailableMarket, OddsFeedHealth, VenueTradingPause, DrawdownHalt, OtherOrders } from '@/lib/types';
 
 // Recharts must be loaded client-side only
 // Loading states are explicit: without one these render nothing at all while
@@ -249,6 +249,27 @@ function StalledLoopBanner({ loops }: { loops?: Record<string, number> }) {
           <li key={name} className="text-[11px] font-mono text-amber-200">{name.replace(':', ' · ').toUpperCase()} — silent {Math.floor(age / 60)}m {age % 60}s</li>
         ))}
       </ul>
+    </div>
+  );
+}
+
+/** [E147] Resting orders the engine found at startup, did not place, and left alone. */
+function OtherOrdersNote({ orders }: { orders?: OtherOrders }) {
+  if (!orders || orders.count === 0) return null;
+  const at = new Date(orders.at);
+  const when = Number.isNaN(at.getTime()) ? '' : ` at ${at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+  return (
+    <div className={`card px-4 py-3 border ${orders.checked ? 'border-gray-700' : 'border-amber-500/40 bg-amber-500/10'}`} role="status">
+      <p className="text-sm font-mono text-gray-200">
+        {orders.count} resting order{orders.count === 1 ? '' : 's'} on this account left alone at startup
+      </p>
+      <p className="text-[11px] text-gray-400 mt-1 leading-relaxed">
+        {orders.checked
+          ? 'DRADIS did not place them, so it does not cancel or manage them.'
+          : 'DRADIS could not read its order records, so it cannot tell whether it placed them. Check them on the venue.'}
+        {' '}Seen when the engine started{when}; not watched since.
+      </p>
+      <p className="text-[11px] font-mono text-gray-500 mt-1 break-all">{orders.markets.join(', ')}</p>
     </div>
   );
 }
@@ -1151,6 +1172,7 @@ export default function DashboardPage() {
           <DarkFeedBanner feeds={status?.dark_market_feeds} paused={!!status?.venue_trading_paused} />
           <StalledLoopBanner loops={status?.rotation_loops} />
           <OddsFeedBanner feed={status?.odds_feed} />
+          <OtherOrdersNote orders={status?.other_orders} />
           <SquadronDetailView squadron={focusedSquadron} onBack={handleBackToCag} onOpenMarket={selectMarket} />
           <div className="mt-12"><Footer /></div>
         </main>
@@ -1227,6 +1249,7 @@ export default function DashboardPage() {
           <DarkFeedBanner feeds={status?.dark_market_feeds} paused={!!status?.venue_trading_paused} />
           <StalledLoopBanner loops={status?.rotation_loops} />
           <OddsFeedBanner feed={status?.odds_feed} />
+          <OtherOrdersNote orders={status?.other_orders} />
           <TradelogPage availableAssets={availableAssets} />
           <Footer />
         </main>
@@ -1262,6 +1285,7 @@ export default function DashboardPage() {
           <DarkFeedBanner feeds={status?.dark_market_feeds} paused={!!status?.venue_trading_paused} />
           <StalledLoopBanner loops={status?.rotation_loops} />
           <OddsFeedBanner feed={status?.odds_feed} />
+          <OtherOrdersNote orders={status?.other_orders} />
           <ErrorBoundary label="Helm">
             <HelmPage />
           </ErrorBoundary>
@@ -1278,6 +1302,7 @@ export default function DashboardPage() {
           <DarkFeedBanner feeds={status?.dark_market_feeds} paused={!!status?.venue_trading_paused} />
           <StalledLoopBanner loops={status?.rotation_loops} />
           <OddsFeedBanner feed={status?.odds_feed} />
+          <OtherOrdersNote orders={status?.other_orders} />
           <ErrorBoundary label="Telemetry">
             <ChunkBoundary name="Telemetry">
               <TelemetryPage availableAssets={availableAssets} venue={setupStatus?.venue} />
@@ -1296,6 +1321,7 @@ export default function DashboardPage() {
           <DarkFeedBanner feeds={status?.dark_market_feeds} paused={!!status?.venue_trading_paused} />
           <StalledLoopBanner loops={status?.rotation_loops} />
           <OddsFeedBanner feed={status?.odds_feed} />
+          <OtherOrdersNote orders={status?.other_orders} />
           <ErrorBoundary label="Markets">
             <ChunkBoundary name="Markets">
               <MarketsPage
@@ -1325,6 +1351,7 @@ export default function DashboardPage() {
           <DarkFeedBanner feeds={status?.dark_market_feeds} paused={!!status?.venue_trading_paused} />
           <StalledLoopBanner loops={status?.rotation_loops} />
           <OddsFeedBanner feed={status?.odds_feed} />
+          <OtherOrdersNote orders={status?.other_orders} />
           <ErrorBoundary label="AI Actions">
             <AiActionsPage />
           </ErrorBoundary>
@@ -1364,6 +1391,7 @@ export default function DashboardPage() {
           <DarkFeedBanner feeds={status?.dark_market_feeds} paused={!!status?.venue_trading_paused} />
           <StalledLoopBanner loops={status?.rotation_loops} />
           <OddsFeedBanner feed={status?.odds_feed} />
+          <OtherOrdersNote orders={status?.other_orders} />
 
         {/* ── Portfolio Value Banner ─────────────────────────────────── */}
         <PortfolioValueBanner

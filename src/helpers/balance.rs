@@ -35,7 +35,6 @@ use polymarket_client_sdk_v2::auth::Normal;
 use polymarket_client_sdk_v2::clob::types::request::{BalanceAllowanceRequest, OrdersRequest, PriceRequest};
 use polymarket_client_sdk_v2::clob::types::{AssetType, Side};
 
-use crate::helpers::metrics;
 use crate::helpers::orders::place_limit_order_filled;
 use crate::venues::core::MarketId;
 use crate::venues::intl::{market_id_from_u256, u256_from_market_id};
@@ -110,6 +109,9 @@ pub async fn sync_position_balance(
     max_wait_secs: i64,
     token_ownership: &Arc<Mutex<HashMap<MarketId, String>>>,
     post_only: bool,
+    // [B186] A quote is filled when its order says so: shares the wallet holds
+    // may be the operator's, and were there before it.
+    by_order: bool,
 ) -> Result<bool> {
     // Slice 2b: resolve the on-chain U256 once; the rest of the body is unchanged.
     let token_id = u256_from_market_id(token_id)?;
@@ -133,7 +135,25 @@ pub async fn sync_position_balance(
             }
         };
 
-        let actual_shares = (raw_shares - baseline_shares).max(dec!(0));
+        let actual_shares = if by_order && raw_shares > dec!(0) {
+            let filled = match crate::venues::journal::last_order_id(squadron_id, strategy_name, market.as_str(), None).await {
+                Some(id) => crate::venues::intl::resting::matched_so_far(client, &id).await,
+                None => None,
+            };
+            let expired = positions.lock().await.get(&key).is_some_and(|p| (Utc::now() - p.opened_at).num_seconds() >= max_wait_secs);
+            // Still unreadable at the end of its window: the cancel below has
+            // the last word on what it filled.
+            let filled = filled.or(expired.then_some(dec!(0)));
+            let Some(filled) = filled else {
+                debug!("⏳ Position Sync [{}]: Token {} — the quote's own count is not readable yet", strategy_name, token_id);
+                tokio::time::sleep(Duration::from_millis(check_interval_ms)).await;
+                if !positions.lock().await.contains_key(&key) { return Ok(false); }
+                continue;
+            };
+            raw_shares.min(filled)
+        } else {
+            (raw_shares - baseline_shares).max(dec!(0))
+        };
 
         let mut pos_map = positions.lock().await;
 
@@ -184,7 +204,8 @@ pub async fn sync_position_balance(
                     // zero balance AND zero resting orders while Polygon settles the fill.
                     // After cancelling, wait one grace period and re-check the balance
                     // before declaring phantom — this catches the settlement-lag race.
-                    let had_resting = cancel_resting_orders(client, token_id, RestingSide::Both).await.any_found();
+                    let pulled = cancel_resting_orders(client, token_id, RestingSide::Both).await;
+                    let had_resting = pulled.any_found();
                     if had_resting {
                         // Order was live → may have been matching. Wait for on-chain settlement.
                         tokio::time::sleep(Duration::from_secs(20)).await;
@@ -194,7 +215,11 @@ pub async fn sync_position_balance(
                         req2.token_id = Some(token_id);
                         if let Ok(resp) = client.balance_allowance(req2).await {
                             let latest = Decimal::from_str(&resp.balance.to_string()).unwrap_or(dec!(0)) / dec!(1_000_000);
-                            let latest_actual = (latest - baseline_shares).max(dec!(0));
+                            let latest_actual = if by_order {
+                                filled_on_last_order(client, squadron_id, strategy_name, &market, None).await.unwrap_or(pulled.bid_matched).min(latest)
+                            } else {
+                                (latest - baseline_shares).max(dec!(0))
+                            };
                             if latest_actual >= crate::config::MIN_ORDER_SHARES {
                                 // The order DID fill — update the position and continue normally.
                                 let mut pos_map = positions.lock().await;
@@ -347,26 +372,26 @@ async fn cancel_resting_orders(
     token_id: U256,
     target: RestingSide,
 ) -> RestingCancel {
-    let req = OrdersRequest::builder().asset_id(token_id).build();
-    let orders = match client.orders(&req, None).await {
-        Ok(page) => page.data,
-        Err(_) => return RestingCancel::default(),
+    let mut orders = match crate::venues::intl::resting::list(client, Some(token_id)).await {
+        Ok(o) => o,
+        Err(e) => { warn!("⚠️ Cancel on token {token_id}: {e:#}"); return RestingCancel::default(); }
     };
-    let ours: Vec<_> = orders.into_iter().filter(|o| target.includes(o.side)).collect();
+    orders.retain(|o| target.includes(o.side));
+    // [E147] Neither the cancel nor the tally takes in the operator's orders.
+    let (ours, _) = crate::venues::intl::resting::ours(client, orders).await;
     if ours.is_empty() {
         return RestingCancel::default();
     }
     let tally = tally_by_side(ours.iter().map(|o| (o.side, o.size_matched)));
     let order_ids: Vec<String> = ours.into_iter().map(|o| o.id).collect();
-    let id_refs: Vec<&str> = order_ids.iter().map(|s| s.as_str()).collect();
     let mut detail = String::new();
     if tally.bid_matched > dec!(0) { detail.push_str(&format!(" (bid: {:.4} shares already matched)", tally.bid_matched)); }
     if tally.ask_matched > dec!(0) { detail.push_str(&format!(" (ask: {:.4} shares already matched)", tally.ask_matched)); }
     warn!(" Cancelling {} resting GTC {}order(s) for token {} — preventing orphan fills{}",
-          id_refs.len(),
+          order_ids.len(),
           if target.label().is_empty() { String::new() } else { format!("{} ", target.label()) },
           token_id, detail);
-    let _ = client.cancel_orders(&id_refs).await;
+    let _ = crate::venues::intl::resting::cancel(client, &order_ids).await;
     tally
 }
 
@@ -531,6 +556,57 @@ pub async fn onchain_balance_for_token(
     match tokio::time::timeout(Duration::from_secs(10), client.balance_allowance(req)).await {
         Ok(Ok(resp)) => Decimal::from_str(&resp.balance.to_string()).unwrap_or(dec!(0)) / dec!(1_000_000),
         _ => dec!(0),
+    }
+}
+
+/// [B186] What a viper's latest buy of `token` bought, or with `sale_at` what
+/// its latest sale at that price sold, by the venue's own count for that order.
+/// `None` when the journal or the venue cannot say.
+pub async fn filled_on_last_order(
+    client: &Arc<ClobClient<Authenticated<Normal>>>,
+    squadron: &str,
+    strategy: &str,
+    token: &MarketId,
+    sale_at: Option<Decimal>,
+) -> Option<Decimal> {
+    let id = crate::venues::journal::last_order_id(squadron, strategy, token.as_str(), sale_at).await?;
+    crate::venues::intl::resting::matched(client, &id).await
+}
+
+/// What a viper's latest buy of `token` has filled so far, when that is anything.
+pub async fn bought_so_far(
+    client: &Arc<ClobClient<Authenticated<Normal>>>,
+    squadron: &str,
+    strategy: &str,
+    token: &MarketId,
+) -> Option<Decimal> {
+    let id = crate::venues::journal::last_order_id(squadron, strategy, token.as_str(), None).await?;
+    crate::venues::intl::resting::matched_so_far(client, &id).await.filter(|n| *n > Decimal::ZERO)
+}
+
+/// [B186] What the engine can show it bought of a token, per viper: confirmed
+/// rows, else what the venue says its orders bought and did not sell. Empty is
+/// somebody else's holding, which no viper may manage; an error is "cannot
+/// tell", which is not a reason to adopt either.
+pub async fn engine_holdings(
+    client: &Arc<ClobClient<Authenticated<Normal>>>,
+    token: &str,
+) -> Result<Vec<crate::helpers::db::EngineHolding>> {
+    let rows = crate::helpers::db::engine_rows(token).await?;
+    let confirmed = rows.iter().any(|h| !h.pending);
+    if confirmed && !rows.iter().any(|h| h.pending) { return Ok(rows); }
+    let bought = async {
+        let fills = crate::venues::intl::resting::fills_of(client, crate::venues::ownership::resting_ids(token).await?).await?;
+        crate::venues::ownership::net_bought(token, &fills).await
+    }.await;
+    match bought {
+        Ok(b) => Ok(crate::helpers::db::merge_holdings(rows, b)),
+        // One viper's unread quote does not cost another its position.
+        Err(e) if confirmed => {
+            warn!("⚠️ Orders on token {token} not readable ({e:#}) — its unconfirmed quotes wait");
+            Ok(crate::helpers::db::merge_holdings(rows, Vec::new()))
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -728,33 +804,39 @@ pub async fn reconcile_orphaned_positions(
             .filter(|b| *b > dec!(0))
             .unwrap_or(dec!(0.50));
 
-        // Try to recover real entry price AND originating strategy from the entry log
-        // written at order time.  This is the authoritative source — the bot writes a
-        // row to the entries DB immediately after each successful place_limit_order, so
-        // if the bot crashed mid-session both the cost basis and the strategy name are
-        // preserved.  Using the recorded strategy avoids misattributing ArbitrageStrategy
-        // or GboostStrategy orphans to MomentumStrategy simply because Momentum happens
-        // to be first in the registry's adoption_order list.
-        //
-        // If no log entry exists (e.g. entry predates this feature, or logs dir was wiped),
-        // fall back to the first available strategy in adoption_order and a discounted bid.
-        let db_entry = metrics::lookup_entry_from_csv(&token_id.to_string()).await;
-        let (avg_entry, logged_strategy) = match db_entry {
-            Some((real_entry, ref strat)) if !strat.is_empty() => {
-                warn!(" RECONCILE: Recovered entry_price={:.4} strategy={} for token {} from entry log",
-                    real_entry, strat, token_id);
-                (real_entry, Some(strat.clone()))
-            }
-            Some((real_entry, _)) => {
-                warn!(" RECONCILE: Recovered entry_price={:.4} for token {} (no strategy in log)", real_entry, token_id);
-                (real_entry, None)
-            }
-            None => {
-                // No log found — credit an artificial entry below current bid so profit_margin
-                // is immediately above every strategy's take-profit threshold on the next tick.
-                (current_bid * (dec!(1) - crate::config::RECONCILE_ADOPTED_ENTRY_DISCOUNT), None)
-            }
+        // [B186] Only what the engine's own records show it bought, and never
+        // more than that: the rest of the wallet is the operator's, and a viper
+        // that adopts it will sell it.
+        let holdings = match engine_holdings(client, token_id.as_str()).await {
+            Ok(h) => h,
+            Err(e) => { warn!("⚠️ RECONCILE: the engine's records for token {} could not be read ({:#}) — skipping adopt", token_id, e); continue; }
         };
+        if holdings.is_empty() {
+            info!("🤝 RECONCILE: {:.4} {} shares of token {} were not bought by DRADIS — left alone", actual_shares, side_label, token_id);
+            continue;
+        }
+        let mut unclaimed = actual_shares;
+        for holding in holdings {
+        let elsewhere = !holding.squadron_id.is_empty() && holding.squadron_id != squadron_id;
+        let engine_shares = holding.shares;
+        let seeded_shares = engine_shares.min(unclaimed);
+        if seeded_shares < crate::config::MIN_ORDER_SHARES { continue; }
+        unclaimed -= seeded_shares;
+        if elsewhere {
+            info!("🤝 RECONCILE: {:.4} {} shares of token {} are {}'s in squadron {} — left to it", seeded_shares, side_label, token_id, holding.strategy, holding.squadron_id);
+            continue;
+        }
+        if holding.pending { crate::helpers::db::confirm_engine_row(&holding.squadron_id, &holding.strategy, token_id.as_str(), seeded_shares).await; }
+        if engine_shares > seeded_shares {
+            warn!(" RECONCILE: token {} — {} bought {:.4} but the wallet has {:.4} for it: shares left while the engine was down",
+                  token_id, holding.strategy, engine_shares, seeded_shares);
+        }
+        let logged_strategy = Some(holding.strategy);
+        let recorded_price = holding.entry_price > dec!(0);
+        // Without a recorded price, an artificial one below the bid puts the
+        // position above every take-profit on the next tick.
+        let avg_entry = if recorded_price { holding.entry_price }
+            else { current_bid * (dec!(1) - crate::config::RECONCILE_ADOPTED_ENTRY_DISCOUNT) };
 
         // Determine which strategy should own this position.
         // Priority: (1) strategy recorded in the entry log, (2) MakerStrategy when the
@@ -774,49 +856,6 @@ pub async fn reconcile_orphaned_positions(
         };
 
         if let Some(strategy_name) = adopted_strategy {
-            // Seed from what the engine attributed, not from the wallet.
-            //
-            // `actual_shares` is a raw `balance_allowance` reading: the whole
-            // wallet's holding of this token, with no notion of which strategy
-            // bought what. Seeding a position with it hands the strategy shares it
-            // never bought, and because an exit sells the in-memory size, a stop
-            // after a restart would liquidate them. This was the last surviving
-            // path to the 2026-10-03 Helm loss: the database side of that fix
-            // cannot reach here, because this runs before any row is consulted.
-            //
-            // Capped, never raised: if the wallet holds LESS than the row claims,
-            // something was sold or settled while the engine was down and the
-            // wallet is the truth. A position with no engine-attributed row was
-            // adopted from chain and has nothing better than the wallet figure,
-            // which is the case this whole function was written for.
-            let seeded_shares = match crate::helpers::db::attributed_shares_for_token(
-                &strategy_name, &token_id.to_string(),
-            ).await {
-                Some((attributed, baseline)) if actual_shares > attributed => {
-                    warn!(
-                        " RECONCILE: wallet holds {:.4} of token {} but only {:.4} is attributed to {} \
-                         (baseline at entry {:.4}) — seeding the attributed size. The extra {:.4} share(s) \
-                         are not this strategy's and an exit must not sell them.",
-                        actual_shares, token_id, attributed, strategy_name, baseline,
-                        actual_shares - attributed,
-                    );
-                    attributed
-                }
-                Some((attributed, _)) => {
-                    // Wallet at or below the attribution: a sale or settlement
-                    // happened while the engine was down.
-                    if attributed > actual_shares {
-                        warn!(
-                            " RECONCILE: token {} attributed {:.4} to {} but the wallet holds {:.4} — \
-                             seeding the wallet, which means shares left while the engine was down.",
-                            token_id, attributed, strategy_name, actual_shares,
-                        );
-                    }
-                    actual_shares
-                }
-                None => actual_shares,
-            };
-
             let mut pos_map = positions.lock().await;
 
             pos_map.insert(PositionKey::new(squadron_id, strategy_name.clone(), market.clone()), Position {
@@ -830,11 +869,15 @@ pub async fn reconcile_orphaned_positions(
                 paired_leg_token_id: None, entry_fee: Decimal::ZERO, // fixed up below
             });
 
-            let source = if logged_strategy.is_some() { "DB" } else {
+            let source = if recorded_price { "DB" } else {
                 &format!("discount@{:.0}%", crate::config::RECONCILE_ADOPTED_ENTRY_DISCOUNT * dec!(100))
             };
             warn!(" RECONCILE: Adopted {} {} shares for token {} under [{}] — avg_entry={:.4} (source={}, current_bid={:.4})",
-                actual_shares, side_label, token_id, strategy_name, avg_entry, source, current_bid);
+                seeded_shares, side_label, token_id, strategy_name, avg_entry, source, current_bid);
+        }
+        }
+        if unclaimed >= crate::config::MIN_ORDER_SHARES {
+            info!("🤝 RECONCILE: {:.4} more {} shares of token {} were not bought by DRADIS — left alone", unclaimed, side_label, token_id);
         }
     }
 
@@ -1605,8 +1648,12 @@ pub async fn quick_confirm_fill(
 
     // FAK orders are self-cancelling at the exchange (evaluate-and-discard).
     // There are no resting FAK orders to cancel, so skip straight to the fill check.
-    let req2 = OrdersRequest::builder().asset_id(token_id).build();
-    if !(match client.orders(&req2, None).await { Ok(p) => p.data.is_empty(), Err(_) => true }) {
+    // [E147] The operator's order on the token says nothing about ours.
+    let resting = match crate::venues::intl::resting::list(client, Some(token_id)).await {
+        Ok(open) => !crate::venues::intl::resting::ours(client, open).await.0.is_empty(),
+        Err(_) => false,
+    };
+    if resting {
         let mut pos_map = positions.lock().await;
         if let Some(pos) = pos_map.get_mut(&PositionKey::new(squadron_id, strategy_name, market_id_from_u256(token_id))) {
             pos.fill_confirmed_at = Some(Utc::now());

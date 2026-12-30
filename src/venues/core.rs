@@ -463,6 +463,13 @@ pub struct OpenOrder {
     pub tif: TimeInForce,
     /// The hedge-partner market for a paired arb leg, when the venue/tracker knows it.
     pub pair_market: Option<MarketId>,
+    /// The client id the venue echoes, empty when it was placed without one.
+    /// `None` on a venue that has no client ids.
+    pub client_ref: Option<String>,
+    /// When the venue says it was created.
+    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Was it placed with this engine's API key? `None` when the venue does not say.
+    pub own_key: Option<bool>,
 }
 
 impl OpenOrder {
@@ -632,6 +639,12 @@ pub trait Execution: Send + Sync {
     /// sweep, because it reports success.
     async fn open_orders(&self) -> Result<Vec<OpenOrder>> {
         anyhow::bail!("this venue does not implement open_orders()")
+    }
+
+    /// [E147] Every resting order on the account, whoever placed it, for the
+    /// startup sweep. [`Self::open_orders`] unless that covers less.
+    async fn account_orders(&self) -> Result<Vec<OpenOrder>> {
+        self.open_orders().await
     }
 
     /// What the venue says about ONE of this engine's own orders, by id, or

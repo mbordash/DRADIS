@@ -4,6 +4,12 @@ Customer-facing notes, one entry per Marketplace version, newest first. The
 short form at the top of each entry is what goes in the AWS Marketplace
 version's release notes field; the detail below it is the full account.
 
+## Next (unreleased)
+
+- **DRADIS cancels only its own orders.** Orders you or another program place on the same account are left alone when the engine starts, stops, changes market or stands a squadron down. Before, a live start canceled every resting order on the account, and on Polymarket International so did every market change. The Control Tower shows how many a start left alone, and on which markets. **On the first start after this update**, orders placed by an older version are recognized by the engine's position records. That is a guess: an old order without a record is left on the book, and an order of yours on a contract a viper holds or is quoting can be canceled. Check your open orders once after that start.
+- **Shares you bought by hand stay yours (Polymarket International).** If you held shares in a market a squadron trades, a viper could take them over and sell them. The Maker could also mistake them for its own quote filling. Both now go by the exchange's count for the engine's own orders. After a restart or a market change, a viper now takes back only what its own confirmed records, or the exchange's count for its own orders, show it bought. A holding none of them explains is listed as `ChainAdopted`, which no viper touches. Shares you hold on top of a viper's own position are left alone too, but are not listed separately. **Update while your vipers are flat if you can**: a quote that fills during this update, or a position an older version took back from the wallet, may have no such record, and is then left to settle with no viper managing it.
+- **Kalshi and Polymarket US:** after a restart, a quote that had not filled is no longer mistaken for a position because you hold the same contracts yourself.
+
 ## 2.2.3 (unreleased)
 
 - **Closing Sniper: a steadier Min Strike Distance.** The typical price move it measures against was read from one price a minute, so the same market could read about 14% nearer or farther depending on which second those prices fell on, and near the minimum that alone could decide a buy. It now uses every overlapping move. The minimum you set keeps its meaning.

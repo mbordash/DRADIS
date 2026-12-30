@@ -1338,6 +1338,10 @@ struct StatusResponse {
     /// the daily drawdown limit, one row per guard scope it last found
     /// tripped. Empty is the trading case.
     trading_halts: Vec<crate::vipers::DrawdownHalt>,
+    /// [E147] Resting orders the last start found on the account that DRADIS
+    /// did not place, and left alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    other_orders: Option<crate::venues::ownership::OtherOrders>,
 }
 
 
@@ -1400,6 +1404,7 @@ async fn get_status(State(s): State<ApiState>) -> Response {
         venue_trading_paused: crate::helpers::venue_status::snapshot(),
         odds_feed: crate::raptors::sports_ledger::odds_feed_health(),
         trading_halts: crate::vipers::drawdown_halts(),
+        other_orders: crate::venues::ownership::other_orders(),
     }).into_response()
 }
 
@@ -1840,7 +1845,7 @@ async fn get_position_quotes(State(s): State<ApiState>, Query(q): Query<AssetQue
         // Write the mid through so every DB-derived consumer inherits the
         // freshness instead of waiting for the next 300s sweep.
         //
-        // `refresh_position_mark`, NOT `update_position_current_price`: the
+        // `refresh_position_mark`, which does not confirm the row: the
         // latter also confirms the row, and a book existing is not evidence a
         // fill happened. See that function's doc for the fabricated-trade chain
         // that caused. Skipped entirely in read-only mode, where a GET must not
@@ -2435,7 +2440,7 @@ async fn pull_partner_bid_after_close_now<V: Execution + ?Sized>(
             continue;
         }
         let orders = match tokio::time::timeout(ten, venue.open_orders()).await {
-            Ok(Ok(o)) => o,
+            Ok(Ok(o)) => crate::venues::ownership::split(o).await.ours,
             Ok(Err(e)) => {
                 warn!("Close Now: could not read the open orders to pull {strategy}'s partner bid on {partner}: {e} — it stays on the book");
                 continue;

@@ -644,7 +644,20 @@ pub fn sports_maker_fee_rate() -> Decimal { dec!(0.0175) }
 #[cfg(feature = "us_retail")]
 pub fn sports_maker_fee_rate() -> Decimal { Decimal::ZERO }
 
-/// Cancel every resting order the VENUE reports, before trading begins.
+/// What a listed order can be, as (leg, direction). Kalshi lists every order on
+/// the YES book, where a sell is a YES sell or a NO buy; the others name the leg.
+#[cfg(feature = "kalshi")]
+pub fn order_readings(listed: &core::MarketId, side: core::Side) -> Vec<(core::MarketId, core::Side)> {
+    let (ticker, yes) = kalshi::split_market_id(listed.as_str());
+    let flipped = match side { core::Side::Buy => core::Side::Sell, core::Side::Sell => core::Side::Buy };
+    vec![(listed.clone(), side), (core::MarketId::new(kalshi::leg_id(&ticker, !yes)), flipped)]
+}
+#[cfg(not(feature = "kalshi"))]
+pub fn order_readings(listed: &core::MarketId, side: core::Side) -> Vec<(core::MarketId, core::Side)> {
+    vec![(listed.clone(), side)]
+}
+
+/// Cancel the resting orders an earlier run left, before trading begins.
 ///
 /// A crashed or restarted session leaves its GTC orders working. Polymarket
 /// International has swept them at startup since the beginning (`main.rs`), but
@@ -657,6 +670,8 @@ pub fn sports_maker_fee_rate() -> Decimal { Decimal::ZERO }
 /// Asks the venue what is actually open rather than trusting local state, which is
 /// the whole point — local state is what was lost. A venue with no open-orders
 /// surface returns an empty list and this is a no-op.
+///
+/// [E147] Only DRADIS's own orders are canceled; see [`ownership`].
 ///
 /// Failures are logged and never fatal. Refusing to start because a cancel failed
 /// would leave the same orders working with no engine at all, which is strictly
@@ -671,14 +686,13 @@ pub async fn cancel_leftover_orders_at_startup<V: core::Execution + ?Sized>(
 ) {
     // NEVER cancel while simulating.
     //
-    // The sweep cannot tell its own leftovers from the account's other orders —
-    // Kalshi lists the whole account with no filter by series, ticker or client
-    // order id. A Kalshi or Polymarket US account is a RETAIL account that a
+    // This gate dates from when the sweep could not tell its own leftovers from
+    // the account's other orders. A Kalshi or Polymarket US account is a RETAIL account that a
     // human also uses. (This comment used to add that the self-custody intl
     // wallet was fine "because nothing else trades it" — disproved in production
     // on 2026-09-01, when a ghost-mode restart ran the intl legacy sweep against
     // a wallet the operator also trades by hand. The intl paths now carry the
-    // same gate: `squadron::cancel_all_orders_unless_simulating`.)
+    // same gate: `squadron::cancel_our_orders_unless_simulating`.)
     //
     // So consider the AMI's default first-run posture: a customer connects their
     // personal account to evaluate DRADIS, ghost mode is on, the engine will never
@@ -701,37 +715,7 @@ pub async fn cancel_leftover_orders_at_startup<V: core::Execution + ?Sized>(
         return;
     }
 
-    let open = match venue.open_orders().await {
-        Ok(o) => o,
-        Err(e) => {
-            // Says "unchecked", never "clean". A venue that cannot list its open
-            // orders has not told us there are none.
-            tracing::warn!("⚠️ Startup cancel SKIPPED — could not list open orders ({e}). \
-                            Any order left working by a previous session is still live and \
-                            unmanaged until its market is next traded.");
-            return;
-        }
-    };
-    if open.is_empty() {
-        tracing::info!("✅ Startup cancel: no leftover orders from a previous session");
-        return;
-    }
-    tracing::info!("🧹 Startup cancel: {} leftover order(s) from a previous session", open.len());
-    let mut failed = 0usize;
-    for ord in &open {
-        if let Err(e) = venue.cancel(ord.order_id.clone()).await {
-            failed += 1;
-            tracing::warn!("⚠️ Startup cancel failed for {} ({}): {e}", ord.order_id, ord.market);
-        }
-    }
-    if failed == 0 {
-        tracing::info!("✅ Startup cancel complete ({} order(s))", open.len());
-    } else {
-        tracing::error!(
-            "❌ Startup cancel: {}/{} order(s) could not be cancelled — they are still working on the venue",
-            failed, open.len(),
-        );
-    }
+    ownership::sweep_at_startup(venue).await;
 }
 
 /// Venue-neutral order lifecycle engine (Option C). Compiled for every venue;
@@ -747,6 +731,9 @@ pub mod pause;
 /// International has no lookup by order, so part of it is unused there.
 #[cfg_attr(feature = "intl_clob", allow(dead_code))]
 pub mod journal;
+
+/// [E147] Which of the account's orders are DRADIS's.
+pub mod ownership;
 pub mod unknown;
 
 /// [B79] Rebuilds a squadron's in-memory positions from its open rows. Used by
@@ -962,6 +949,7 @@ mod startup_sweep_gate_tests {
             filled_qty: dec!(0),
             tif: TimeInForce::Gtc,
             pair_market: None,
+            client_ref: None, created_at: None, own_key: None,
         }
     }
 
@@ -980,20 +968,6 @@ mod startup_sweep_gate_tests {
         super::cancel_leftover_orders_at_startup(&venue, true).await;
         assert_eq!(venue.cancels.load(Ordering::SeqCst), 0,
             "simulating is a promise not to touch the account");
-    }
-
-    /// The other half of the v1.0.9 decision must survive too: a LIVE startup
-    /// still asks the venue what is open and sweeps every leftover, because a
-    /// crashed session's GTC orders are exactly what local state cannot know.
-    #[tokio::test]
-    async fn a_live_startup_still_sweeps_every_leftover_order() {
-        let venue = CountingVenue {
-            open: vec![resting_order("ord-1"), resting_order("ord-2")],
-            cancels: AtomicUsize::new(0),
-        };
-        super::cancel_leftover_orders_at_startup(&venue, false).await;
-        assert_eq!(venue.cancels.load(Ordering::SeqCst), 2,
-            "a live startup must sweep all leftovers the venue reports");
     }
 }
 

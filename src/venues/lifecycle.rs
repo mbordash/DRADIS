@@ -906,9 +906,13 @@ impl OrderLifecycle {
                 (Vec::new(), false)
             }
         };
+        // [E147] The operator's own order is no sign that a pair's missing leg
+        // is still working.
+        let split = crate::venues::ownership::split(venue_open.clone()).await;
+        let foreign: HashSet<&str> = if split.checked { split.others.iter().map(|o| o.order_id.0.as_str()).collect() } else { HashSet::new() };
         let venue_resting: HashSet<String> = venue_open
             .iter()
-            .filter(|o| o.is_resting() && o.remaining_qty() > Decimal::ZERO)
+            .filter(|o| !foreign.contains(o.order_id.0.as_str()) && o.is_resting() && o.remaining_qty() > Decimal::ZERO)
             .map(|o| o.market.as_str().to_string())
             .collect();
         let venue_open_filled: HashMap<String, Decimal> = venue_open
@@ -1847,7 +1851,7 @@ mod resting_quote_tests {
 
     fn open(id: &str, leg: &str, placed: Decimal, filled: Decimal) -> OpenOrder {
         OpenOrder { order_id: OrderId(id.into()), market: MarketId::new(leg), side: Side::Buy, price: dec!(0.30),
-            original_qty: placed, filled_qty: filled, tif: TimeInForce::Gtc, pair_market: None }
+            original_qty: placed, filled_qty: filled, tif: TimeInForce::Gtc, pair_market: None, client_ref: None, created_at: None, own_key: None }
     }
 
     fn event(id: &str, leg: &str, filled: Decimal, price: Decimal) -> FillEvent {

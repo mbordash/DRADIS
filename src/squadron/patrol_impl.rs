@@ -198,8 +198,6 @@ async fn find_intl_ultra(
 const EXCHANGE_NORMAL:   Address = address!("0xE111180000d2663C0091e4f400237545B87B996B");
 const EXCHANGE_NEG_RISK: Address = address!("0xe2222d279d744050d28e00520010520000310F59");
 
-const MAX_CANCEL_RETRIES: u32 = 5;
-const BASE_CANCEL_RETRY_DELAY_MS: u64 = 200;
 
 /// How often a single-market squadron asks the venue whether its market still
 /// accepts orders. Operational plumbing on the same footing as the deploy
@@ -980,10 +978,10 @@ impl Squadron {
                     // intl path has no `flatten_before_stand_down`, and the
                     // dialog says "flattened or left to settle" for that reason.
                     crate::helpers::watchdog::enter(crate::helpers::watchdog::Phase::MarketRotate);
-                    if !cancel_all_orders_unless_simulating(trading_client.as_ref()).await {
+                    if !cancel_our_orders_unless_simulating(trading_client.as_ref()).await {
                         error!(
-                            "❌ Squadron [{}] stand-down: failed to cancel all orders after {} attempts — resting orders may remain open.",
-                            self.id, MAX_CANCEL_RETRIES,
+                            "❌ Squadron [{}] stand-down: failed to cancel all of DRADIS's orders — some may remain open.",
+                            self.id,
                         );
                     }
                     self.cancel_ws();
@@ -1027,9 +1025,9 @@ impl Squadron {
                     }
                     info!("🔄 Market switch detected — restarting trading loop with new market context");
                     crate::helpers::watchdog::enter(crate::helpers::watchdog::Phase::MarketRotate);
-                    let cancel_success = cancel_all_orders_unless_simulating(trading_client.as_ref()).await;
+                    let cancel_success = cancel_our_orders_unless_simulating(trading_client.as_ref()).await;
                     if !cancel_success {
-                        error!("❌ Failed to cancel all orders after {} attempts. Proceeding with market switch, but orders may remain open.", MAX_CANCEL_RETRIES);
+                        error!("❌ Failed to cancel all of DRADIS's orders. Proceeding with market switch, but some may remain open.");
                     }
 
                     { phantom_cooldowns.lock().await.clear(); }
@@ -1388,8 +1386,8 @@ impl Squadron {
                             // clears them at resolution. Same treatment the
                             // rotation arm gives them.
                             crate::helpers::watchdog::enter(crate::helpers::watchdog::Phase::MarketRotate);
-                            if !cancel_all_orders_unless_simulating(trading_client.as_ref()).await {
-                                error!("❌ Failed to cancel all orders after {} attempts. Standing down anyway; the venue clears the rest at resolution.", MAX_CANCEL_RETRIES);
+                            if !cancel_our_orders_unless_simulating(trading_client.as_ref()).await {
+                                error!("❌ Failed to cancel all of DRADIS's orders. Standing down anyway; the venue clears the rest at resolution.");
                             }
                             self.stand_down();
                             // Retired, not removed: the entry lingers, stood
@@ -2115,8 +2113,13 @@ impl Squadron {
                                     // has already left the book and reports no matched
                                     // size at all. What the venue does report is cumulative,
                                     // so the sweep's earlier bookings come off first.
+                                    // [B186] An ask that has left the book is asked about
+                                    // by its id: the wallet may hold the operator's shares.
+                                    let own = if cancel.ask_found { None } else {
+                                        crate::helpers::balance::filled_on_last_order(&trading_client, &sq_key, &sn, &tid_m, Some(rest.price)).await
+                                    };
                                     let matched = resting_exit::lift_since_booking(
-                                        cancel.ask_found, cancel.ask_matched, rest.booked, prior_shares);
+                                        cancel.ask_found || own.is_some(), own.unwrap_or(cancel.ask_matched), rest.booked, prior_shares);
                                     let lifted = resting_exit::lift_at_pull(prior_shares, held, matched);
 
                                     if lifted >= config::MIN_ORDER_SHARES {
@@ -2140,7 +2143,9 @@ impl Squadron {
                                         ).await;
                                         last_trade_time.insert(sn.clone(), Instant::now());
 
-                                        if held < config::MIN_ORDER_SHARES {
+                                        // [B186] The wallet may also hold the operator's shares.
+                                        let remaining = resting_exit::remaining_after(prior_shares, lifted, held);
+                                        if remaining < config::MIN_ORDER_SHARES {
                                             // Nothing left — the stop has nothing to do.
                                             positions.lock().await.remove(&pos_key);
                                             token_ownership.lock().await.remove(&tid_m);
@@ -2152,10 +2157,10 @@ impl Squadron {
                                         // Partial lift: the stop still wants the rest out, and
                                         // the FAK that follows nets the entry fee left with it.
                                         if let Some(p) = positions.lock().await.get_mut(&pos_key) {
-                                            p.shares = held;
+                                            p.shares = remaining;
                                             p.entry_fee = bk.entry_fee_left;
                                         }
-                                    } else if resting_exit::reprice_outcome(cancel.ask_found, lifted)
+                                    } else if resting_exit::reprice_outcome(cancel.ask_found || own.is_some(), lifted)
                                         == resting_exit::RepriceOutcome::AwaitSweep
                                     {
                                         // The ask was NOT on the book to pull and the chain shows
@@ -2276,7 +2281,8 @@ impl Squadron {
                                                 // under management and retry the exit after the cooldown.
                                                 warn!("⚠️ EXIT rejected but {:.4} shares still held on-chain [{}]: settlement lag — holding position, retrying exit in {}s",
                                                       held, sn, exit_retry_cooldown_secs);
-                                                if let Some(p) = positions.lock().await.get_mut(&pos_key) { p.shares = held; }
+                                                // [B186] Down to the wallet, never up to it.
+                                                if let Some(p) = positions.lock().await.get_mut(&pos_key) { p.shares = p.shares.min(held); }
                                                 last_trade_time.insert(sn.clone(), Instant::now());
                                                 // Bug #6: placement was rejected — clear the viper's exit-signal
                                                 // cooldown so it can re-emit the exit after EXIT_RETRY_COOLDOWN.
@@ -2535,7 +2541,7 @@ impl Squadron {
                                                 metrics::record_trade(&scope, fees_m, sn.clone(), params.market_name.clone(), side_of(&tid).to_string(), re_m, aep_exit, rs_m, pnl_m, reason.clone()).await;
                                                 if let Some(pool) = db::pool_for(&asset_lc) {
                                                     if remainder_m >= config::MIN_ORDER_SHARES {
-                                                        db::update_position_from_chain(&pool, tid_m.as_str(), remainder_m, re_m, None).await;
+                                                        db::update_position_from_chain(&pool, &sn, tid_m.as_str(), remainder_m, re_m, None).await;
                                                     } else {
                                                         db::close_open_position(&pool, &sn, &tid_m.to_string()).await;
                                                     }
@@ -2665,7 +2671,7 @@ impl Squadron {
                                                     warn!("⚠️ PAIRED EXIT [{}]: venue sold {:.4} of {:.4} shares on the other leg — {:.4} retained and still claimed; the orphan sweep flattens them", sn, st.filled, p.shares, st.remainder);
                                                     if st.filled >= config::MIN_ORDER_SHARES {
                                                         let (rem, avg) = (st.remainder, p.avg_entry);
-                                                        tokio::spawn(async move { if let Some(pool) = db::pool_for(&asset_c) { db::update_position_from_chain(&pool, &tid_cp, rem, avg, None).await; } });
+                                                        tokio::spawn(async move { if let Some(pool) = db::pool_for(&asset_c) { db::update_position_from_chain(&pool, &sn_cp, &tid_cp, rem, avg, None).await; } });
                                                     }
                                                 }
                                             }
@@ -3204,7 +3210,7 @@ impl Squadron {
                                                 }
                                                 let sq_bal = squadron_id.clone();
                                                 tokio::spawn(async move {
-                                                    if let Ok(true) = sync_position_balance(&sq_bal, &cl_s, &ps_s, &sn_s, &tn_s, Some(&pc_s), primary_baseline, primary_wait_secs, &to_s, sync_post_only_a).await {
+                                                    if let Ok(true) = sync_position_balance(&sq_bal, &cl_s, &ps_s, &sn_s, &tn_s, Some(&pc_s), primary_baseline, primary_wait_secs, &to_s, sync_post_only_a, false).await {
                                                         // Update to confirmed (Mission In-Flight) + record entry
                                                         if let Some(pool) = db::pool_for(&asset_a) {
                                                             db::confirm_position_status(&pool, &db_sn_a, &db_tid_a).await;
@@ -3249,7 +3255,7 @@ impl Squadron {
                                                 }
                                                 let sq_bal = squadron_id.clone();
                                                 tokio::spawn(async move {
-                                                    if let Ok(true) = sync_position_balance(&sq_bal, &cl_p, &ps_p, &sn_p, &tn_p, Some(&pc_p), pair_baseline, pair_wait_secs, &to_p, sync_post_only_b).await {
+                                                    if let Ok(true) = sync_position_balance(&sq_bal, &cl_p, &ps_p, &sn_p, &tn_p, Some(&pc_p), pair_baseline, pair_wait_secs, &to_p, sync_post_only_b, false).await {
                                                         // Update to confirmed (Mission In-Flight) + record entry
                                                         if let Some(pool) = db::pool_for(&asset_b) {
                                                             db::confirm_position_status(&pool, &db_sn_b, &db_tid_b).await;
@@ -3439,7 +3445,7 @@ impl Squadron {
                                         }
                                         let sq_bal = squadron_id.clone();
                                         tokio::spawn(async move {
-                                            if let Ok(true) = sync_position_balance(&sq_bal, &cl_s, &ps_s, &sn_s, &tn_s, Some(&pc_s), primary_baseline, primary_wait_secs, &to_s, false).await {
+                                            if let Ok(true) = sync_position_balance(&sq_bal, &cl_s, &ps_s, &sn_s, &tn_s, Some(&pc_s), primary_baseline, primary_wait_secs, &to_s, false, false).await {
                                                 // Update to confirmed (Mission In-Flight) + record entry
                                                 if let Some(pool) = db::pool_for(&asset_s) {
                                                     db::confirm_position_status(&pool, &db_sn_s, &db_tid_s).await;
@@ -3576,7 +3582,7 @@ impl Squadron {
                                             let epoch_key = pk.clone();
                                             let sq_bal = squadron_id.clone();
                                             tokio::spawn(async move {
-                                                if let Ok(true) = sync_position_balance(&sq_bal, &cl_m, &ps_m, &sn_m, &p.token_id, Some(&pc_m), dec!(0), crate::helpers::balance::MAX_WAIT_SECS_WINDOW, &to_m, true).await {
+                                                if let Ok(true) = sync_position_balance(&sq_bal, &cl_m, &ps_m, &sn_m, &p.token_id, Some(&pc_m), dec!(0), crate::helpers::balance::MAX_WAIT_SECS_WINDOW, &to_m, true, true).await {
                                                     // Shares exist — but are they THIS quote's? If the
                                                     // epoch moved, this quote was pulled or replaced and
                                                     // the fill belongs to whatever came after it.
@@ -3655,9 +3661,18 @@ impl Squadron {
                                         // pull, a single immediate balance check read 0, the
                                         // position was dropped and rode unmanaged to $0
                                         // settlement, −$3.84).
+                                        let own_fill = if m < config::MIN_ORDER_SHARES && !order_found {
+                                            crate::helpers::balance::filled_on_last_order(&trading_client, &sq_key, &sn, &tok, None).await
+                                        } else { None };
                                         if m >= config::MIN_ORDER_SHARES {
                                             m
+                                        } else if let Some(f) = own_fill {
+                                            // [B186] The order's own count, which no wallet
+                                            // reading can give when the operator holds the
+                                            // same token.
+                                            f
                                         } else if !order_found {
+                                            let quoted = positions.lock().await.get(&pk).map(|p| p.shares);
                                             let mut held = crate::helpers::balance::onchain_balance_for_token(&trading_client, &tok).await;
                                             let mut attempt = 1u32;
                                             while held < config::MIN_ORDER_SHARES && attempt < config::SETTLEMENT_LAG_RETRY_ATTEMPTS {
@@ -3678,7 +3693,7 @@ impl Squadron {
                                             // The venue-reported `m` above needs no such
                                             // correction: it is this order's own matched size.
                                             let others = match db::pool_for(&asset_lc) {
-                                                Some(pool) => db::attributed_shares_other_strategies(
+                                                Some(pool) => db::shares_not_this_vipers(
                                                     &pool, tok.as_str(), &sn,
                                                 ).await,
                                                 None => dec!(0),
@@ -3686,12 +3701,18 @@ impl Squadron {
                                             if others > dec!(0) {
                                                 warn!(
                                                     "⚠️ Maker quote-pull [{}]: wallet holds {:.4} of {} but {:.4} is \\
-                                                     attributed to other strategies — adopting {:.4} as this quote's \\
+                                                     somebody else's — adopting {:.4} as this quote's \\
                                                      fill. Adopting the wallet total would claim another viper's shares.",
                                                     sn, held, tok, others, (held - others).max(dec!(0)),
                                                 );
                                             }
-                                            (held - others).max(dec!(0))
+                                            // [B186] Nor more than was quoted.
+                                            // By now the order's own count may have caught up.
+                                            let own = match crate::helpers::balance::bought_so_far(&trading_client, &sq_key, &sn, &tok).await {
+                                                Some(n) => n,
+                                                None => (held - others).max(dec!(0)),
+                                            };
+                                            quoted.map_or(own, |q| own.min(q))
                                         } else {
                                             // Order was found on the book and cancelled with
                                             // sub-threshold matched size — genuinely unfilled.
@@ -3717,7 +3738,7 @@ impl Squadron {
                                             pending_orders.lock().await.remove(&pk);
                                             let side = side_of(&tok).to_string();
                                             if let Some(pool) = db::pool_for(&asset_lc) {
-                                                db::update_position_from_chain(&pool, tok.as_str(), matched, ep, None).await;
+                                                db::update_position_from_chain(&pool, &sn, tok.as_str(), matched, ep, None).await;
                                                 db::confirm_position_status(&pool, &sn, tok.as_str()).await;
                                             }
                                             metrics::record_entry(&scope, sn.clone(), tok.to_string(), mn.clone(), side.clone(), ep, matched).await;
@@ -3839,8 +3860,11 @@ impl Squadron {
                                     // partial the sweep had written 21s earlier, on top of
                                     // the entry bid's own 7.35 fill, and closed a 7.35-share
                                     // position as 17.98 shares sold.
+                                    let own = if cancel.ask_found { None } else {
+                                        crate::helpers::balance::filled_on_last_order(&trading_client, &sq_key, &sn, &tok, Some(stale_price)).await
+                                    };
                                     let venue_lift = resting_exit::lift_since_booking(
-                                        cancel.ask_found, cancel.ask_matched, already_booked, live_shares);
+                                        cancel.ask_found || own.is_some(), own.unwrap_or(cancel.ask_matched), already_booked, live_shares);
                                     // Cross-check the chain, once and without sleeping in
                                     // the tick: a fully lifted ask has already left the
                                     // open-orders list, and the only reading trusted here is
@@ -3849,7 +3873,7 @@ impl Squadron {
                                     let held = onchain_balance_for_token(&trading_client, &tok).await;
                                     let chain_lift = resting_exit::chain_drop(ask_baseline, held);
                                     let matched = venue_lift.max(chain_lift);
-                                    let outcome = resting_exit::reprice_outcome(cancel.ask_found, matched);
+                                    let outcome = resting_exit::reprice_outcome(cancel.ask_found || own.is_some(), matched);
 
                                     if outcome == resting_exit::RepriceOutcome::BookLift {
                                         // Lifted while we were deciding. Book that slice
@@ -4104,8 +4128,11 @@ impl Squadron {
                     &trading_client, &pk.market, RestingSide::Both).await;
                 // Only the ask's fill is an exit, and only the part the sweep
                 // has not already booked.
+                let own = if cancel.ask_found { None } else {
+                    crate::helpers::balance::filled_on_last_order(&trading_client, &pk.squadron, &pk.strategy, &pk.market, Some(rec.price)).await
+                };
                 let mut matched = resting_exit::lift_since_booking(
-                    cancel.ask_found, cancel.ask_matched, rec.booked, rec.shares);
+                    cancel.ask_found || own.is_some(), own.unwrap_or(cancel.ask_matched), rec.booked, rec.shares);
                 // An ask that already vanished has no order left to report a
                 // matched size, so the wallet is the only witness to a lift. Read
                 // it with the same settlement-lag retries the stop path uses,
@@ -4161,7 +4188,7 @@ impl Squadron {
     }
 }
 
-/// Cancel every resting order, retrying with exponential backoff.
+/// Cancel every resting order DRADIS placed [E147], retrying with backoff.
 ///
 /// Shared by the two paths that end a squadron's tenure on a market: the market
 /// rotation arm and event-market retirement. Returns false when every attempt
@@ -4184,7 +4211,7 @@ impl Squadron {
 /// placing API key, so the operator can see which are the engine's own), and
 /// `true` is returned: a deliberate skip is not a cancel failure, and the
 /// callers' error arms describe failures.
-pub async fn cancel_all_orders_unless_simulating(
+pub async fn cancel_our_orders_unless_simulating(
     trading_client: &polymarket_client_sdk_v2::clob::Client<
         polymarket_client_sdk_v2::auth::state::Authenticated<
             polymarket_client_sdk_v2::auth::Normal,
@@ -4195,41 +4222,7 @@ pub async fn cancel_all_orders_unless_simulating(
         crate::helpers::balance::report_resting_orders_while_simulating(trading_client).await;
         return true;
     }
-    cancel_all_orders_with_retries(trading_client).await
-}
-
-pub async fn cancel_all_orders_with_retries(
-    trading_client: &polymarket_client_sdk_v2::clob::Client<
-        polymarket_client_sdk_v2::auth::state::Authenticated<
-            polymarket_client_sdk_v2::auth::Normal,
-        >,
-    >,
-) -> bool {
-    for i in 0..MAX_CANCEL_RETRIES {
-        let delay = BASE_CANCEL_RETRY_DELAY_MS * (1 << i);
-        match tokio::time::timeout(
-            Duration::from_secs(8),
-            trading_client.cancel_all_orders(),
-        ).await {
-            Ok(Ok(_)) => {
-                info!("✅ Successfully cancelled all orders after {} retries.", i);
-                return true;
-            }
-            Ok(Err(e)) => {
-                warn!("⚠️ Failed to cancel all orders (attempt {}/{}) with error: {}", i + 1, MAX_CANCEL_RETRIES, e);
-                if i < MAX_CANCEL_RETRIES - 1 {
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
-                }
-            }
-            Err(_) => {
-                warn!("⚠️ cancel_all_orders timed out (8s) (attempt {}/{}) — retrying in {}ms", i + 1, MAX_CANCEL_RETRIES, delay);
-                if i < MAX_CANCEL_RETRIES - 1 {
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
-                }
-            }
-        }
-    }
-    false
+    crate::venues::intl::resting::cancel_ours(trading_client).await
 }
 
 /// Is a single-market squadron due to stand itself down?

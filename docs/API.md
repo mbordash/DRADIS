@@ -6,6 +6,7 @@ The engine serves a REST API on `:9000`; the Control Tower, OpenClaw and the MCP
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
+| `/api/status` | GET | Engine, venue and safety state. `other_orders`: resting orders the last start left alone because DRADIS did not place them (count, up to ten markets, when seen; not watched afterwards) |
 | `/api/health` | GET | Liveness check |
 | `/api/assets` | GET | List initialized asset pools |
 | `/api/config` | GET | Current DynamicConfig as JSON |
@@ -52,6 +53,10 @@ The engine serves a REST API on `:9000`; the Control Tower, OpenClaw and the MCP
 | `/api/migration/restore/discard` | POST | Drop a staged restore (admin-gated) |
 
 All data endpoints accept `?asset=btc` query param to scope to a specific asset pool.
+
+## External Orders (planned)
+
+A way for your own software to send orders through DRADIS, with its own key and limits. Not in any released version yet. The rules for running it alongside vipers, and the planned endpoints, are in [External Orders](EXTERNAL_ORDERS.md).
 
 ## Integrations
 
