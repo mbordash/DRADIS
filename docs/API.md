@@ -66,9 +66,12 @@ Your own software can send orders through DRADIS under `/api/external/`, with it
 openclaw skills install dradis-tactical-command
 ```
 
-Monitoring and configuration only: the skill never places or closes an order,
-moves funds, or deploys a squadron, and every config change is confirmed with you
-before it is applied. Skill definition: [`integrations/openclaw/SKILL.md`](../integrations/openclaw/SKILL.md).
+Monitoring, configuration and, if you turn it on, orders. The skill cannot buy
+until you create an [External Orders](EXTERNAL_ORDERS.md) key, switch
+External Orders on, and give the skill that key (skill 2.3.0 or later). With the key
+it can sell positions opened through External Orders even when the switch is off. DRADIS
+enforces your External Orders limits. The skill is told to confirm every config
+change and every order with you first, and it never moves funds or deploys a squadron. Skill definition: [`integrations/openclaw/SKILL.md`](../integrations/openclaw/SKILL.md).
 
 | You say                                       | Effect                                                  |
 |-----------------------------------------------|---------------------------------------------------------|
@@ -77,11 +80,14 @@ before it is applied. Skill definition: [`integrations/openclaw/SKILL.md`](../in
 | *"Show open positions with live quotes"*      | Lists in-flight positions with venue bid/ask            |
 | *"Pause GBoost on btc-open"*                  | Proposes the change, applies it after you confirm       |
 | *"Switch DRADIS to ghost mode"*               | Proposes the change, applies it after you confirm       |
+| *"Buy 5 yes on that market, 42 cents at most"* | With External Orders on: shows the order, sends it after you confirm |
 
 ```bash
 # .env — enables API key enforcement for OpenClaw
 DRADIS_API_KEY=replace-with-a-strong-random-secret
 ```
+
+To let the skill place orders, set `DRADIS_EXTERNAL_KEY` in your OpenClaw configuration to the key from Setup, Risk & Engine, External Orders. On the Marketplace image, also set `DRADIS_EXTERNAL_URL=https://<your instance>/api/external`. Start in ghost mode.
 
 ### MCP Server (Claude Desktop, Claude Code, any MCP client)
 

@@ -41,6 +41,10 @@ In the Control Tower, open Setup, then Risk & Engine, then External Orders:
 
 Start in ghost mode. Orders are then filled against the live order book and nothing reaches the venue.
 
+## Using it from OpenClaw
+
+The [DRADIS skill for OpenClaw](API.md#openclaw-natural-language-control) can send orders here from version 2.3.0 of the skill. Give it your External Orders key as `DRADIS_EXTERNAL_KEY`. It is told to show you each order and wait for your yes, but DRADIS cannot check that it did. Your limits are what DRADIS enforces.
+
 ## Limits
 
 These apply to your software only:
