@@ -341,6 +341,10 @@ fn default_anchor_obi_adverse_block()  -> Decimal { config::ANCHOR_OBI_ADVERSE_B
 fn default_anchor_max_vol_annualized() -> Decimal { config::ANCHOR_MAX_VOL_ANNUALIZED }
 fn default_anchor_max_adverse_drift_pct() -> Decimal { config::ANCHOR_MAX_ADVERSE_DRIFT_PCT }
 fn default_anchor_entry_dwell_secs() -> i64 { config::ANCHOR_ENTRY_DWELL_SECS }
+// [E151] The values the favorite rule was tested at; the same in every profile.
+fn default_anchor_favorite_min_price() -> Decimal { rust_decimal_macros::dec!(0.80) }
+fn default_anchor_favorite_max_price() -> Decimal { rust_decimal_macros::dec!(0.95) }
+fn default_anchor_favorite_minutes_left() -> i64 { 15 }
 fn default_anchor_exit_enabled()       -> bool    { config::ANCHOR_EXIT_ENABLED }
 fn default_anchor_take_profit_pct()    -> Decimal { config::ANCHOR_TAKE_PROFIT_PCT }
 fn default_anchor_exit_fair_edge()     -> Decimal { config::ANCHOR_EXIT_FAIR_EDGE }
@@ -1739,6 +1743,23 @@ pub struct DynamicConfig {
     /// ticks before it is bought; 0 is off. See `config::ANCHOR_ENTRY_DWELL_SECS`.
     #[serde(default = "default_anchor_entry_dwell_secs")]
     pub anchor_entry_dwell_secs: i64,
+    /// [E149] Record the entries Anchor would buy on its own ledger and send no
+    /// order. Off by default; exits of a position already held still go out.
+    #[serde(default)]
+    pub anchor_record_only: bool,
+    /// [E151] Buy the favorite late in the hour instead of the model's cheap
+    /// side. Off by default; see `anchor_impl::favorite_side`.
+    #[serde(default)]
+    pub anchor_favorite_mode: bool,
+    /// Lowest ask the favorite rule buys.
+    #[serde(default = "default_anchor_favorite_min_price")]
+    pub anchor_favorite_min_price: Decimal,
+    /// Asks at or above this are refused by the favorite rule.
+    #[serde(default = "default_anchor_favorite_max_price")]
+    pub anchor_favorite_max_price: Decimal,
+    /// Minutes before the close at which the favorite rule buys.
+    #[serde(default = "default_anchor_favorite_minutes_left")]
+    pub anchor_favorite_minutes_left: i64,
     /// The exit dial: off holds every fill to settlement; on sells a held
     /// position at the bid when a trigger fires in profit. See
     /// `config::ANCHOR_EXIT_ENABLED`.
@@ -2226,6 +2247,11 @@ impl Default for DynamicConfig {
             anchor_max_vol_annualized: config::ANCHOR_MAX_VOL_ANNUALIZED,
             anchor_max_adverse_drift_pct: config::ANCHOR_MAX_ADVERSE_DRIFT_PCT,
             anchor_entry_dwell_secs: config::ANCHOR_ENTRY_DWELL_SECS,
+            anchor_record_only: false,
+            anchor_favorite_mode: false,
+            anchor_favorite_min_price: default_anchor_favorite_min_price(),
+            anchor_favorite_max_price: default_anchor_favorite_max_price(),
+            anchor_favorite_minutes_left: default_anchor_favorite_minutes_left(),
             anchor_exit_enabled: config::ANCHOR_EXIT_ENABLED,
             anchor_take_profit_pct: config::ANCHOR_TAKE_PROFIT_PCT,
             anchor_exit_fair_edge: config::ANCHOR_EXIT_FAIR_EDGE,
@@ -4158,6 +4184,8 @@ mod tests {
             "anchor_max_vol_annualized",
             "anchor_max_adverse_drift_pct",
             "anchor_entry_dwell_secs",
+            "anchor_record_only", "anchor_favorite_mode",
+            "anchor_favorite_min_price", "anchor_favorite_max_price", "anchor_favorite_minutes_left",
             "anchor_exit_enabled", "anchor_take_profit_pct", "anchor_exit_fair_edge",
             "sniper_enabled", "sniper_contracts", "sniper_max_exposure_usdc", "sniper_min_ask",
             "sniper_max_ask", "sniper_hold_floor", "sniper_hold_secs", "sniper_window_secs",

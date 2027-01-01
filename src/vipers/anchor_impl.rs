@@ -105,7 +105,7 @@ use rust_decimal::Decimal;
 use tracing::{debug, info, warn};
 
 use crate::config;
-use crate::helpers::db::{ANCHOR_LANE_CONTROL, ANCHOR_LANE_ENTRY, ANCHOR_LANE_FAVORED, ANCHOR_LANE_FAVORED_CTRL, ANCHOR_LANE_SNAPSHOT};
+use crate::helpers::db::{ANCHOR_LANE_CONTROL, ANCHOR_LANE_ENTRY, ANCHOR_LANE_FAVORED, ANCHOR_LANE_FAVORED_CTRL, ANCHOR_LANE_PAPER, ANCHOR_LANE_SNAPSHOT};
 use crate::helpers::dynamic_config::DynamicConfig;
 use crate::helpers::volatility::norm_cdf;
 use crate::orchestrator::strategy::{Strategy, StrategyContext};
@@ -626,6 +626,61 @@ pub fn favored_side(r: Reading, secs_left: i64, yes: SideQuote, no: SideQuote, f
     None
 }
 
+/// [E151] The favorite entry, which replaces the model's entry while
+/// `anchor_favorite_mode` is on: with `anchor_favorite_minutes_left` to go (15),
+/// buy the side whose ask is in [`anchor_favorite_min_price`,
+/// `anchor_favorite_max_price`) (0.80 to 0.95) and hold it to settlement. No
+/// model, no volatility cap. The defaults are what was tested: one look at
+/// 4,061 Kalshi BTC hours from 2026-04 to 2026-09 paid +1.4c (se 0.5) a
+/// contract after fees on one-minute candles, choosing among the three strikes
+/// nearest the price (docs: VIPERS.md). The squadron flies one strike, so it
+/// takes fewer of them. Half a minute of window, for a tick that is late.
+pub const FAVORITE_LATE_SECS: i64 = 30;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FavoriteRule {
+    pub min_price: f64,
+    pub max_price: f64,
+    pub minutes_left: i64,
+}
+
+impl FavoriteRule {
+    pub fn from_config(dc: &DynamicConfig) -> Self {
+        Self {
+            min_price: dc.anchor_favorite_min_price.to_f64().unwrap_or(1.0),
+            max_price: dc.anchor_favorite_max_price.to_f64().unwrap_or(0.0),
+            minutes_left: dc.anchor_favorite_minutes_left,
+        }
+    }
+}
+
+/// The favorite's side and ask, or why there is none this tick. `mid_yes` is
+/// `None` on a one-sided book or a spread over 6c.
+pub fn favorite_side(rule: &FavoriteRule, secs_left: i64, mid_yes: Option<f64>, yes: SideQuote, no: SideQuote, contracts: f64) -> Result<(bool, f64), String> {
+    let entry_secs = rule.minutes_left * 60;
+    if rule.min_price >= rule.max_price {
+        return Err("favorite: Min Price is not below Max Price, so nothing can be bought".into());
+    }
+    if secs_left > entry_secs {
+        return Err(format!("favorite: waiting for {} minutes left", rule.minutes_left));
+    }
+    if secs_left <= entry_secs - FAVORITE_LATE_SECS {
+        return Err("favorite: this hour's entry moment has passed".into());
+    }
+    if mid_yes.is_none() {
+        return Err("favorite: the book is one-sided or its spread is over 6 cents".into());
+    }
+    // The dearer side is the favorite; the other is never bought, also where a
+    // band set near 0.50 would take both.
+    let (is_yes, q) = if yes.ask.unwrap_or(0.0) >= no.ask.unwrap_or(0.0) { (true, yes) } else { (false, no) };
+    let hit = q.ask.filter(|a| (rule.min_price..rule.max_price).contains(a)).map(|a| (is_yes, a, q.ask_depth));
+    match hit {
+        None => Err(format!("favorite: neither side's ask is between ${:.2} and ${:.2}", rule.min_price, rule.max_price)),
+        Some((_, _, depth)) if depth < contracts => Err("favorite: ask too thin for the size".into()),
+        Some((is_yes, ask, _)) => Ok((is_yes, ask)),
+    }
+}
+
 // ─── Exit ────────────────────────────────────────────────────────────────────
 
 /// The exit dial's parameters, read from the knobs once per evaluation.
@@ -781,6 +836,9 @@ struct Globals {
     /// row is written. The venue-neutral exposure figure: the position map is
     /// per market on some venues and does not survive the close.
     open_notional: Mutex<f64>,
+    /// [E151] Token → close time of every favorite bought, rebuilt from the
+    /// ledger by each sweep: held to settlement whatever the switches say later.
+    favorites: Mutex<HashMap<String, i64>>,
     /// Entries sent and not yet seen filled, by token: the reading that goes
     /// into the ledger row once the fill shows in the position map.
     pending: Mutex<HashMap<String, PendingEntry>>,
@@ -978,6 +1036,7 @@ impl AnchorStrategy {
         for (token, pe, price, shares) in filled {
             // The side is spent the moment it fills, whatever the ledger says.
             lock(&g.attempted).insert((pe.market_key.clone(), pe.side.to_string()), pe.close_s);
+            if pe.sigma == 0.0 { lock(&g.favorites).insert(token.clone(), pe.close_s); }
             let key = held_key(ANCHOR_LANE_ENTRY, &pe.market_key, pe.side);
             if lock(&g.held).contains(&key) { continue; }
             // The model's fee at the fill price, the same schedule the edge was
@@ -1112,6 +1171,92 @@ impl AnchorStrategy {
         Booked::Ledger
     }
 
+    /// [E151] The favorite entry: one buy per market at the fixed moment, or
+    /// one `paper` row with Record Only on. An order that misses is not sent
+    /// again: the hour is skipped. Needs no anchor or volatility
+    /// reading (the model cannot read a book priced past 0.85 at all), so the
+    /// ledger row carries zeros for them and the side's own mid as its fair.
+    async fn favorite_entry(&self, ctx: &StrategyContext, g: &Globals, asset: &str, now_s: i64, secs_left: i64, spot: f64, strike: f64) -> Result<StrategySignal, String> {
+        let dc = &ctx.dynamic_config;
+        let market = &ctx.market;
+        let mid_yes = Self::yes_mid(&ctx.snapshot);
+        let (yes, no) = (Self::side_quote(&ctx.snapshot, true), Self::side_quote(&ctx.snapshot, false));
+        let contracts = dc.anchor_contracts.to_f64().unwrap_or(0.0);
+        let market_key = crate::vipers::gboost_planb::market_key(market);
+        let open_notional = {
+            let positions = ctx.positions.lock().await;
+            // Any viper's: on a venue that nets, a buy here would close part of
+            // a holding on the other side instead of opening this one.
+            if positions.keys().any(|k| k.market == market.yes_token || k.market == market.no_token) {
+                return Err("favorite: a position is already open on this market".into());
+            }
+            *lock(&g.open_notional) + unledgered_notional(&positions, &ctx.squadron_id, &lock(&g.ledgered))
+        };
+        let (is_yes, ask) = favorite_side(&FavoriteRule::from_config(dc), secs_left, mid_yes, yes, no, contracts)?;
+        // One per market, either side, filled this session or on the ledger.
+        let done = ["YES", "NO"].iter().any(|s| {
+            lock(&g.attempted).contains_key(&(market_key.clone(), s.to_string()))
+                || [ANCHOR_LANE_ENTRY, ANCHOR_LANE_PAPER].iter().any(|l| lock(&g.held).contains(&held_key(l, &market_key, s)))
+        });
+        if done { return Err("favorite: already entered this hour".into()); }
+        if [&market.yes_token, &market.no_token].iter()
+            .any(|t| lock(&g.pending).get(t.as_str()).is_some_and(|pe| pe.sent_at.elapsed().as_secs() < PENDING_FILL_SECS))
+        {
+            return Err("entry sent, awaiting the fill".into());
+        }
+        if crate::helpers::venue_status::paused() { return Err(crate::helpers::venue_status::PAUSED_REASON.into()); }
+        let (side, token, ask_dec, fee_bps, depth): (&'static str, _, _, _, _) = if is_yes {
+            ("YES", market.yes_token.clone(), ctx.snapshot.yes_ask, market.yes_fee_bps, yes.ask_depth)
+        } else {
+            ("NO", market.no_token.clone(), ctx.snapshot.no_ask, market.no_fee_bps, no.ask_depth)
+        };
+        let fee = crate::venues::taker_fee_per_share(ask_dec).to_f64().unwrap_or(0.0);
+        let fair = mid_yes.map_or(ask, |m| if is_yes { m } else { 1.0 - m });
+        let close_s = now_s + secs_left;
+        let drift = |d: Decimal| d.to_f64().filter(|d| *d != 0.0);
+        let (drift_60m, drift_10m) = (drift(ctx.snapshot.oracle_drift_60m), drift(ctx.snapshot.oracle_drift_10m));
+        if dc.anchor_record_only {
+            let Some(pool) = crate::helpers::db::pool_for(asset) else { return Err("no database for the ledger".into()) };
+            // Marked before the write, as the model's record-only entry is.
+            let key = held_key(ANCHOR_LANE_PAPER, &market_key, side);
+            lock(&g.held).insert(key.clone());
+            if crate::helpers::db::anchor_shadow_open(
+                &pool, asset, ANCHOR_LANE_PAPER, &ctx.squadron_id, &market_key, &market.condition_id,
+                token.as_str(), &market.market_name, side, close_s, ask, contracts, fee, fair,
+                0.0, 0.0, 0.0, secs_left, spot, strike, depth, None, None, None, drift_60m, drift_10m,
+            ).await {
+                info!("⚓ Anchor favorite, record only on {}: would buy {side} at ${ask:.3}, T {secs_left}s; no order sent", market.market_name);
+            } else {
+                lock(&g.held).remove(&key);
+            }
+            return Err("record only: no order sent".into());
+        }
+        if crate::vipers::drawdown_limit_hit(ctx) { return Err("daily drawdown limit hit".into()); }
+        if open_notional + ask * contracts > dc.anchor_max_exposure_usdc.to_f64().unwrap_or(0.0) {
+            return Err(Refusal::ExposureCap.label().into());
+        }
+        lock(&g.pending).insert(token.as_str().to_string(), PendingEntry {
+            squadron_id: ctx.squadron_id.clone(), market_key: market_key.clone(), condition_id: market.condition_id.clone(),
+            market_name: market.market_name.clone(), side, close_s, fair, anchor_basis: 0.0, sigma: 0.0, z: 0.0,
+            secs_left, spot, strike, ask_depth: depth, basis_spread: 0.0, spot_range: None, drift_60m, drift_10m,
+            ghost: dc.ghost_mode, sent_at: Instant::now(),
+        });
+        crate::helpers::metrics::stash_entry_signals_json_for(STRATEGY_NAME, token.as_str(), serde_json::json!({
+            "viper": "Anchor", "rule": "favorite", "side": side, "ask": ask, "mid": fair, "fee_per_share": fee,
+            "secs_to_close": secs_left, "spot": spot, "strike": strike, "ask_depth": depth, "exit": "settlement",
+        }));
+        info!("⚓ Anchor {side} FAVORITE ENTRY on {}: ask ${ask:.3}, T {secs_left}s, K ${strike:.2}, spot ${spot:.2} | {} contracts, held to settlement{}",
+              market.market_name, dc.anchor_contracts, if dc.ghost_mode { " (simulated)" } else { "" });
+        Ok(StrategySignal::Entry {
+            params: OrderParams {
+                token_id: token, price: ask_dec, shares: dc.anchor_contracts, fee_bps: fee_bps as u16,
+                is_neg_risk: market.is_neg_risk, market_name: market.market_name.clone(), condition_id: market_key,
+                order_type: TimeInForce::Fak, post_only: false, ghost_mode: dc.ghost_mode,
+            },
+            pair_params: None,
+        })
+    }
+
     /// Record the best bid on each held side (whether the exit dial is on or
     /// off), then, with the dial on, sell a holding at the bid when
     /// `exit_decision` says so. One signal per tick; the dispatcher backs off a
@@ -1164,6 +1309,9 @@ impl AnchorStrategy {
             }
             let Some(rule) = rule else { continue };
             let entry = avg_entry.to_f64().unwrap_or(0.0);
+            // [E151] A favorite is held to settlement, as it was tested, also
+            // once the switch is off again.
+            if lock(&g.favorites).contains_key(token.as_str()) { continue; }
             let fair = fair_yes.map(|f| if is_yes { f } else { 1.0 - f });
             let Some(why) = exit_decision(entry, fee(entry), bid, fee(bid), fair, &rule) else { continue };
             let side = if is_yes { "YES" } else { "NO" };
@@ -1229,6 +1377,11 @@ impl AnchorStrategy {
             *lock(&g.held) = rows.iter().map(|r| held_key(&r.lane, &r.market_key, &r.side)).collect();
             let entries = rows.iter().filter(|r| r.lane == ANCHOR_LANE_ENTRY);
             *lock(&g.ledgered) = entries.clone().map(|r| r.token_id.clone()).collect();
+            {
+                let mut favorites = lock(&g.favorites);
+                favorites.retain(|_, close_s| now_s < *close_s);
+                favorites.extend(entries.clone().filter(|r| r.favorite).map(|r| (r.token_id.clone(), r.close_s)));
+            }
             {
                 // A row that left the ledger another way (an exit, an abandon)
                 // takes its payout-pending mark with it.
@@ -1411,6 +1564,20 @@ impl AnchorStrategy {
             // [E142] A count and no result: the lane is read once, at its size.
             let n = crate::helpers::db::anchor_shadow_summary(&pool, &asset, ANCHOR_LANE_SNAPSHOT).await.closed;
             let control = if n == 0 { control } else { format!("{control} | snapshots: {n} settled") };
+            // [E149] The entries recorded while no order was sent, kept apart
+            // from the fills.
+            let w = crate::helpers::db::anchor_shadow_summary(&pool, &asset, ANCHOR_LANE_PAPER).await;
+            let control = if w.closed + w.open == 0 { control } else {
+                format!("{control} | record only: {} settled, {:+.1}c per contract, {} open", w.closed, 100.0 * w.net_per_contract, w.open)
+            };
+            // [E151] The favorite rule's results, apart from the model's.
+            let mut control = control;
+            for (lane, label) in [(ANCHOR_LANE_ENTRY, "favorite"), (ANCHOR_LANE_PAPER, "favorite, record only")] {
+                let w = crate::helpers::db::anchor_rule_summary(&pool, &asset, lane, true).await;
+                if w.closed + w.open > 0 {
+                    control += &format!(" | {label}: {} settled, {} won, {:+.1}c per contract, {} open", w.closed, w.wins, 100.0 * w.net_per_contract, w.open);
+                }
+            }
             let mode = if ctx.dynamic_config.ghost_mode { "simulated" } else { "live" };
             let line = if s.closed == 0 {
                 format!("{mode}: {} open, none settled yet{control}", s.open)
@@ -1483,6 +1650,17 @@ impl Strategy for AnchorStrategy {
             idle("market closed");
             return Ok(StrategySignal::NoSignal);
         }
+        // [E151] The favorite rule replaces the model's entry. Everything below
+        // still runs, for the lanes that only record, but may not buy or speak
+        // over the favorite's own reason on the card.
+        let favorite = dc.anchor_favorite_mode;
+        if favorite {
+            match self.favorite_entry(ctx, g, &asset, now_s, secs_left, spot, strike).await {
+                Ok(signal) => return Ok(signal),
+                Err(why) => idle(&why),
+            }
+        }
+        let idle = |r: &str| if !favorite { idle(r) };
         let Some(sigma) = sigma else {
             idle(&format!("vol warmup {returns}/{SIGMA_MIN_RETURNS} returns"));
             return Ok(StrategySignal::NoSignal);
@@ -1670,6 +1848,8 @@ impl Strategy for AnchorStrategy {
             }
         }
 
+        if favorite { return Ok(StrategySignal::NoSignal); }
+
         let pick = match pick {
             Ok(p) => p,
             Err(why) => {
@@ -1694,8 +1874,9 @@ impl Strategy for AnchorStrategy {
         // [B91] The daily drawdown limit binds Anchor as it binds every other
         // viper. Until 1.6.0 Anchor never asked: on 2026-11-04 it produced the
         // whole $3.65 loss that paused the rest, and was still free to buy.
-        // Checked after the control lane, which records and never trades.
-        if crate::vipers::drawdown_limit_hit(ctx) {
+        // Checked after the control lane, which records and never trades; a
+        // record-only entry risks nothing either, so the limit does not stop it.
+        if !dc.anchor_record_only && crate::vipers::drawdown_limit_hit(ctx) {
             dwell_reset(&mut lock(&g.dwell), &market_key);
             idle("daily drawdown limit hit");
             return Ok(StrategySignal::NoSignal);
@@ -1721,6 +1902,40 @@ impl Strategy for AnchorStrategy {
             return Ok(StrategySignal::NoSignal);
         }
         let token = if pick.is_yes { market.yes_token.clone() } else { market.no_token.clone() };
+        // [E149] Record only: the entry goes to the ledger at the ask and no
+        // order is sent. One per market, as a position held to settlement would
+        // allow. Nothing below this block runs, so nothing is pending, held or
+        // counted as exposure.
+        if dc.anchor_record_only {
+            let recorded = ["YES", "NO"].iter().any(|s| lock(&g.held).contains(&held_key(ANCHOR_LANE_PAPER, &market_key, s)));
+            if recorded {
+                idle("record only: this hour's entry is recorded");
+                return Ok(StrategySignal::NoSignal);
+            }
+            if crate::helpers::venue_status::paused() {
+                idle(crate::helpers::venue_status::PAUSED_REASON);
+                return Ok(StrategySignal::NoSignal);
+            }
+            let depth = if pick.is_yes { yes.ask_depth } else { no.ask_depth };
+            // Marked before the write: a tick canceled by the strategy timeout
+            // may still land its row, and the next tick must not add another.
+            // The sweep rebuilds the marks, so a row that never landed is retried.
+            let key = held_key(ANCHOR_LANE_PAPER, &market_key, side);
+            lock(&g.held).insert(key.clone());
+            if crate::helpers::db::anchor_shadow_open(
+                &pool, &asset, ANCHOR_LANE_PAPER, &ctx.squadron_id, &market_key, &market.condition_id,
+                token.as_str(), &market.market_name, side, close_s, pick.ask, gates.contracts, pick.fee, pick.fair,
+                anchor.basis, sigma, r.z, secs_left, spot, strike, depth, None, Some(anchor.spread), spot_range,
+                drift_60m, drift_10m,
+            ).await {
+                info!("⚓ Anchor record only on {}: would buy {} at ${:.3}, fair {:.3}, edge {:+.3} net of fee; no order sent",
+                      market.market_name, side, pick.ask, pick.fair, pick.edge);
+            } else {
+                lock(&g.held).remove(&key);
+            }
+            idle("record only: no order sent");
+            return Ok(StrategySignal::NoSignal);
+        }
         // An order already out for this side waits for its fill or its forgetting
         // (`PENDING_FILL_SECS`) before the side is asked for again.
         if lock(&g.pending).get(token.as_str()).is_some_and(|pe| pe.sent_at.elapsed().as_secs() < PENDING_FILL_SECS) {
@@ -2481,6 +2696,192 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             assert!(lanes_when(&p, |_| true).await.iter().all(|(l, _)| l != "snapshot"), "{asset}");
         }
+    }
+
+    /// [E149] Through `evaluate_entry`: the same tick that buys with the switch
+    /// off writes one ledger row and sends nothing with it on, still one after
+    /// the sweep rebuilds `held`; it settles without a trade.
+    #[tokio::test]
+    async fn record_only_writes_the_entry_and_sends_no_order() {
+        use rust_decimal_macros::dec;
+        let v = AnchorStrategy::new();
+        let armed = |asset: &str, record_only: bool| {
+            let mut c = ready_ctx(asset, 1500, dec!(0.52));
+            // Fair YES sits near 0.55 here; an ask of 0.40 is a clear entry.
+            c.snapshot.yes_bid = dec!(0.38);
+            c.snapshot.yes_ask = dec!(0.40);
+            let dc = std::sync::Arc::make_mut(&mut c.dynamic_config);
+            dc.anchor_max_vol_annualized = dec!(2);
+            dc.anchor_max_secs_to_close = 1800;
+            dc.anchor_min_z = dec!(0);
+            dc.anchor_min_entry_price = dec!(0.20);
+            dc.anchor_max_entry_price = dec!(0.60);
+            dc.anchor_contracts = dec!(1);
+            dc.anchor_max_exposure_usdc = dec!(10);
+            dc.anchor_record_only = record_only;
+            c
+        };
+        let _live = ledger_pool("paperoff").await;
+        let sent = v.evaluate_entry(&armed("paperoff", false)).await.unwrap();
+        assert!(matches!(sent, StrategySignal::Entry { .. }), "the switch off still buys");
+
+        let p = ledger_pool("paperon").await;
+        let c = armed("paperon", true);
+        let paper = |r: &[(String, bool)]| r.iter().filter(|(l, _)| l == ANCHOR_LANE_PAPER).count();
+        for _ in 0..3 {
+            assert!(matches!(v.evaluate_entry(&c).await.unwrap(), StrategySignal::NoSignal));
+        }
+        assert_eq!(paper(&lanes_when(&p, |_| true).await), 1);
+        let g = globals("paperon");
+        // A canceled tick leaves the mark and no row: nothing is added until the
+        // sweep rebuilds the marks, and then the entry is recorded after all.
+        sqlx::query("DELETE FROM anchor_shadow WHERE lane = 'paper'").execute(&p).await.unwrap();
+        v.evaluate_entry(&c).await.unwrap();
+        assert_eq!(paper(&lanes_when(&p, |_| true).await), 0);
+        *lock(&g.last_sweep) = None;
+        v.sweep_ledger(&c).await;
+        v.evaluate_entry(&c).await.unwrap();
+        assert_eq!(paper(&lanes_when(&p, |_| true).await), 1);
+        assert!(lock(&g.pending).is_empty(), "no order is waiting for a fill");
+        lock(&g.held).clear();
+        *lock(&g.last_sweep) = None;
+        v.sweep_ledger(&c).await;
+        assert_eq!(*lock(&g.open_notional), 0.0, "nothing at risk");
+        assert!(matches!(v.evaluate_entry(&c).await.unwrap(), StrategySignal::NoSignal));
+        assert_eq!(paper(&lanes_when(&p, |_| true).await), 1, "the sweep restores the mark");
+        let (ask, shares, side): (f64, f64, String) = sqlx::query_as("SELECT entry_price, shares, side FROM anchor_shadow WHERE lane = 'paper'")
+            .fetch_one(&p).await.unwrap();
+        assert_eq!((ask, shares, side.as_str()), (0.40, 1.0, "YES"));
+
+        sqlx::query("UPDATE anchor_shadow SET close_s = 1").execute(&p).await.unwrap();
+        lock(&g.shadow_resolved).insert("paperon-y".into(), 1.0);
+        *lock(&g.last_sweep) = None;
+        v.sweep_ledger(&c).await;
+        lanes_when(&p, |r| r.iter().any(|(l, closed)| l == ANCHOR_LANE_PAPER && *closed)).await;
+        let s = crate::helpers::db::anchor_shadow_summary(&p, "paperon", ANCHOR_LANE_PAPER).await;
+        assert_eq!((s.closed, s.wins, s.open), (1, 1, 0));
+        let booked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trades").fetch_one(&p).await.unwrap();
+        assert_eq!(booked, 0, "never on the trade list");
+    }
+
+    #[test]
+    fn the_favorite_is_bought_only_at_its_moment_and_in_its_band() {
+        let (m, cheap) = (Some(0.86), q(0.15, 100.0));
+        let tested = FavoriteRule::from_config(&DynamicConfig::default());
+        assert_eq!(tested, FavoriteRule { min_price: 0.80, max_price: 0.95, minutes_left: 15 }, "the tested rule is the default");
+        // The settings move the band and the moment, and only the dearer side is bought.
+        let wide = FavoriteRule { min_price: 0.40, max_price: 0.70, minutes_left: 10 };
+        assert_eq!(favorite_side(&wide, 600, Some(0.45), q(0.46, 5.0), q(0.56, 5.0), 1.0), Ok((false, 0.56)));
+        assert!(favorite_side(&wide, 900, Some(0.45), q(0.46, 5.0), q(0.56, 5.0), 1.0).is_err());
+        assert!(favorite_side(&FavoriteRule { min_price: 0.95, ..tested }, 900, m, q(0.95, 5.0), cheap, 1.0).unwrap_err().contains("Min Price"));
+        let favorite_side = |secs, mid, yes, no, n| favorite_side(&tested, secs, mid, yes, no, n);
+        assert_eq!(favorite_side(900, m, q(0.87, 5.0), cheap, 1.0), Ok((true, 0.87)));
+        assert_eq!(favorite_side(871, m, cheap, q(0.80, 5.0), 1.0), Ok((false, 0.80)));
+        for (secs, mid, ask, n) in [(901, m, 0.87, 1.0), (870, m, 0.87, 1.0), (900, None, 0.87, 1.0),
+                                    (900, m, 0.95, 1.0), (900, m, 0.799, 1.0), (900, m, 0.87, 6.0)] {
+            assert!(favorite_side(secs, mid, q(ask, 5.0), cheap, n).is_err(), "{secs} {mid:?} {ask} {n}");
+        }
+    }
+
+    /// [E151] Through `evaluate_entry`, with no volatility or anchor reading: one
+    /// order, or one ledger row with Record Only on; nothing on a market any
+    /// viper holds or over the cap; and the model's own entry never fires.
+    #[tokio::test]
+    async fn the_favorite_replaces_the_models_entry() {
+        use rust_decimal_macros::dec;
+        let v = AnchorStrategy::new();
+        let armed = |asset: &str, secs: i64| {
+            let mut c = ready_ctx(asset, secs, dec!(0.13));
+            (c.snapshot.yes_bid, c.snapshot.yes_ask, c.snapshot.no_bid) = (dec!(0.87), dec!(0.88), dec!(0.12));
+            let g = globals(asset);
+            lock(&g.sigma).clear();
+            *lock(&g.sigma_cache) = (None, 0);
+            lock(&g.anchors).clear();
+            let dc = std::sync::Arc::make_mut(&mut c.dynamic_config);
+            dc.anchor_favorite_mode = true;
+            dc.anchor_contracts = dec!(1);
+            dc.anchor_max_exposure_usdc = dec!(6);
+            c
+        };
+        let _p = ledger_pool("fava").await;
+        let c = armed("fava", 890);
+        match v.evaluate_entry(&c).await.unwrap() {
+            StrategySignal::Entry { params, .. } => assert_eq!((params.token_id.as_str(), params.price, params.shares), ("fava-y", dec!(0.88), dec!(1))),
+            _ => panic!("no entry"),
+        }
+        assert!(matches!(v.evaluate_entry(&c).await.unwrap(), StrategySignal::NoSignal), "one order while it is out");
+
+        let p = ledger_pool("favb").await;
+        let mut c = armed("favb", 890);
+        std::sync::Arc::make_mut(&mut c.dynamic_config).anchor_record_only = true;
+        for _ in 0..3 { assert!(matches!(v.evaluate_entry(&c).await.unwrap(), StrategySignal::NoSignal)); }
+        assert_eq!(lanes_when(&p, |r| !r.is_empty()).await, vec![("paper".to_string(), false)]);
+
+        let _p = ledger_pool("favc").await;
+        let mut c = armed("favc", 890);
+        std::sync::Arc::make_mut(&mut c.dynamic_config).anchor_max_exposure_usdc = dec!(0.5);
+        assert!(matches!(v.evaluate_entry(&c).await.unwrap(), StrategySignal::NoSignal), "over the cap");
+
+        // Another viper holds the other side.
+        let position = |token: &MarketId, entry: Decimal| crate::state::Position {
+            shares: dec!(1), avg_entry: entry, opened_at: Utc::now(), close_time: None, market_name: "m".into(),
+            pair_token_id: token.clone(), fill_confirmed_at: Some(Utc::now()), paired_leg_token_id: None, entry_fee: dec!(0),
+        };
+        let _p = ledger_pool("fave").await;
+        let c = armed("fave", 890);
+        c.positions.lock().await.insert(PositionKey::new("fave-open", "TimeDecayStrategy", c.market.no_token.clone()), position(&c.market.no_token, dec!(0.5)));
+        assert!(matches!(v.evaluate_entry(&c).await.unwrap(), StrategySignal::NoSignal), "the market is held");
+
+        // Filled: ledgered as a favorite, not bought again, and never sold, also
+        // after a restart and with the switch turned off. The same holding
+        // under the model's rule is sold at this bid.
+        let p = ledger_pool("favf").await;
+        let mut c = armed("favf", 890);
+        assert!(matches!(v.evaluate_entry(&c).await.unwrap(), StrategySignal::Entry { .. }));
+        let key = PositionKey::new("favf-open", STRATEGY_NAME, c.market.yes_token.clone());
+        c.positions.lock().await.insert(key.clone(), position(&c.market.yes_token, dec!(0.80)));
+        let dc = std::sync::Arc::make_mut(&mut c.dynamic_config);
+        dc.anchor_exit_enabled = true;
+        dc.anchor_take_profit_pct = dec!(0.10);
+        c.snapshot.yes_bid = dec!(0.98);
+        let g = globals("favf");
+        assert!(matches!(v.evaluate_exit(&c).await.unwrap(), StrategySignal::NoSignal));
+        assert!(crate::helpers::db::anchor_shadow_open_rows(&p, "favf").await.unwrap()[0].favorite);
+        assert_eq!(crate::helpers::db::anchor_rule_summary(&p, "favf", ANCHOR_LANE_ENTRY, true).await.open, 1);
+        assert_eq!(crate::helpers::db::anchor_shadow_summary(&p, "favf", ANCHOR_LANE_ENTRY).await.open, 0);
+        lock(&g.favorites).clear();
+        *lock(&g.last_sweep) = None;
+        std::sync::Arc::make_mut(&mut c.dynamic_config).anchor_favorite_mode = false;
+        assert!(matches!(v.evaluate_exit(&c).await.unwrap(), StrategySignal::NoSignal), "held after a restart, switch off");
+        let held = c.positions.lock().await.remove(&key).unwrap();
+        std::sync::Arc::make_mut(&mut c.dynamic_config).anchor_favorite_mode = true;
+        c.snapshot.yes_bid = dec!(0.87);
+        lock(&g.pending).clear();
+        lock(&g.attempted).clear();
+        assert!(matches!(v.evaluate_entry(&c).await.unwrap(), StrategySignal::NoSignal), "one a market, from the ledger alone");
+        c.snapshot.yes_bid = dec!(0.98);
+        c.positions.lock().await.insert(key, held);
+        sqlx::query("UPDATE anchor_shadow SET sigma = 0.00004").execute(&p).await.unwrap();
+        lock(&g.favorites).clear();
+        *lock(&g.last_sweep) = None;
+        assert!(matches!(v.evaluate_exit(&c).await.unwrap(), StrategySignal::Exit { .. }), "the model's holding sells");
+
+        // The tick the model buys on in `record_only_writes_...`: not in this mode.
+        let _p = ledger_pool("favd").await;
+        let mut c = ready_ctx("favd", 1500, dec!(0.52));
+        (c.snapshot.yes_bid, c.snapshot.yes_ask) = (dec!(0.38), dec!(0.40));
+        let dc = std::sync::Arc::make_mut(&mut c.dynamic_config);
+        dc.anchor_max_vol_annualized = dec!(2);
+        dc.anchor_max_secs_to_close = 1800;
+        dc.anchor_min_z = dec!(0);
+        dc.anchor_min_entry_price = dec!(0.20);
+        dc.anchor_max_entry_price = dec!(0.60);
+        dc.anchor_contracts = dec!(1);
+        dc.anchor_max_exposure_usdc = dec!(10);
+        assert!(matches!(v.evaluate_entry(&c).await.unwrap(), StrategySignal::Entry { .. }), "the model buys here");
+        lock(&globals("favd").pending).clear();
+        std::sync::Arc::make_mut(&mut c.dynamic_config).anchor_favorite_mode = true;
+        assert!(matches!(v.evaluate_entry(&c).await.unwrap(), StrategySignal::NoSignal));
     }
 
     /// One answer settles every lane's row on a token in the same sweep, with

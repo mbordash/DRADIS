@@ -112,8 +112,11 @@ pub fn is_money_field(key: &str) -> bool {
 /// costs the whole stake, exactly the record that would talk an advisor into
 /// sizing it up. [E148] So are the External Orders switch and limits: they
 /// bound the operator's own software, whose trading the advisor never sees.
+/// [E149] So is Anchor's record-only switch: clearing it starts real orders.
+/// [E151] And the favorite rule's: which side Anchor buys, at what price and when.
 pub fn is_mode_field(key: &str) -> bool {
     key == "ghost_mode" || key == "collateral_sweep_enabled" || key == "max_daily_drawdown_usdc"
+        || key == "anchor_record_only" || key.starts_with("anchor_favorite_")
         || key.starts_with("sniper_") || key.starts_with("external_")
 }
 
@@ -130,7 +133,7 @@ pub enum Verdict {
 /// `tier` must already account for kill switch / breaker demotion.
 pub fn evaluate_change(tier: i64, c: &ValidatedChange, knobs: &PolicyKnobs) -> Verdict {
     if is_mode_field(&c.key) {
-        return Verdict::Hold("mode flips, the daily drawdown limit and the Closing Sniper require human approval at every tier".into());
+        return Verdict::Hold("mode flips, the daily drawdown limit, Anchor's record-only switch and favorite settings and the Closing Sniper require human approval at every tier".into());
     }
     match tier {
         3 => Verdict::Apply,
@@ -437,6 +440,16 @@ mod tests {
     fn tier3_applies_money_and_large_deltas() {
         let c = change("arb_max_exposure_usdc", Some(0.50));
         assert_eq!(evaluate_change(3, &c, &knobs()), Verdict::Apply);
+    }
+
+    #[test]
+    fn anchor_switches_held_at_every_tier() {
+        for key in ["anchor_record_only", "anchor_favorite_mode", "anchor_favorite_min_price", "anchor_favorite_minutes_left"] {
+            let c = change(key, None);
+            for tier in 1..=3 {
+                assert!(matches!(evaluate_change(tier, &c, &knobs()), Verdict::Hold(_)));
+            }
+        }
     }
 
     #[test]

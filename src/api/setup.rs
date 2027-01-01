@@ -1962,6 +1962,14 @@ mod tests {
                 "sniper_z_hold_secs",
                 // Nor switch off the exit protecting a position it holds.
                 "sniper_exit_on_cross",
+                // [E149] Whether Anchor sends orders at all is the operator's
+                // call; applying a profile must not put it back to trading.
+                "anchor_record_only",
+                // [E151] Nor which entry rule it trades.
+                "anchor_favorite_mode",
+                "anchor_favorite_min_price",
+                "anchor_favorite_max_price",
+                "anchor_favorite_minutes_left",
                 // [E130] The book tape is research recording the operator
                 // turns on; no risk posture has an opinion about it.
                 "book_tape_enabled",

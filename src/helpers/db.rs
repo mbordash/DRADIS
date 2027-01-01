@@ -1442,6 +1442,9 @@ pub const ANCHOR_LANE_FAVORED_CTRL: &str = "favored_ctrl";
 /// [E142] The model's reading once per market, whatever it says: no price, z,
 /// edge or vol gate. Always the YES side at the YES mid, never a position.
 pub const ANCHOR_LANE_SNAPSHOT: &str = "snapshot";
+/// [E149] The entries the viper would have bought while `anchor_record_only` is
+/// on: same rule, same ask, no order. Held to settlement, never a position.
+pub const ANCHOR_LANE_PAPER: &str = "paper";
 
 /// One Anchor ledger row (a fill or a control) that has not settled yet.
 #[derive(Debug, Clone, PartialEq)]
@@ -1465,6 +1468,9 @@ pub struct AnchorShadow {
     pub shares: f64,
     /// Taker fee per share at the entry price.
     pub entry_fee: f64,
+    /// [E151] Bought by the favorite rule, which reads no model: such a row is
+    /// written with a sigma of zero, which the model's rule cannot produce.
+    pub favorite: bool,
     /// The squadron that opened it: the position map is keyed by squadron, and
     /// the sweep may run from another squadron on the same asset.
     pub squadron_id: String,
@@ -1580,9 +1586,9 @@ pub async fn anchor_snapshot_open(pool: &SqlitePool, s: &AnchorSnapshot) -> bool
 /// read failed: the caller keeps what it knew rather than treating a failed
 /// read as an empty ledger.
 pub async fn anchor_shadow_open_rows(pool: &SqlitePool, asset: &str) -> Option<Vec<AnchorShadow>> {
-    let rows: Vec<(i64, String, String, String, String, String, String, i64, f64, f64, f64, String, Option<i32>, String, Option<f64>)> = sqlx::query_as(
+    let rows: Vec<(i64, String, String, String, String, String, String, i64, f64, f64, f64, String, Option<i32>, String, Option<f64>, bool)> = sqlx::query_as(
         "SELECT id, lane, market_key, condition_id, token_id, market, side, close_s, entry_price, shares, entry_fee,
-                squadron_id, ghost, opened_at, peak_bid
+                squadron_id, ghost, opened_at, peak_bid, sigma = 0
            FROM anchor_shadow
           WHERE asset = ? AND closed_at IS NULL
           ORDER BY id")
@@ -1592,7 +1598,7 @@ pub async fn anchor_shadow_open_rows(pool: &SqlitePool, asset: &str) -> Option<V
     Some(rows.into_iter().map(|r| AnchorShadow {
         id: r.0, lane: r.1, market_key: r.2, condition_id: r.3, token_id: r.4, market: r.5, side: r.6,
         close_s: r.7, entry_price: r.8, shares: r.9, entry_fee: r.10, squadron_id: r.11, ghost: r.12.map(|g| g != 0),
-        opened_at: r.13, peak_bid: r.14,
+        opened_at: r.13, peak_bid: r.14, favorite: r.15,
     }).collect())
 }
 
@@ -1912,6 +1918,12 @@ pub async fn convergence_shadow_summary(pool: &SqlitePool, asset: &str, since_cl
 
 /// One lane's record on one asset, from its settled rows.
 pub async fn anchor_shadow_summary(pool: &SqlitePool, asset: &str, lane: &str) -> AnchorLaneSummary {
+    anchor_rule_summary(pool, asset, lane, false).await
+}
+
+/// [E151] The same for one entry rule: the favorite's rows (`AnchorShadow::favorite`)
+/// or the model's, which are every other row.
+pub async fn anchor_rule_summary(pool: &SqlitePool, asset: &str, lane: &str, favorite: bool) -> AnchorLaneSummary {
     let row: Option<(i64, i64, i64, Option<f64>, Option<f64>)> = sqlx::query_as(
         "SELECT
             COALESCE(SUM(CASE WHEN closed_at IS NULL THEN 1 ELSE 0 END), 0),
@@ -1919,8 +1931,8 @@ pub async fn anchor_shadow_summary(pool: &SqlitePool, asset: &str, lane: &str) -
             COALESCE(SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END), 0),
             SUM(CASE WHEN pnl IS NOT NULL THEN pnl END),
             SUM(CASE WHEN pnl IS NOT NULL THEN shares END)
-           FROM anchor_shadow WHERE asset = ? AND lane = ?")
-        .bind(asset).bind(lane)
+           FROM anchor_shadow WHERE asset = ? AND lane = ? AND (sigma = 0) = ?")
+        .bind(asset).bind(lane).bind(favorite)
         .fetch_optional(pool).await
         .unwrap_or_else(|e| { error!("❌ DB anchor lane summary failed: {}", e); None });
     let Some((open, closed, wins, net, shares)) = row else { return AnchorLaneSummary::default() };

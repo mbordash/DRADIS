@@ -315,6 +315,13 @@ export interface DynamicConfig {
   anchor_max_adverse_drift_pct?: string;
   /** [E126] Entry dwell: seconds the picked side must clear every gate on consecutive ticks; 0 is off. */
   anchor_entry_dwell_secs?: number;
+  /** [E149] Record the entries Anchor would buy; send no order. */
+  anchor_record_only?: boolean;
+  /** [E151] Buy the favorite late in the hour instead of the model's cheap side. */
+  anchor_favorite_mode?: boolean;
+  anchor_favorite_min_price?: string;
+  anchor_favorite_max_price?: string;
+  anchor_favorite_minutes_left?: number;
   anchor_exit_enabled?: boolean;
   /** [E95] Fly a 15-minute market in each crypto squadron. */
   ultra_short_market_enabled?: boolean;

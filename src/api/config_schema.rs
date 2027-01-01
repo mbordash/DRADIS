@@ -1325,6 +1325,28 @@ pub fn config_schema() -> Vec<ConfigFieldSchema> {
                  clears it by the Min Edge net of fee, holding to settlement with no exit order. Trades the way every \
                  viper does: simulated while the instance is in ghost mode, real orders otherwise. Each fill's model \
                  reading goes to the Anchor ledger as well, which is the record the strategy is judged on. Ships off.").classes(&["crypto"]));
+            v.push(F::new(g, e, "anchor_record_only", "Record Only", "bool", false,
+                "Send no buy orders. Anchor keeps running and writes each entry it would have made to its own ledger, at \
+                 the ask it saw, scored as held to settlement; the card shows the running result. Its other records \
+                 continue. A position already open is still managed: its take-profit, if on, can sell it. A recorded \
+                 entry assumes the order would have filled, ignores the take-profit, and is written even when the \
+                 exposure cap or the daily loss limit would have stopped a trade. Set it on each squadron: a new \
+                 squadron starts from the instance's own settings. The other vipers are not touched.").classes(&["crypto"]));
+            v.push(F::new(g, e, "anchor_favorite_mode", "Buy the Favorite", "bool", false,
+                "Replace Anchor's entry rule. Late in the hour it buys the favorite and holds it to settlement: \
+                 by default the side priced from $0.80 to just under $0.95 with 15 minutes left. Contracts, Max Exposure, Record Only and the daily loss \
+                 limit still apply; Anchor's other price band, edge, strike distance, volatility, dwell and exit settings do not. \
+                 A win earns 5 to 20 cents a contract and a loss costs 80 to 95. Tested on Kalshi Bitcoin prices only, \
+                 without real fills. Set it on each squadron.").classes(&["crypto"]));
+            v.push(F::new(g, e, "anchor_favorite_min_price", "Favorite: Min Price", "price", false,
+                "Lowest price Buy the Favorite pays. 0.80 is the tested value; 0.60 to 0.80 narrowly failed the same \
+                 test.").range(0.50, 0.99).step(0.01).classes(&["crypto"]));
+            v.push(F::new(g, e, "anchor_favorite_max_price", "Favorite: Max Price", "price", false,
+                "Buy the Favorite refuses prices at or above this. 0.95 is the tested value. The higher the price, the \
+                 less a win pays and the more wins one loss takes back.").range(0.50, 0.99).step(0.01).classes(&["crypto"]));
+            v.push(F::new(g, e, "anchor_favorite_minutes_left", "Favorite: Minutes Left", "int", false,
+                "How many minutes before the hour closes Buy the Favorite buys. It tries for half a minute from then. 15 \
+                 is the tested value.").range(3.0, 55.0).step(1.0).classes(&["crypto"]));
             v.push(F::new(g, e, "anchor_contracts", "Contracts", "decimal", false,
                 "Contracts per entry. The research measured ten per signal minute; the ask must show at least this \
                  much size or the entry is refused.").min(1.0).step(1.0).classes(&["crypto"]));
