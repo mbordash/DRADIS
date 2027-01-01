@@ -13,6 +13,7 @@ version's release notes field; the detail below it is the full account.
 
 - **Anchor: Record Only** (off by default; Setup, Anchor group, per squadron). Anchor sends no buy orders and writes each entry it would have made to its own ledger instead, scored as held to settlement. The card shows that result apart from its real trades. The other vipers are not affected, and a position Anchor already holds is still managed. Set it on each squadron, including any you add later. The LLM Advisor cannot change the switch without your approval, and applying a setup profile leaves it alone.
 - **Anchor: Buy the Favorite** (off by default; same place, per squadron). Replaces Anchor's entry rule: with 15 minutes left in the hour it buys the side priced from $0.80 to just under $0.95 and holds it to settlement. Favorite: Min Price, Max Price and Minutes Left change those numbers; the defaults are the ones tested. On Kalshi's Bitcoin hourly markets from April to September 2026, scored once, the rule averaged +1.4 cents a contract after fees (standard error 0.5) on one-minute prices. That is not a record of real fills, it covers no other coin or venue, and it chose among three strikes where a squadron trades one. Wins are small and a loss costs most of the stake.
+- **Anchor's card keeps its results current.** The win and loss counts could stay out of date between trading windows, or not show at all on a squadron where the model had no reading yet. They now update about once a minute.
 
 ## 2.3.0 (2026-12-30)
 

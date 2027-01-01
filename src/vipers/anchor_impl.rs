@@ -853,6 +853,9 @@ struct Globals {
     payout_pending_logged: Mutex<HashSet<String>>,
     last_sweep: Mutex<Option<Instant>>,
     summary: Mutex<(Option<Instant>, String)>,
+    /// When the card last got a model reading; past `SUMMARY_REFRESH_SECS` the
+    /// card shows the results alone instead of an old reading.
+    reading_at: Mutex<Option<Instant>>,
     /// Token → (ledger row id, best bid written to it) for the entry lane's
     /// open rows, rebuilt by each sweep, so the peak is written only when it
     /// rises.
@@ -1614,6 +1617,14 @@ impl Strategy for AnchorStrategy {
         }
         let asset = ctx.crypto_filter.to_lowercase();
         let g = globals(&asset);
+        // The results come with the model's reading, and the favorite rule needs
+        // none: without a recent one they go to the card on their own.
+        if lock(&g.reading_at).is_none_or(|t| t.elapsed().as_secs() >= SUMMARY_REFRESH_SECS) {
+            let results = lock(&g.summary).1.clone();
+            if !results.is_empty() {
+                crate::helpers::viper_status::report_detail(&ctx.crypto_filter, STRATEGY_NAME, Some(results));
+            }
+        }
         let now = Utc::now();
         let now_s = now.timestamp();
         if (now - ctx.snapshot.timestamp).num_seconds() > MAX_SNAPSHOT_AGE_SECS {
@@ -1720,6 +1731,7 @@ impl Strategy for AnchorStrategy {
         let spot_range = spot_range_from(&lock(&g.sigma), now_s, dc.anchor_min_age_secs, dc.anchor_max_age_secs);
         let yes = Self::side_quote(&ctx.snapshot, true);
         let no = Self::side_quote(&ctx.snapshot, false);
+        *lock(&g.reading_at) = Some(Instant::now());
         crate::helpers::viper_status::report_detail(&ctx.crypto_filter, STRATEGY_NAME, Some(format!(
             "anchor {:+.0} ({} samples, spread {:.0}, {:.2} window σ) | feed range {} | fair YES {:.3} vs ask {} | z {:.2} | vol {:.0}% | drift {:+.2}% | T {}s | {}",
             -anchor.basis, anchor.samples, anchor.spread, r.basis_sigmas,
@@ -2882,6 +2894,34 @@ mod tests {
         lock(&globals("favd").pending).clear();
         std::sync::Arc::make_mut(&mut c.dynamic_config).anchor_favorite_mode = true;
         assert!(matches!(v.evaluate_entry(&c).await.unwrap(), StrategySignal::NoSignal));
+    }
+
+    /// The card's results keep up when the model has no reading: shown with none
+    /// yet, left beside a recent reading, and replacing an old one.
+    #[tokio::test]
+    async fn the_card_shows_results_without_a_model_reading() {
+        use rust_decimal_macros::dec;
+        let detail = || crate::helpers::viper_status::snapshot(Some("cardres")).into_iter()
+            .find(|s| s.strategy == STRATEGY_NAME).and_then(|s| s.detail);
+        let _p = ledger_pool("cardres").await;
+        let v = AnchorStrategy::new();
+        let mut c = ready_ctx("cardres", 1500, dec!(0.13));
+        std::sync::Arc::make_mut(&mut c.dynamic_config).anchor_favorite_mode = true;
+        let g = globals("cardres");
+        lock(&g.sigma).clear();
+        *lock(&g.sigma_cache) = (None, 0);
+        v.sweep_ledger(&c).await;
+        v.evaluate_entry(&c).await.unwrap();
+        assert!(detail().is_some_and(|d| d.contains("none settled yet")), "results with no reading");
+
+        lock(&g.summary).1 = "favorite: 1 settled".into();
+        *lock(&g.reading_at) = Some(Instant::now());
+        v.evaluate_entry(&c).await.unwrap();
+        assert!(detail().is_some_and(|d| d.contains("none settled yet")), "a recent reading stays");
+
+        *lock(&g.reading_at) = Instant::now().checked_sub(std::time::Duration::from_secs(SUMMARY_REFRESH_SECS));
+        v.evaluate_entry(&c).await.unwrap();
+        assert_eq!(detail().as_deref(), Some("favorite: 1 settled"));
     }
 
     /// One answer settles every lane's row on a token in the same sweep, with
